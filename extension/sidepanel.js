@@ -16,7 +16,10 @@ let hardwareState = { hasMic: false, hasCam: false };
 
 let nicknames = {};
 let callHistory = [];
+let importedContacts = [];
 let activeSessionId = null;
+let fetchedContacts = [];
+let selectedContactEmails = new Set();
 let latestDownloadUrl = GITHUB_DOWNLOAD_URL;
 let toastTimer = null;
 
@@ -27,7 +30,7 @@ $("topVersion").textContent = `v${EXTENSION_VERSION}`;
 $("aboutVersionText").textContent = `Version ${EXTENSION_VERSION}`;
 $("serverUrl").value = DEFAULT_SIGNALING_URL;
 
-chrome.storage.local.get(["savedServerUrl", "permState", "nicknames", "callHistory"], (res) => {
+chrome.storage.local.get(["savedServerUrl", "permState", "nicknames", "callHistory", "importedContacts"], (res) => {
   if (res.savedServerUrl && res.savedServerUrl !== "ws://localhost:8080") {
     $("serverUrl").value = res.savedServerUrl;
   } else {
@@ -36,6 +39,7 @@ chrome.storage.local.get(["savedServerUrl", "permState", "nicknames", "callHisto
   if (res.permState) permState = res.permState;
   if (res.nicknames) nicknames = res.nicknames;
   if (res.callHistory) callHistory = res.callHistory;
+  if (res.importedContacts) importedContacts = res.importedContacts;
 });
 
 // --- Hardware Detection (Mic & Camera) ---
@@ -214,7 +218,7 @@ function sendSignal(payload) {
 
 // --- History Persistence ---
 async function persistHistory() {
-  await chrome.storage.local.set({ nicknames, callHistory });
+  await chrome.storage.local.set({ nicknames, callHistory, importedContacts });
   renderHistoryChips();
   renderCallHistoryModal();
 }
@@ -274,7 +278,6 @@ async function renameContact(email) {
 }
 
 function renderHistoryChips() {
-  const section = $("historySection");
   const container = $("recentContacts");
   container.innerHTML = "";
 
@@ -286,6 +289,12 @@ function renderHistoryChips() {
       orderedEmails.push(h.email);
     }
   });
+  importedContacts.forEach(email => {
+    if (!seen.has(email)) {
+      seen.add(email);
+      orderedEmails.push(email);
+    }
+  });
   Object.keys(nicknames).forEach(email => {
     if (!seen.has(email)) {
       seen.add(email);
@@ -294,12 +303,11 @@ function renderHistoryChips() {
   });
 
   if (orderedEmails.length === 0) {
-    section.classList.add("hidden");
+    container.innerHTML = '<span class="status-text" style="font-size:11px;">No contacts yet — click Import Contacts or connect to a Gmail address.</span>';
     return;
   }
 
-  section.classList.remove("hidden");
-  orderedEmails.slice(0, 8).forEach(email => {
+  orderedEmails.forEach(email => {
     const chip = document.createElement("span");
     chip.className = "chip";
 
@@ -453,20 +461,28 @@ function applyMessageRecall(id) {
 
 async function editMessage(id) {
   const wrap = document.querySelector(`.msg-wrap[data-msg-id="${id}"]`);
-  if (!wrap || !dataChannel || dataChannel.readyState !== "open") return;
+  if (!wrap || !dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) return;
   const current = wrap.querySelector(".msg").textContent.replace(/ \(edited\)$/, "");
   const updated = prompt("Edit message:", current);
   if (!updated || updated.trim() === "" || updated === current) return;
-  applyMessageEdit(id, updated.trim());
-  const payload = JSON.stringify({ kind: "edit", id, text: updated.trim() });
-  dataChannel.send(await CryptoLayer.encryptText(payload));
+  try {
+    const payload = JSON.stringify({ kind: "edit", id, text: updated.trim() });
+    dataChannel.send(await CryptoLayer.encryptText(payload));
+    applyMessageEdit(id, updated.trim());
+  } catch (err) {
+    addSystemMessage("Edit failed: " + err.message);
+  }
 }
 
 async function recallMessage(id) {
-  if (!dataChannel || dataChannel.readyState !== "open") return;
-  applyMessageRecall(id);
-  const payload = JSON.stringify({ kind: "recall", id });
-  dataChannel.send(await CryptoLayer.encryptText(payload));
+  if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) return;
+  try {
+    const payload = JSON.stringify({ kind: "recall", id });
+    dataChannel.send(await CryptoLayer.encryptText(payload));
+    applyMessageRecall(id);
+  } catch (err) {
+    addSystemMessage("Recall failed: " + err.message);
+  }
 }
 
 // --- Mic/Cam Permission Modal (Hardware-Aware) ---
@@ -607,7 +623,10 @@ $("bioUnlockBtn").addEventListener("click", async () => {
           challenge: crypto.getRandomValues(new Uint8Array(32)),
           rp: { name: "Secure Comm Extension" },
           user: { id: new TextEncoder().encode(savedUser.email), name: savedUser.email, displayName: savedUser.name || savedUser.email },
-          pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+          pubKeyCredParams: [
+            { type: "public-key", alg: -7 },   // ES256
+            { type: "public-key", alg: -257 }  // RS256
+          ],
           authenticatorSelection: { authenticatorAttachment: "platform", userVerification: "required" }
         }
       });
@@ -658,9 +677,10 @@ async function enterApp() {
 
   await detectHardware();
 
-  const stored = await chrome.storage.local.get(["nicknames", "callHistory"]);
+  const stored = await chrome.storage.local.get(["nicknames", "callHistory", "importedContacts"]);
   if (stored.nicknames) nicknames = stored.nicknames;
   if (stored.callHistory) callHistory = stored.callHistory;
+  if (stored.importedContacts) importedContacts = stored.importedContacts;
   renderHistoryChips();
 
   ws = new WebSocket($("serverUrl").value.trim());
@@ -690,7 +710,7 @@ function createPeerConnection(peerEmail) {
     }
   };
   pc.onconnectionstatechange = async () => {
-    if (pc && (pc.connectionState === "disconnected" || pc.connectionState === "failed" || pc.connectionState === "closed")) {
+    if (pc && (pc.connectionState === "failed" || pc.connectionState === "closed")) {
       CryptoLayer.reset();
       updatePqcIndicator(false);
       await closeAllOpenSessions();
@@ -724,8 +744,14 @@ function setupDataChannel(dc, modeLabel = "Chat") {
     addSystemMessage("P2P connection closed.");
   };
   dataChannel.onmessage = async (e) => {
-    const raw = await CryptoLayer.decryptText(e.data);
-    const data = JSON.parse(raw);
+    if (!CryptoLayer.isReady()) return;
+    let data;
+    try {
+      const raw = await CryptoLayer.decryptText(e.data);
+      data = JSON.parse(raw);
+    } catch {
+      return;
+    }
 
     if (data.kind === "chat") {
       $("typingIndicator").classList.add("hidden");
@@ -952,8 +978,13 @@ async function handleSignal(msg) {
 
     let pqcResp = null;
     if (msg.pqcInit) {
-      pqcResp = await CryptoLayer.respondHandshake(msg.pqcInit);
-      updatePqcIndicator(true);
+      try {
+        pqcResp = await CryptoLayer.respondHandshake(msg.pqcInit);
+        updatePqcIndicator(true);
+      } catch (err) {
+        addSystemMessage("Encryption handshake failed: " + err.message);
+        return;
+      }
     }
 
     if (msg.mode !== "video-upgrade") {
@@ -979,8 +1010,13 @@ async function handleSignal(msg) {
     sendSignal({ type: "answer", to: msg.from, from: currentUser.email, answer, pqcResp });
   } else if (msg.type === "answer" && pc) {
     if (msg.pqcResp) {
-      await CryptoLayer.finalizeHandshake(msg.pqcResp);
-      updatePqcIndicator(true);
+      try {
+        await CryptoLayer.finalizeHandshake(msg.pqcResp);
+        updatePqcIndicator(true);
+      } catch (err) {
+        addSystemMessage("Encryption handshake failed: " + err.message);
+        return;
+      }
     }
     await pc.setRemoteDescription(new RTCSessionDescription(msg.answer));
   } else if (msg.type === "ice" && pc) {
@@ -1023,12 +1059,21 @@ $("callBtn").addEventListener("click", requestAudioCall);
 // --- Send Message + Typing Indicator ---
 async function sendMessage() {
   const text = $("msgInput").value.trim();
-  if (!text || !dataChannel || dataChannel.readyState !== "open") return;
+  if (!text) return;
+  if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) {
+    addSystemMessage("Encrypted session not established yet. Connect to a peer first.");
+    return;
+  }
   const id = crypto.randomUUID();
-  addChatMessage({ id, sender: currentUser.email, text, isMe: true });
-  const payload = JSON.stringify({ kind: "chat", id, sender: currentUser.email, text });
-  dataChannel.send(await CryptoLayer.encryptText(payload));
-  $("msgInput").value = "";
+  try {
+    const payload = JSON.stringify({ kind: "chat", id, sender: currentUser.email, text });
+    const encrypted = await CryptoLayer.encryptText(payload);
+    dataChannel.send(encrypted);
+    addChatMessage({ id, sender: currentUser.email, text, isMe: true });
+    $("msgInput").value = "";
+  } catch (err) {
+    addSystemMessage("Send failed: " + err.message);
+  }
 }
 
 $("sendBtn").addEventListener("click", sendMessage);
@@ -1037,9 +1082,150 @@ $("msgInput").addEventListener("keydown", (e) => {
     sendMessage();
     return;
   }
-  if (dataChannel && dataChannel.readyState === "open" && !typingTimer) {
+  if (dataChannel && dataChannel.readyState === "open" && CryptoLayer.isReady() && !typingTimer) {
     const payload = JSON.stringify({ kind: "typing", sender: currentUser.email });
-    CryptoLayer.encryptText(payload).then(enc => dataChannel.send(enc));
+    CryptoLayer.encryptText(payload)
+      .then(enc => {
+        if (dataChannel && dataChannel.readyState === "open") dataChannel.send(enc);
+      })
+      .catch(() => {});
     typingTimer = setTimeout(() => { typingTimer = null; }, 1500);
   }
+});
+
+// --- Import Contacts (Google People API with Consent & Multi-Select) ---
+function openContactsModal() {
+  $("contactsErrorText").classList.add("hidden");
+  $("contactsErrorText").textContent = "";
+  $("contactsConsentStep").classList.remove("hidden");
+  $("contactsPickerStep").classList.add("hidden");
+  $("allowContactsBtn").disabled = false;
+  $("allowContactsBtn").textContent = "Allow & Load Contacts";
+  $("contactsModal").classList.remove("hidden");
+}
+
+function closeContactsModal() {
+  $("contactsModal").classList.add("hidden");
+}
+
+function updateSelectedContactsUI() {
+  const count = selectedContactEmails.size;
+  $("contactsCountText").textContent = `${count} selected`;
+  $("confirmImportBtn").textContent = `Import Selected (${count})`;
+  $("confirmImportBtn").disabled = count === 0;
+
+  const query = $("contactsSearchInput").value.trim().toLowerCase();
+  const visible = fetchedContacts.filter(c =>
+    !query || c.email.includes(query) || (c.name && c.name.toLowerCase().includes(query))
+  );
+  $("selectAllContactsChk").checked =
+    visible.length > 0 && visible.every(c => selectedContactEmails.has(c.email));
+}
+
+function renderContactsPicker() {
+  const list = $("contactsPickerList");
+  list.innerHTML = "";
+  const query = $("contactsSearchInput").value.trim().toLowerCase();
+  const visible = fetchedContacts.filter(c =>
+    !query || c.email.includes(query) || (c.name && c.name.toLowerCase().includes(query))
+  );
+
+  if (visible.length === 0) {
+    list.innerHTML = '<div class="status-text">No contacts with email addresses found.</div>';
+    updateSelectedContactsUI();
+    return;
+  }
+
+  visible.forEach(c => {
+    const row = document.createElement("label");
+    row.className = "contact-pick-row";
+
+    const chk = document.createElement("input");
+    chk.type = "checkbox";
+    chk.checked = selectedContactEmails.has(c.email);
+    chk.onchange = () => {
+      if (chk.checked) selectedContactEmails.add(c.email);
+      else selectedContactEmails.delete(c.email);
+      updateSelectedContactsUI();
+    };
+
+    const info = document.createElement("div");
+    info.className = "contact-pick-info";
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "contact-pick-name";
+    nameEl.textContent = c.name || c.email;
+
+    const emailEl = document.createElement("span");
+    emailEl.className = "contact-pick-email";
+    emailEl.textContent = c.email;
+
+    info.append(nameEl, emailEl);
+    row.append(chk, info);
+    list.appendChild(row);
+  });
+
+  updateSelectedContactsUI();
+}
+
+$("importContactsBtn").addEventListener("click", openContactsModal);
+$("cancelContactsBtn").addEventListener("click", closeContactsModal);
+$("closeContactsModalBtn").addEventListener("click", closeContactsModal);
+
+$("allowContactsBtn").addEventListener("click", () => {
+  $("allowContactsBtn").disabled = true;
+  $("allowContactsBtn").textContent = "Loading...";
+  $("contactsErrorText").classList.add("hidden");
+
+  chrome.runtime.sendMessage({ type: "FETCH_GOOGLE_CONTACTS" }, (res) => {
+    if (!res?.ok) {
+      $("allowContactsBtn").disabled = false;
+      $("allowContactsBtn").textContent = "Allow & Load Contacts";
+      $("contactsErrorText").textContent =
+        "Could not load contacts: " + (res?.error || "Permission denied") +
+        " (Make sure Google People API is enabled in your Google Cloud project.)";
+      $("contactsErrorText").classList.remove("hidden");
+      return;
+    }
+
+    fetchedContacts = res.contacts || [];
+    selectedContactEmails = new Set();
+    $("contactsSearchInput").value = "";
+    $("contactsConsentStep").classList.add("hidden");
+    $("contactsPickerStep").classList.remove("hidden");
+    renderContactsPicker();
+  });
+});
+
+$("contactsSearchInput").addEventListener("input", renderContactsPicker);
+
+$("selectAllContactsChk").addEventListener("change", () => {
+  const query = $("contactsSearchInput").value.trim().toLowerCase();
+  const visible = fetchedContacts.filter(c =>
+    !query || c.email.includes(query) || (c.name && c.name.toLowerCase().includes(query))
+  );
+  if ($("selectAllContactsChk").checked) {
+    visible.forEach(c => selectedContactEmails.add(c.email));
+  } else {
+    visible.forEach(c => selectedContactEmails.delete(c.email));
+  }
+  renderContactsPicker();
+});
+
+$("confirmImportBtn").addEventListener("click", async () => {
+  let addedCount = 0;
+  fetchedContacts.forEach(c => {
+    if (!selectedContactEmails.has(c.email)) return;
+    if (!importedContacts.includes(c.email)) {
+      importedContacts.push(c.email);
+    }
+    if (c.name && !nicknames[c.email]) {
+      nicknames[c.email] = c.name;
+    }
+    addedCount++;
+  });
+  await persistHistory();
+  closeContactsModal();
+  showToast(`Imported ${addedCount} contact${addedCount === 1 ? "" : "s"}!`);
+  addSystemMessage(`Imported ${addedCount} contact${addedCount === 1 ? "" : "s"} into Secure Comm.`);
 });

@@ -271,6 +271,8 @@
       display: flex;
       flex-wrap: wrap;
       gap: 6px;
+      max-height: 78px;
+      overflow-y: auto;
     }
     .chip {
       font-size: 11px;
@@ -362,6 +364,68 @@
       border-radius: 10px;
       font-size: 10px;
       font-weight: 600;
+    }
+    /* Import Contacts Picker */
+    .contacts-toolbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .contacts-toolbar label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      color: var(--text);
+      font-weight: 600;
+    }
+    .contacts-toolbar input[type="checkbox"],
+    .contact-pick-row input[type="checkbox"] {
+      width: auto;
+      margin: 0;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+    #contactsPickerList {
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 44vh;
+    }
+    .contact-pick-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 9px;
+      cursor: pointer;
+    }
+    .contact-pick-row:hover { border-color: var(--accent); }
+    .contact-pick-info {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      flex: 1;
+    }
+    .contact-pick-name {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .contact-pick-email {
+      font-size: 10px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
     #consentBanner {
@@ -491,7 +555,7 @@
     <div class="menu-toggle-bar">
       <div class="brand-title">
         <span>Secure Comm</span>
-        <span class="ver-pill" id="topVersion">v2.5.1</span>
+        <span class="ver-pill" id="topVersion">v2.6.2</span>
       </div>
       <button id="menuToggleBtn" class="secondary icon-btn" title="Toggle Menu">&#9776; Menu</button>
     </div>
@@ -541,10 +605,13 @@
         <button id="callBtn" class="secondary icon-btn">Call</button>
         <button id="disconnectBtn" class="danger icon-btn hidden">End</button>
       </div>
-      <div id="historySection" class="history-section hidden">
+      <div id="historySection" class="history-section">
         <div class="history-header">
-          <span class="history-title">Connected Users (click to reconnect, &#9998; to rename)</span>
-          <button id="openLogBtn" class="link-btn">Call Log</button>
+          <span class="history-title">Contacts (click to connect, &#9998; to rename)</span>
+          <div class="row" style="gap: 10px;">
+            <button id="importContactsBtn" class="link-btn">Import Contacts</button>
+            <button id="openLogBtn" class="link-btn">Call Log</button>
+          </div>
         </div>
         <div id="recentContacts" class="contacts-chips"></div>
       </div>
@@ -624,7 +691,7 @@
     <div class="modal-card" style="text-align: center;">
       <h3>About</h3>
       <p style="font-size: 14px; color: var(--text); font-weight: 600;">Secure Comm by LiquidSky LLC</p>
-      <p id="aboutVersionText">Version 2.5.1</p>
+      <p id="aboutVersionText">Version 2.6.2</p>
       <button id="closeAboutModalBtn" class="secondary">Close</button>
     </div>
   </div>
@@ -639,6 +706,33 @@
         <button id="reloadAfterUpdateBtn" class="secondary icon-btn">&#8635; Reload</button>
       </div>
       <button id="closeUpdatesModalBtn" class="secondary">Close</button>
+    </div>
+  </div>
+
+  <!-- Import Contacts Modal -->
+  <div id="contactsModal" class="modal-overlay hidden">
+    <div class="modal-card">
+      <h3>Import Contacts</h3>
+      <div id="contactsConsentStep" style="display: flex; flex-direction: column; gap: 10px;">
+        <p>Allow Secure Comm read-only access to your Google Contacts to choose one, multiple, or all contacts to import.</p>
+        <div id="contactsErrorText" class="status-text hidden" style="color: #fca5a5;"></div>
+        <div class="row" style="justify-content: flex-end;">
+          <button id="cancelContactsBtn" class="secondary icon-btn">Cancel</button>
+          <button id="allowContactsBtn" class="success icon-btn">Allow &amp; Load Contacts</button>
+        </div>
+      </div>
+      <div id="contactsPickerStep" class="hidden" style="display: flex; flex-direction: column; gap: 8px;">
+        <input id="contactsSearchInput" placeholder="Search contacts by name or email..." />
+        <div class="contacts-toolbar">
+          <label><input type="checkbox" id="selectAllContactsChk" /> Select All</label>
+          <span id="contactsCountText">0 selected</span>
+        </div>
+        <div id="contactsPickerList"></div>
+        <div class="row" style="justify-content: flex-end;">
+          <button id="closeContactsModalBtn" class="secondary icon-btn">Cancel</button>
+          <button id="confirmImportBtn" class="success icon-btn" disabled>Import Selected (0)</button>
+        </div>
+      </div>
     </div>
   </div>
 

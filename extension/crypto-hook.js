@@ -1,4 +1,8 @@
-const toB64 = (u8) => btoa(String.fromCharCode(...u8));
+const toB64 = (u8) => {
+  let bin = "";
+  for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+  return btoa(bin);
+};
 const fromB64 = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
 
 let mlKemModule = null;
@@ -54,18 +58,21 @@ export const CryptoLayer = {
   },
 
   async createHandshakeInit() {
-    const mod = await loadMlKem();
-    if (mod && mod.ml_kem768) {
-      myKeys = mod.ml_kem768.keygen();
-      return { alg: "ML-KEM-768", pubKey: toB64(myKeys.publicKey) };
-    }
+    // Always generate an ECDH-P384 fallback keypair so peers without ml-kem.bundle.js can still connect seamlessly
     myEcdhKeyPair = await crypto.subtle.generateKey(
       { name: "ECDH", namedCurve: "P-384" },
       true,
       ["deriveBits"]
     );
-    const raw = new Uint8Array(await crypto.subtle.exportKey("raw", myEcdhKeyPair.publicKey));
-    return { alg: "ECDH-P384", pubKey: toB64(raw) };
+    const rawEcdh = new Uint8Array(await crypto.subtle.exportKey("raw", myEcdhKeyPair.publicKey));
+    const ecdhB64 = toB64(rawEcdh);
+
+    const mod = await loadMlKem();
+    if (mod && mod.ml_kem768) {
+      myKeys = mod.ml_kem768.keygen();
+      return { alg: "ML-KEM-768", pubKey: toB64(myKeys.publicKey), ecdhPubKey: ecdhB64 };
+    }
+    return { alg: "ECDH-P384", pubKey: ecdhB64, ecdhPubKey: ecdhB64 };
   },
 
   async respondHandshake(initPayload) {
@@ -75,9 +82,13 @@ export const CryptoLayer = {
       await deriveAesKey(sharedSecret, "ML-KEM-768 + AES-256-GCM");
       return { alg: "ML-KEM-768", cipherText: toB64(cipherText) };
     }
+    const ecdhKeyB64 = initPayload.ecdhPubKey || (initPayload.alg === "ECDH-P384" ? initPayload.pubKey : null);
+    if (!ecdhKeyB64) {
+      throw new Error("Peer offered ML-KEM-768 without ECDH fallback, and lib/ml-kem.bundle.js is missing locally.");
+    }
     const peerPub = await crypto.subtle.importKey(
       "raw",
-      fromB64(initPayload.pubKey),
+      fromB64(ecdhKeyB64),
       { name: "ECDH", namedCurve: "P-384" },
       false,
       []
@@ -110,7 +121,9 @@ export const CryptoLayer = {
       );
       const bits = await crypto.subtle.deriveBits({ name: "ECDH", public: peerPub }, myEcdhKeyPair.privateKey, 384);
       await deriveAesKey(new Uint8Array(bits), "ECDH-P384 + AES-256-GCM");
+      return;
     }
+    throw new Error("Unable to finalize cryptographic handshake with peer.");
   },
 
   async encryptText(plaintext) {

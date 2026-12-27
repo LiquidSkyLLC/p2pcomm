@@ -1,6 +1,6 @@
-// Pre-configured settings for Secure Comm v2.5.1
+// Pre-configured settings for Secure Comm v2.6.2
 export const DEFAULT_SIGNALING_URL = "ws://10.0.1.200:8080";
-export const EXTENSION_VERSION = "2.5.1";
+export const EXTENSION_VERSION = "2.6.2";
 
 // GitHub repository used for "Share Extension" and "Updates" (supports Pre-releases)
 export const GITHUB_REPO_OWNER = "LiquidSkyLLC";
