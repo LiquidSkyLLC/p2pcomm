@@ -136,17 +136,21 @@ $("menuUpdatesBtn").addEventListener("click", async () => {
       headers: { Accept: "application/vnd.github+json" }
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const release = await res.json();
+    const data = await res.json();
+    const release = Array.isArray(data) ? data.find(r => !r.draft) : data;
+    if (!release) throw new Error("No published releases found");
+
     const remoteTag = (release.tag_name || "").replace(/^v/i, "");
+    const preLabel = release.prerelease ? " (Pre-release)" : "";
     const zipAsset = (release.assets || []).find(a => a.name && a.name.endsWith(".zip"));
     latestDownloadUrl = zipAsset ? zipAsset.browser_download_url : (release.html_url || GITHUB_DOWNLOAD_URL);
 
     if (remoteTag && compareVersions(remoteTag, EXTENSION_VERSION) > 0) {
       $("updateStatusText").textContent =
-        `Update available: v${remoteTag} (you have v${EXTENSION_VERSION}). Download the ZIP, replace your extension files, and click Reload.`;
+        `Update available: v${remoteTag}${preLabel} (you have v${EXTENSION_VERSION}). Download the ZIP, replace your extension files, and click Reload.`;
       $("updateActions").classList.remove("hidden");
     } else {
-      $("updateStatusText").textContent = `You are up to date (v${EXTENSION_VERSION}).`;
+      $("updateStatusText").textContent = `You are up to date (v${EXTENSION_VERSION}${preLabel}).`;
     }
   } catch {
     latestDownloadUrl = GITHUB_DOWNLOAD_URL;
