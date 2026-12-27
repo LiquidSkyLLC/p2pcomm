@@ -1,0 +1,11 @@
+{
+  "name": "p2p-comm-signaling",
+  "version": "2.0.0",
+  "type": "module",
+  "scripts": {
+    "start": "node signaling.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
