@@ -508,17 +508,77 @@
     .msg-wrap.me .msg { background: var(--accent); color: #fff; border-bottom-left-radius: 3px; }
     .msg-wrap.peer .msg { background: #16a34a; color: #fff; border-bottom-right-radius: 3px; }
     .msg.recalled { font-style: italic; opacity: 0.65; }
+    .msg-text { white-space: pre-wrap; }
+    .msg-edited-tag {
+      font-size: 10px;
+      font-style: italic;
+      color: #cbd5e1;
+      opacity: 0.85;
+    }
+    .msg-status {
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.1px;
+      white-space: nowrap;
+    }
+    .msg-status.status-sent { color: #9ca3af; }
+    .msg-status.status-received { color: #d1d5db; }
+    .msg-status.status-read { color: #38bdf8; }
+    .msg-edit-flash {
+      animation: msgEditFlash 0.9s ease-out;
+    }
+    @keyframes msgEditFlash {
+      0% { box-shadow: 0 0 0 2px #facc15, 0 0 12px rgba(250, 204, 21, 0.55); }
+      100% { box-shadow: none; }
+    }
+    .msg-edit-box {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      min-width: 190px;
+      max-width: 100%;
+    }
+    .msg-edit-input {
+      width: 100%;
+      min-height: 44px;
+      max-height: 160px;
+      resize: vertical;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid #93c5fd;
+      background: #0f172a;
+      color: #f8fafc;
+      font-family: inherit;
+      font-size: 13px;
+      line-height: 1.35;
+      outline: none;
+    }
+    .msg-edit-input:focus {
+      border-color: #facc15;
+    }
+    .msg-edit-controls {
+      display: flex;
+      justify-content: flex-end;
+      gap: 5px;
+    }
     .msg-footer {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
       margin-top: 3px;
       font-size: 10px;
       color: var(--muted);
       padding: 0 4px;
     }
-    .msg-actions { display: none; gap: 6px; }
-    .msg-wrap.me:hover .msg-actions { display: inline-flex; }
+    .msg-actions {
+      display: inline-flex;
+      gap: 6px;
+      opacity: 0.62;
+      transition: opacity 0.15s;
+    }
+    .msg-wrap.me:hover .msg-actions,
+    .msg-wrap.me:focus-within .msg-actions { opacity: 1; }
     .msg-action-link {
       background: none;
       border: none;
@@ -932,7 +992,7 @@
     <div class="menu-toggle-bar">
       <div class="brand-title">
         <span>Secure Comm</span>
-        <span class="ver-pill" id="topVersion">v2.7.12</span>
+        <span class="ver-pill" id="topVersion">v2.7.13</span>
       </div>
       <div class="row">
         <button id="errorBadgeBtn" class="err-badge-btn hidden" title="View captured diagnostic errors">&#9888; <span id="errorBadgeCount">0</span></button>
@@ -1142,7 +1202,7 @@
     <div class="modal-card" style="text-align: center;">
       <h3>About</h3>
       <p style="font-size: 14px; color: var(--text); font-weight: 600;">Secure Comm by LiquidSky LLC</p>
-      <p id="aboutVersionText">Version 2.7.12</p>
+      <p id="aboutVersionText">Version 2.7.13</p>
       <button id="closeAboutModalBtn" class="secondary">Close</button>
     </div>
   </div>

@@ -52,6 +52,14 @@ let pendingLocalAudioTrack = null;
 let pendingLocalVideoTrack = null;
 const boundRemoteTracks = new WeakSet();
 let pendingConsent = null;
+const MSG_STATUS_RANK = { sent: 1, received: 2, read: 3 };
+const MSG_STATUS_DISPLAY = {
+  sent: { text: "✓ Sent", title: "Sent over encrypted channel" },
+  received: { text: "✓✓ Received", title: "Received and decrypted by peer" },
+  read: { text: "✓✓ Read", title: "Read by peer" }
+};
+const pendingUnreadPeerIds = new Set();
+let readReceiptScrollTimer = null;
 let typingTimer = null, remoteTypingTimer = null;
 let permState = { micAllowed: false, camAllowed: false };
 let hardwareState = { hasMic: false, hasCam: false };
@@ -122,8 +130,10 @@ chrome.runtime.onMessage.addListener((msg) => {
 
 // Auto-lock Vault whenever tab/panel becomes hidden
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden && Vault.isVaultUnlocked()) {
-    handleLockVault(true);
+  if (document.hidden) {
+    if (Vault.isVaultUnlocked()) handleLockVault(true);
+  } else {
+    flushPendingReadReceipts();
   }
 });
 
@@ -458,12 +468,25 @@ function recordTranscriptMessage(entry) {
   vaultCheckpointDirty = true;
 }
 
-function recordTranscriptEdit(id, newText) {
+function recordTranscriptStatus(id, status) {
+  if (!activeSessionTranscript || !MSG_STATUS_RANK[status]) return;
+  const m = activeSessionTranscript.messages.find(x => x.id === id);
+  if (m) {
+    const curRank = MSG_STATUS_RANK[m.status] || 0;
+    if (MSG_STATUS_RANK[status] > curRank) {
+      m.status = status;
+      vaultCheckpointDirty = true;
+    }
+  }
+}
+
+function recordTranscriptEdit(id, newText, editedAt = null) {
   if (!activeSessionTranscript) return;
   const m = activeSessionTranscript.messages.find(x => x.id === id);
   if (m) {
     m.text = newText;
     m.edited = true;
+    if (editedAt) m.editedAt = editedAt;
     vaultCheckpointDirty = true;
   }
 }
@@ -988,7 +1011,10 @@ async function openDecryptedSessionViewer(session) {
         line.className = `vault-msg-line ${item.isMe ? "me" : "peer"}`;
         const who = item.isMe ? "You" : (item.sender || session.peerEmail);
         const suffix = item.edited ? " (edited)" : "";
-        line.textContent = `[${item.ts || ""}] ${who}: ${item.text}${suffix}`;
+        const statusLabel = item.isMe && item.status && MSG_STATUS_DISPLAY[item.status]
+          ? ` [${MSG_STATUS_DISPLAY[item.status].text}]`
+          : "";
+        line.textContent = `[${item.ts || ""}] ${who}: ${item.text}${suffix}${statusLabel}`;
       }
       body.appendChild(line);
     });
@@ -1119,11 +1145,21 @@ $("pqcStatusIndicator").addEventListener("click", () => {
   }
 });
 
-// --- Chat Rendering ---
-function addChatMessage({ id, sender, text, isMe }) {
+// --- Chat Rendering, 3-State Receipts (Sent / Received / Read) & Inline Editing ---
+function findMessageWrap(id) {
+  if (!id) return null;
+  const safeId = typeof CSS !== "undefined" && typeof CSS.escape === "function"
+    ? CSS.escape(id)
+    : String(id).replace(/"/g, '\\"');
+  return document.querySelector(`.msg-wrap[data-msg-id="${safeId}"]`);
+}
+
+function addChatMessage({ id, sender, text, isMe, status = "sent" }) {
   const wrap = document.createElement("div");
   wrap.className = `msg-wrap ${isMe ? "me" : "peer"}`;
   wrap.dataset.msgId = id;
+  wrap.dataset.rawText = text;
+  wrap.dataset.status = isMe && MSG_STATUS_RANK[status] ? status : "";
 
   const senderEl = document.createElement("div");
   senderEl.className = "msg-sender";
@@ -1131,27 +1167,45 @@ function addChatMessage({ id, sender, text, isMe }) {
 
   const bubble = document.createElement("div");
   bubble.className = "msg";
-  bubble.textContent = text;
+  const textSpan = document.createElement("span");
+  textSpan.className = "msg-text";
+  textSpan.textContent = text;
+  bubble.appendChild(textSpan);
 
   const footer = document.createElement("div");
   footer.className = "msg-footer";
 
   const time = document.createElement("span");
+  time.className = "msg-time";
   time.textContent = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   footer.appendChild(time);
 
+  const editedTag = document.createElement("span");
+  editedTag.className = "msg-edited-tag hidden";
+  editedTag.textContent = "(edited)";
+  footer.appendChild(editedTag);
+
   if (isMe) {
+    const statusEl = document.createElement("span");
+    const initStatus = MSG_STATUS_RANK[status] ? status : "sent";
+    statusEl.className = `msg-status status-${initStatus}`;
+    statusEl.textContent = MSG_STATUS_DISPLAY[initStatus].text;
+    statusEl.title = MSG_STATUS_DISPLAY[initStatus].title;
+    footer.appendChild(statusEl);
+
     const actions = document.createElement("span");
     actions.className = "msg-actions";
 
     const editBtn = document.createElement("button");
     editBtn.className = "msg-action-link";
     editBtn.textContent = "Edit";
+    editBtn.title = "Edit message and update both screens";
     editBtn.onclick = () => editMessage(id);
 
     const recallBtn = document.createElement("button");
     recallBtn.className = "msg-action-link";
     recallBtn.textContent = "Recall";
+    recallBtn.title = "Recall message on both screens";
     recallBtn.onclick = () => recallMessage(id);
 
     actions.append(editBtn, recallBtn);
@@ -1163,44 +1217,245 @@ function addChatMessage({ id, sender, text, isMe }) {
   $("chatLog").scrollTop = $("chatLog").scrollHeight;
 }
 
-function applyMessageEdit(id, newText) {
-  const wrap = document.querySelector(`.msg-wrap[data-msg-id="${id}"]`);
-  if (!wrap) return;
-  const msgEl = wrap.querySelector(".msg");
-  if (msgEl) msgEl.textContent = `${newText} (edited)`;
-  recordTranscriptEdit(id, newText);
+function updateMessageStatus(id, nextStatus) {
+  if (!MSG_STATUS_RANK[nextStatus]) return;
+  const wrap = findMessageWrap(id);
+  if (!wrap || !wrap.classList.contains("me") || wrap.dataset.recalled === "1") return;
+  const curStatus = wrap.dataset.status || "sent";
+  if ((MSG_STATUS_RANK[nextStatus] || 0) <= (MSG_STATUS_RANK[curStatus] || 0)) return;
+  wrap.dataset.status = nextStatus;
+  const statusEl = wrap.querySelector(".msg-status");
+  if (statusEl) {
+    statusEl.className = `msg-status status-${nextStatus}`;
+    statusEl.textContent = MSG_STATUS_DISPLAY[nextStatus].text;
+    statusEl.title = MSG_STATUS_DISPLAY[nextStatus].title;
+  }
+  recordTranscriptStatus(id, nextStatus);
+}
+
+function isMessageElementVisible(wrap) {
+  const log = $("chatLog");
+  if (!log || !wrap || !wrap.isConnected) return false;
+  const logRect = log.getBoundingClientRect();
+  if (logRect.height === 0) return false;
+  const rect = wrap.getBoundingClientRect();
+  return rect.bottom > logRect.top + 4 && rect.top < logRect.bottom - 4;
+}
+
+function sendMessageReceipt(status, ids) {
+  if (!ids || ids.length === 0) return;
+  if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) return;
+  const payload = JSON.stringify({ kind: "receipt", status, ids });
+  CryptoLayer.encryptText(payload)
+    .then((enc) => {
+      if (dataChannel && dataChannel.readyState === "open") {
+        dataChannel.send(enc);
+      }
+    })
+    .catch(() => {});
+}
+
+function flushPendingReadReceipts(forceActive = false) {
+  if (pendingUnreadPeerIds.size === 0) return;
+  if (document.hidden) return;
+  if (!forceActive && !document.hasFocus()) return;
+  if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) return;
+
+  const readIds = [];
+  for (const id of Array.from(pendingUnreadPeerIds)) {
+    const wrap = findMessageWrap(id);
+    if (!wrap) {
+      pendingUnreadPeerIds.delete(id);
+      continue;
+    }
+    if (isMessageElementVisible(wrap)) {
+      readIds.push(id);
+      pendingUnreadPeerIds.delete(id);
+    }
+  }
+  if (readIds.length > 0) {
+    sendMessageReceipt("read", readIds);
+  }
+}
+
+function flashEditedBubble(bubble) {
+  if (!bubble) return;
+  bubble.classList.remove("msg-edit-flash");
+  void bubble.offsetWidth; // Restart animation on repeat edits
+  bubble.classList.add("msg-edit-flash");
+}
+
+function restoreBubbleTextView(wrap, text) {
+  const bubble = wrap.querySelector(".msg");
+  if (!bubble) return;
+  bubble.innerHTML = "";
+  const textSpan = document.createElement("span");
+  textSpan.className = "msg-text";
+  textSpan.textContent = text;
+  bubble.appendChild(textSpan);
+  wrap.dataset.editing = "0";
+}
+
+function applyMessageEdit(id, newText, editedAt = null, isLocal = false) {
+  const wrap = findMessageWrap(id);
+  if (!wrap || wrap.dataset.recalled === "1") return false;
+  const cleanText = String(newText ?? "");
+  wrap.dataset.rawText = cleanText;
+  restoreBubbleTextView(wrap, cleanText);
+
+  const editedTag = wrap.querySelector(".msg-edited-tag");
+  if (editedTag) {
+    editedTag.classList.remove("hidden");
+    const tsLabel = editedAt ? new Date(editedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+    editedTag.textContent = isLocal ? "(edited • syncing...)" : "(edited)";
+    editedTag.title = tsLabel ? `Edited at ${tsLabel}` : "Edited";
+  }
+  flashEditedBubble(wrap.querySelector(".msg"));
+  recordTranscriptEdit(id, cleanText, editedAt);
+  return true;
+}
+
+function markLocalEditSynced(id, editedAt = null) {
+  const wrap = findMessageWrap(id);
+  if (!wrap || wrap.dataset.recalled === "1") return;
+  const editedTag = wrap.querySelector(".msg-edited-tag");
+  if (editedTag) {
+    editedTag.classList.remove("hidden");
+    editedTag.textContent = "(edited)";
+    const tsLabel = editedAt ? new Date(editedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+    editedTag.title = tsLabel ? `Updated on both screens at ${tsLabel}` : "Updated on both screens";
+  }
 }
 
 function applyMessageRecall(id) {
-  const wrap = document.querySelector(`.msg-wrap[data-msg-id="${id}"]`);
+  pendingUnreadPeerIds.delete(id);
+  const wrap = findMessageWrap(id);
   if (!wrap) return;
+  wrap.dataset.recalled = "1";
+  wrap.dataset.editing = "0";
   const bubble = wrap.querySelector(".msg");
   if (bubble) {
-    bubble.textContent = "Message recalled";
+    bubble.innerHTML = "";
+    const textSpan = document.createElement("span");
+    textSpan.className = "msg-text";
+    textSpan.textContent = "Message recalled";
+    bubble.appendChild(textSpan);
     bubble.classList.add("recalled");
   }
+  const editedTag = wrap.querySelector(".msg-edited-tag");
+  if (editedTag) editedTag.remove();
+  const statusEl = wrap.querySelector(".msg-status");
+  if (statusEl) statusEl.remove();
   const actions = wrap.querySelector(".msg-actions");
   if (actions) actions.remove();
   recordTranscriptRecall(id);
 }
 
-async function editMessage(id) {
-  const wrap = document.querySelector(`.msg-wrap[data-msg-id="${id}"]`);
-  if (!wrap || !dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) return;
-  const current = wrap.querySelector(".msg").textContent.replace(/ \(edited\)$/, "");
-  const updated = prompt("Edit message:", current);
-  if (!updated || updated.trim() === "" || updated === current) return;
-  try {
-    const payload = JSON.stringify({ kind: "edit", id, text: updated.trim() });
-    dataChannel.send(await CryptoLayer.encryptText(payload));
-    applyMessageEdit(id, updated.trim());
-  } catch (err) {
-    addSystemMessage("Edit failed: " + err.message);
+function editMessage(id) {
+  const wrap = findMessageWrap(id);
+  if (!wrap || wrap.dataset.recalled === "1") return;
+  if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) {
+    showToast("Encrypted connection must be open to edit a sent message.");
+    return;
   }
+  if (wrap.dataset.editing === "1") {
+    const existingInput = wrap.querySelector(".msg-edit-input");
+    if (existingInput) existingInput.focus();
+    return;
+  }
+
+  const bubble = wrap.querySelector(".msg");
+  if (!bubble) return;
+  const originalText = wrap.dataset.rawText ?? (bubble.querySelector(".msg-text")?.textContent || bubble.textContent);
+  wrap.dataset.editing = "1";
+
+  bubble.innerHTML = "";
+  const box = document.createElement("div");
+  box.className = "msg-edit-box";
+
+  const textarea = document.createElement("textarea");
+  textarea.className = "msg-edit-input";
+  textarea.value = originalText;
+
+  const controls = document.createElement("div");
+  controls.className = "msg-edit-controls";
+
+  const cancelBtn = document.createElement("button");
+  cancelBtn.className = "secondary icon-btn";
+  cancelBtn.textContent = "Cancel";
+  cancelBtn.type = "button";
+
+  const saveBtn = document.createElement("button");
+  saveBtn.className = "success icon-btn";
+  saveBtn.textContent = "Save";
+  saveBtn.type = "button";
+
+  const cancelEdit = () => {
+    restoreBubbleTextView(wrap, wrap.dataset.rawText ?? originalText);
+    const input = $("msgInput");
+    if (input) input.focus();
+  };
+
+  const commitEdit = async () => {
+    const updated = textarea.value.trim();
+    if (!updated) {
+      showToast("Message cannot be empty. Use Recall to remove it.");
+      textarea.focus();
+      return;
+    }
+    if (updated === originalText) {
+      cancelEdit();
+      return;
+    }
+    if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) {
+      showToast("Connection lost — edit could not be sent.");
+      cancelEdit();
+      return;
+    }
+    saveBtn.disabled = true;
+    saveBtn.textContent = "Saving...";
+    try {
+      const editedAt = new Date().toISOString();
+      const payload = JSON.stringify({ kind: "edit", id, text: updated, editedAt });
+      const encrypted = await CryptoLayer.encryptText(payload);
+      if (!dataChannel || dataChannel.readyState !== "open") {
+        throw new Error("Connection closed before edit was sent.");
+      }
+      dataChannel.send(encrypted);
+      applyMessageEdit(id, updated, editedAt, true);
+      const input = $("msgInput");
+      if (input) input.focus();
+    } catch (err) {
+      ErrorLogger.capture("CHAT", "Failed to send message edit", err);
+      addSystemMessage("Edit failed: " + err.message);
+      cancelEdit();
+    }
+  };
+
+  cancelBtn.onclick = cancelEdit;
+  saveBtn.onclick = commitEdit;
+  textarea.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      cancelEdit();
+    } else if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      commitEdit();
+    }
+  });
+
+  controls.append(cancelBtn, saveBtn);
+  box.append(textarea, controls);
+  bubble.appendChild(box);
+  textarea.focus();
+  textarea.setSelectionRange(textarea.value.length, textarea.value.length);
 }
 
 async function recallMessage(id) {
-  if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) return;
+  if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) {
+    showToast("Encrypted connection must be open to recall a message.");
+    return;
+  }
   try {
     const payload = JSON.stringify({ kind: "recall", id });
     dataChannel.send(await CryptoLayer.encryptText(payload));
@@ -2213,6 +2468,7 @@ async function terminateAllConnections(notifyPeer = true, immediateClose = false
   pc = null;
   const myPcEpoch = ++pcEpoch;
   pendingIceCandidates = [];
+  pendingUnreadPeerIds.clear();
   activePeerEmail = null;
 
   detachHandlers(oldDc);
@@ -2732,13 +2988,31 @@ function setupDataChannel(dc, modeLabel = "Chat") {
             text: data.text,
             ts: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
           });
+          // State 2: confirm message was received & decrypted
+          sendMessageReceipt("received", [data.id]);
+          // State 3: queue for read receipt and flush immediately if visible, focused & in view
+          pendingUnreadPeerIds.add(data.id);
+          requestAnimationFrame(() => flushPendingReadReceipts());
+        } else if (data.kind === "receipt") {
+          const ids = Array.isArray(data.ids) ? data.ids : [];
+          if (data.status === "received" || data.status === "read") {
+            ids.forEach((msgId) => updateMessageStatus(msgId, data.status));
+          }
         } else if (data.kind === "typing") {
           $("typingUser").textContent = `${getDisplayName(data.sender)} is typing`;
           $("typingIndicator").classList.remove("hidden");
           clearTimeout(remoteTypingTimer);
           remoteTypingTimer = setTimeout(() => $("typingIndicator").classList.add("hidden"), 2500);
         } else if (data.kind === "edit") {
-          applyMessageEdit(data.id, data.text);
+          const ok = applyMessageEdit(data.id, data.text, data.editedAt || null, false);
+          if (ok && dataChannel === localDc && localDc.readyState === "open") {
+            try {
+              const ackPayload = JSON.stringify({ kind: "edit-ack", id: data.id, editedAt: data.editedAt || null });
+              localDc.send(await CryptoLayer.encryptText(ackPayload));
+            } catch {}
+          }
+        } else if (data.kind === "edit-ack") {
+          markLocalEditSynced(data.id, data.editedAt || null);
         } else if (data.kind === "recall") {
           applyMessageRecall(data.id);
         } else if (data.kind === "file-offer") {
@@ -3646,14 +3920,23 @@ async function sendMessage() {
     const payload = JSON.stringify({ kind: "chat", id, sender: currentUser.email, text });
     const encrypted = await CryptoLayer.encryptText(payload);
     dataChannel.send(encrypted);
-    addChatMessage({ id, sender: currentUser.email, text, isMe: true });
-    recordTranscriptMessage({ id, sender: currentUser.email, isMe: true, text, ts });
+    addChatMessage({ id, sender: currentUser.email, text, isMe: true, status: "sent" });
+    recordTranscriptMessage({ id, sender: currentUser.email, isMe: true, text, ts, status: "sent" });
+    flushPendingReadReceipts(true);
     $("msgInput").value = "";
     $("msgInput").focus();
   } catch (err) {
     addSystemMessage("Send failed: " + err.message);
   }
 }
+
+window.addEventListener("focus", () => flushPendingReadReceipts());
+$("msgInput").addEventListener("focus", () => flushPendingReadReceipts(true));
+$("chatLog").addEventListener("click", () => flushPendingReadReceipts(true));
+$("chatLog").addEventListener("scroll", () => {
+  if (readReceiptScrollTimer) clearTimeout(readReceiptScrollTimer);
+  readReceiptScrollTimer = setTimeout(() => flushPendingReadReceipts(), 120);
+});
 
 $("sendBtn").addEventListener("click", sendMessage);
 $("msgInput").addEventListener("keydown", (e) => {
