@@ -10,6 +10,11 @@ let ws = null, pc = null, dataChannel = null, localStream = null;
 let intentionalWsClose = false;
 let wsReconnectTimer = null;
 let wsReconnectDelay = 1500;
+let p2pHeartbeatTimer = null;
+let p2pDisconnectTimer = null;
+let lastPeerActivityTs = 0;
+const P2P_PING_INTERVAL_MS = 4000;
+const P2P_TIMEOUT_MS = 10000;
 let currentUser = null, activePeerEmail = null;
 let isMuted = false, videoEnabled = false;
 let pendingConsent = null;
@@ -702,8 +707,54 @@ $("toggleCamPermBtn").addEventListener("click", async () => {
   refreshPermModalUI();
 });
 
+// --- P2P Encrypted Heartbeat & Liveness Watchdog ---
+function stopP2pWatchdog() {
+  if (p2pHeartbeatTimer) {
+    clearInterval(p2pHeartbeatTimer);
+    p2pHeartbeatTimer = null;
+  }
+  if (p2pDisconnectTimer) {
+    clearTimeout(p2pDisconnectTimer);
+    p2pDisconnectTimer = null;
+  }
+  lastPeerActivityTs = 0;
+}
+
+function startP2pWatchdog() {
+  stopP2pWatchdog();
+  lastPeerActivityTs = Date.now();
+  p2pHeartbeatTimer = setInterval(async () => {
+    const dcOpen = dataChannel && dataChannel.readyState === "open";
+    const pcBroken = !pc || pc.connectionState === "failed" || pc.connectionState === "closed";
+    if (!dcOpen || !CryptoLayer.isReady() || pcBroken) {
+      stopP2pWatchdog();
+      await terminateAllConnections(false);
+      addSystemMessage("Secure connection lost. Torn down.");
+      return;
+    }
+
+    if (Date.now() - lastPeerActivityTs > P2P_TIMEOUT_MS) {
+      stopP2pWatchdog();
+      await terminateAllConnections(false);
+      addSystemMessage("Peer unresponsive (heartbeat timeout). Connection torn down.");
+      showToast("Peer disconnected — secure session ended.");
+      return;
+    }
+
+    try {
+      const pingPayload = JSON.stringify({ kind: "ping", ts: Date.now() });
+      dataChannel.send(await CryptoLayer.encryptText(pingPayload));
+    } catch {
+      stopP2pWatchdog();
+      await terminateAllConnections(false);
+      addSystemMessage("Secure channel send failed. Connection torn down.");
+    }
+  }, P2P_PING_INTERVAL_MS);
+}
+
 // --- Terminate All Open Connections ---
 async function terminateAllConnections(notifyPeer = true) {
+  stopP2pWatchdog();
   if (notifyPeer && activePeerEmail) {
     sendSignal({ type: "hangup", to: activePeerEmail, from: currentUser?.email });
   }
@@ -728,6 +779,7 @@ async function terminateAllConnections(notifyPeer = true) {
   videoEnabled = false;
   $("muteBtn").textContent = "Mute";
   $("camBtn").textContent = "Request Video";
+  activePeerEmail = null;
   CryptoLayer.reset();
   updatePqcIndicator(false);
   await closeAllOpenSessions();
@@ -893,14 +945,36 @@ function createPeerConnection(peerEmail) {
       sendSignal({ type: "ice", to: peerEmail, from: currentUser.email, candidate: e.candidate });
     }
   };
-  pc.onconnectionstatechange = async () => {
-    if (pc && pc.connectionState === "connected") {
+  const handlePeerDropState = async (state) => {
+    if (state === "connected" || state === "completed") {
+      if (p2pDisconnectTimer) {
+        clearTimeout(p2pDisconnectTimer);
+        p2pDisconnectTimer = null;
+      }
+      lastPeerActivityTs = Date.now();
       updateActiveConnectionBanner();
-    } else if (pc && (pc.connectionState === "failed" || pc.connectionState === "closed")) {
-      CryptoLayer.reset();
-      updatePqcIndicator(false);
-      await closeAllOpenSessions();
+    } else if (state === "disconnected") {
+      if (!p2pDisconnectTimer) {
+        p2pDisconnectTimer = setTimeout(async () => {
+          p2pDisconnectTimer = null;
+          if (pc && (pc.connectionState === "disconnected" || pc.iceConnectionState === "disconnected")) {
+            await terminateAllConnections(false);
+            addSystemMessage("Peer disconnected. Secure connection torn down.");
+            showToast("Peer disconnected — secure session ended.");
+          }
+        }, 3000);
+      }
+    } else if (state === "failed" || state === "closed") {
+      await terminateAllConnections(false);
+      addSystemMessage("Secure P2P connection closed.");
     }
+  };
+
+  pc.onconnectionstatechange = () => {
+    if (pc) handlePeerDropState(pc.connectionState);
+  };
+  pc.oniceconnectionstatechange = () => {
+    if (pc) handlePeerDropState(pc.iceConnectionState);
   };
   pc.ontrack = (e) => {
     CryptoLayer.attachReceiverTransform(e.receiver);
@@ -919,6 +993,7 @@ function setupDataChannel(dc, modeLabel = "Chat") {
   dataChannel = dc;
   dataChannel.onopen = async () => {
     addSystemMessage(`Secure PQC connection open with ${getDisplayName(activePeerEmail)}`);
+    startP2pWatchdog();
     updateActiveConnectionBanner();
     if (!activeSessionId) {
       await startHistorySession(activePeerEmail, modeLabel);
@@ -927,10 +1002,12 @@ function setupDataChannel(dc, modeLabel = "Chat") {
     if (input) input.focus();
   };
   dataChannel.onclose = async () => {
-    CryptoLayer.reset();
-    updatePqcIndicator(false);
-    await closeAllOpenSessions();
+    await terminateAllConnections(false);
     addSystemMessage("P2P connection closed.");
+  };
+  dataChannel.onerror = async () => {
+    await terminateAllConnections(false);
+    addSystemMessage("P2P connection error. Torn down.");
   };
   dataChannel.onmessage = async (e) => {
     if (!CryptoLayer.isReady()) return;
@@ -939,6 +1016,21 @@ function setupDataChannel(dc, modeLabel = "Chat") {
       const raw = await CryptoLayer.decryptText(e.data);
       data = JSON.parse(raw);
     } catch {
+      return;
+    }
+
+    lastPeerActivityTs = Date.now();
+
+    if (data.kind === "ping") {
+      try {
+        const pongPayload = JSON.stringify({ kind: "pong", ts: data.ts });
+        if (dataChannel && dataChannel.readyState === "open") {
+          dataChannel.send(await CryptoLayer.encryptText(pongPayload));
+        }
+      } catch {}
+      return;
+    }
+    if (data.kind === "pong") {
       return;
     }
 

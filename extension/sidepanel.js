@@ -830,6 +830,10 @@ async function enterApp() {
   renderHistoryChips();
 
   connectSignaling();
+  setTimeout(() => {
+    const input = $("msgInput");
+    if (input) input.focus();
+  }, 50);
 }
 
 function closeSignalingSocket() {
@@ -919,6 +923,8 @@ function setupDataChannel(dc, modeLabel = "Chat") {
     if (!activeSessionId) {
       await startHistorySession(activePeerEmail, modeLabel);
     }
+    const input = $("msgInput");
+    if (input) input.focus();
   };
   dataChannel.onclose = async () => {
     CryptoLayer.reset();
@@ -1254,6 +1260,7 @@ async function sendMessage() {
     dataChannel.send(encrypted);
     addChatMessage({ id, sender: currentUser.email, text, isMe: true });
     $("msgInput").value = "";
+    $("msgInput").focus();
   } catch (err) {
     addSystemMessage("Send failed: " + err.message);
   }
