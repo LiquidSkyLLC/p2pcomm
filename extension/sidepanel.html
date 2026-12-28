@@ -1268,7 +1268,7 @@
     <div class="menu-toggle-bar">
       <div class="brand-title">
         <span>Secure Comm</span>
-        <span class="ver-pill" id="topVersion">v2.7.21</span>
+        <span class="ver-pill" id="topVersion">v2.7.22</span>
       </div>
       <div class="row">
         <button id="errorBadgeBtn" class="err-badge-btn hidden" title="View captured diagnostic errors">&#9888; <span id="errorBadgeCount">0</span></button>
@@ -1447,7 +1447,7 @@
 
       <!-- Setup Step (First-Time) -->
       <div id="vaultSetupStep" class="hidden" style="display:flex; flex-direction:column; gap:10px;">
-        <p>All sessions are automatically encrypted client-side before uploading to your <strong>Google Drive</strong> (<code>Secure Comm Vault</code> folder). Live biometrics are required to unlock, view, or export.</p>
+        <p>All sessions are automatically encrypted client-side before uploading to your <strong>Google Drive</strong> (<code>Secure Comm Vault</code> folder). Protected by Biometrics (when available) or your Vault passphrase — works on all OS &amp; Chrome versions.</p>
         <input id="vaultSetupPassphrase" type="password" placeholder="Vault passphrase (8+ chars, required for cross-device)" autocomplete="new-password" />
         <input id="vaultSetupPassphrase2" type="password" placeholder="Confirm Vault passphrase" autocomplete="new-password" />
         <div id="vaultSetupError" class="status-text hidden" style="color:#fca5a5;"></div>
@@ -1456,7 +1456,7 @@
 
       <!-- Locked Step -->
       <div id="vaultLockedStep" class="hidden" style="display:flex; flex-direction:column; gap:10px;">
-        <p id="vaultLockedSummary">Your encrypted sessions are stored in your Google Drive. Verify with biometrics to decrypt and view.</p>
+        <p id="vaultLockedSummary">Your encrypted sessions are stored in your Google Drive. Unlock with biometrics or your Vault passphrase.</p>
         <input id="vaultUnlockPassphrase" type="password" class="hidden" placeholder="Enter Vault passphrase" autocomplete="current-password" />
         <div id="vaultUnlockError" class="status-text hidden" style="color:#fca5a5;"></div>
         <div class="row" style="gap:6px;">
@@ -1500,7 +1500,7 @@
     <div class="modal-card" style="text-align: center;">
       <h3>About</h3>
       <p style="font-size: 14px; color: var(--text); font-weight: 600;">Secure Comm by LiquidSky LLC</p>
-      <p id="aboutVersionText">Version 2.7.21</p>
+      <p id="aboutVersionText">Version 2.7.22</p>
       <button id="closeAboutModalBtn" class="secondary">Close</button>
     </div>
   </div>

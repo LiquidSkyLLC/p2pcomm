@@ -183,6 +183,50 @@ async function migratePlaintextLocalStorage() {
   }
 }
 
+// --- Legacy OS / Non-Biometric Detection & Timeout Helper ---
+function withTimeout(promise, ms, errMsg = "Operation timed out.") {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(errMsg)), ms);
+    Promise.resolve(promise).then(
+      (v) => { clearTimeout(t); resolve(v); },
+      (e) => { clearTimeout(t); reject(e); }
+    );
+  });
+}
+
+async function isPlatformBiometricAvailable() {
+  try {
+    if (typeof window === "undefined" || !window.PublicKeyCredential || !navigator.credentials) {
+      return false;
+    }
+    if (typeof PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable !== "function") {
+      return false;
+    }
+    return await withTimeout(
+      PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(),
+      2500,
+      "Biometric check timed out"
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function tryRegisterVaultBiometric(userEmail, userName) {
+  const available = await isPlatformBiometricAvailable();
+  if (!available) return { ok: false, prfEnabled: false, prfSalt: null };
+  try {
+    const res = await withTimeout(
+      registerVaultBiometric(userEmail, userName),
+      20000,
+      "Biometric registration timed out."
+    );
+    return { ok: true, ...res };
+  } catch {
+    return { ok: false, prfEnabled: false, prfSalt: null };
+  }
+}
+
 // --- WebAuthn Biometric Ceremonies (with PRF hardware key derivation check) ---
 async function registerVaultBiometric(userEmail, userName) {
   const prfSalt = crypto.getRandomValues(new Uint8Array(32));
@@ -441,6 +485,7 @@ export const Vault = {
   getVaultMeta,
   getPendingQueue,
   verifyBiometric,
+  isPlatformBiometricAvailable,
 
   async hasExistingDriveKey(interactive = false) {
     const listRes = await sendBg({ type: "DRIVE_LIST_FILES", interactive });
@@ -484,15 +529,19 @@ export const Vault = {
       );
       const privBundle = JSON.parse(decUtf8.decode(privBytes));
 
-      // Bind this device's biometrics
-      const bio = await registerVaultBiometric(email, name);
+      // Bind this device's biometrics when available; gracefully fall back to passphrase-only on legacy OS/Chrome
+      const bio = await tryRegisterVaultBiometric(email, name);
       let prfWrap = null;
-      if (bio.prfEnabled) {
-        const prfRes = await verifyBiometric(bio.prfSalt);
-        if (prfRes.prfOut) {
-          const prfAesKey = await hkdfDeriveAesKey(prfRes.prfOut, bio.prfSalt, WRAP_AAD, ["encrypt"]);
-          const wrapped = await aesGcmWrapBytes(prfAesKey, privBytes, WRAP_AAD);
-          prfWrap = { salt: toB64(bio.prfSalt), iv: wrapped.iv, ct: wrapped.ct };
+      if (bio.ok && bio.prfEnabled) {
+        try {
+          const prfRes = await withTimeout(verifyBiometric(bio.prfSalt), 20000, "Biometric PRF timed out.");
+          if (prfRes.prfOut) {
+            const prfAesKey = await hkdfDeriveAesKey(prfRes.prfOut, bio.prfSalt, WRAP_AAD, ["encrypt"]);
+            const wrapped = await aesGcmWrapBytes(prfAesKey, privBytes, WRAP_AAD);
+            prfWrap = { salt: toB64(bio.prfSalt), iv: wrapped.iv, ct: wrapped.ct };
+          }
+        } catch {
+          prfWrap = null;
         }
       }
 
@@ -504,7 +553,8 @@ export const Vault = {
         publicBundle: remoteKeyDoc.publicBundle,
         prfWrap,
         passphraseWrap: remoteKeyDoc.passphraseWrap,
-        mode: prfWrap ? "biometric-prf+passphrase" : "biometric+passphrase",
+        biometricBound: Boolean(bio.ok),
+        mode: prfWrap ? "biometric-prf+passphrase" : bio.ok ? "biometric+passphrase" : "passphrase-only",
         createdAt: remoteKeyDoc.createdAt || new Date().toISOString()
       };
       await saveVaultMeta(email, meta);
@@ -512,15 +562,15 @@ export const Vault = {
       return { meta, imported: true };
     }
 
-    // 3. Create brand-new Vault keypair + bind biometrics
-    const bio = await registerVaultBiometric(email, name);
+    // 3. Create brand-new Vault keypair + bind biometrics when available (passphrase-only fallback for legacy OS)
+    const bio = await tryRegisterVaultBiometric(email, name);
     const { publicBundle, privateBundle } = await generateVaultKeypair();
     const privBytes = encUtf8.encode(JSON.stringify(privateBundle));
 
     let prfWrap = null;
-    if (bio.prfEnabled) {
+    if (bio.ok && bio.prfEnabled) {
       try {
-        const prfRes = await verifyBiometric(bio.prfSalt);
+        const prfRes = await withTimeout(verifyBiometric(bio.prfSalt), 20000, "Biometric PRF timed out.");
         if (prfRes.prfOut) {
           const prfAesKey = await hkdfDeriveAesKey(prfRes.prfOut, bio.prfSalt, WRAP_AAD, ["encrypt"]);
           const wrapped = await aesGcmWrapBytes(prfAesKey, privBytes, WRAP_AAD);
@@ -572,7 +622,14 @@ export const Vault = {
       publicBundle,
       prfWrap,
       passphraseWrap,
-      mode: prfWrap && passphraseWrap ? "biometric-prf+passphrase" : prfWrap ? "biometric-prf" : "biometric+passphrase",
+      biometricBound: Boolean(bio.ok),
+      mode: prfWrap && passphraseWrap
+        ? "biometric-prf+passphrase"
+        : prfWrap
+        ? "biometric-prf"
+        : bio.ok
+        ? "biometric+passphrase"
+        : "passphrase-only",
       createdAt: remoteKeyDoc.createdAt
     };
     await saveVaultMeta(email, meta);
@@ -581,25 +638,36 @@ export const Vault = {
     return { meta, imported: false };
   },
 
-  // Unlock Vault with live biometrics (+ passphrase when not PRF-hardware-unlocked)
+  // Unlock Vault with live biometrics when bound, or passphrase-only on legacy/non-biometric machines
   async unlockVault(email, passphrase = "", onAutoLock = null) {
     const meta = await getVaultMeta(email);
     if (!meta) throw new Error("Vault is not set up yet.");
 
     let privBytes = null;
-    if (meta.prfWrap) {
-      const bio = await verifyBiometric(fromB64(meta.prfWrap.salt));
-      if (bio.prfOut) {
-        const prfAesKey = await hkdfDeriveAesKey(bio.prfOut, fromB64(meta.prfWrap.salt), WRAP_AAD, ["decrypt"]);
-        privBytes = await aesGcmUnwrapBytes(prfAesKey, meta.prfWrap.iv, meta.prfWrap.ct, WRAP_AAD);
+    const isPassphraseOnly = meta.mode === "passphrase-only" || meta.biometricBound === false;
+
+    if (!isPassphraseOnly && meta.prfWrap) {
+      try {
+        const bio = await withTimeout(verifyBiometric(fromB64(meta.prfWrap.salt)), 20000, "Biometric unlock timed out.");
+        if (bio.prfOut) {
+          const prfAesKey = await hkdfDeriveAesKey(bio.prfOut, fromB64(meta.prfWrap.salt), WRAP_AAD, ["decrypt"]);
+          privBytes = await aesGcmUnwrapBytes(prfAesKey, meta.prfWrap.iv, meta.prfWrap.ct, WRAP_AAD);
+        }
+      } catch {
+        // Fall back to passphrase below if configured
+        privBytes = null;
       }
-    } else {
-      await verifyBiometric(null);
+    } else if (!isPassphraseOnly) {
+      try {
+        await withTimeout(verifyBiometric(null), 20000, "Biometric verification timed out.");
+      } catch (err) {
+        if (!meta.passphraseWrap) throw err;
+      }
     }
 
     if (!privBytes) {
       if (!meta.passphraseWrap) {
-        throw new Error("Hardware biometric PRF key unavailable and no recovery passphrase configured.");
+        throw new Error("Biometrics unavailable and no recovery passphrase configured.");
       }
       if (!passphrase) {
         const err = new Error("PASSPHRASE_REQUIRED");

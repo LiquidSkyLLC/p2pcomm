@@ -827,15 +827,20 @@ async function showVaultLockedView() {
     return;
   }
 
+  const isPassphraseOnly = meta.mode === "passphrase-only" || meta.biometricBound === false;
   $("vaultLockedSummary").textContent =
     `Encrypted sessions are backed up to your Google Drive (${meta.publicBundle.alg}). ` +
-    `Biometric verification is required to unlock, view, or export.` +
+    (isPassphraseOnly
+      ? `Enter your Vault passphrase to unlock, view, or export.`
+      : `Verify with biometrics or your Vault passphrase to unlock.`) +
     (queue.length > 0 ? ` (${queue.length} queued locally for upload.)` : "");
 
-  if (meta.prfWrap) {
+  if (meta.prfWrap && !isPassphraseOnly) {
     $("vaultUnlockPassphrase").classList.add("hidden");
+    $("vaultUnlockBtn").textContent = "Unlock with Biometrics";
   } else {
     $("vaultUnlockPassphrase").classList.remove("hidden");
+    $("vaultUnlockBtn").textContent = isPassphraseOnly ? "Unlock Vault" : "Unlock with Biometrics";
   }
   $("vaultLockedStep").classList.remove("hidden");
 }
@@ -891,13 +896,14 @@ $("vaultSetupBtn").addEventListener("click", async () => {
     });
     $("vaultSetupPassphrase").value = "";
     $("vaultSetupPassphrase2").value = "";
-    showToast(res.imported ? "Existing Drive Vault imported & locked to biometrics!" : "Google Drive Vault enabled!");
+    const modeNote = res.meta?.mode === "passphrase-only" ? " (Passphrase mode)" : "";
+    showToast(res.imported ? `Existing Drive Vault imported${modeNote}!` : `Google Drive Vault enabled${modeNote}!`);
     await loadAndRenderUnlockedVault(true);
   } catch (err) {
     if (err.code === "PASSPHRASE_REQUIRED") {
-      errEl.textContent = "Your authenticator does not expose hardware PRF keys. Enter a Vault passphrase (8+ chars) above to wrap your private key.";
+      errEl.textContent = "Biometrics are unavailable on this machine. Enter an 8+ character Vault passphrase above to set up your encrypted Vault.";
     } else {
-      errEl.textContent = err.message + " (If Drive API is disabled, enable Google Drive API in Google Cloud Console.)";
+      errEl.textContent = err.message;
     }
     errEl.classList.remove("hidden");
   } finally {
@@ -932,7 +938,9 @@ $("vaultUnlockBtn").addEventListener("click", async () => {
     errEl.classList.remove("hidden");
   } finally {
     $("vaultUnlockBtn").disabled = false;
-    $("vaultUnlockBtn").textContent = "Unlock with Biometrics";
+    const metaNow = currentUser?.email ? await Vault.getVaultMeta(currentUser.email) : null;
+    const pwOnly = metaNow && (metaNow.mode === "passphrase-only" || metaNow.biometricBound === false);
+    $("vaultUnlockBtn").textContent = pwOnly ? "Unlock Vault" : "Unlock with Biometrics";
   }
 });
 
@@ -1035,10 +1043,21 @@ function renderUnlockedSessionList() {
   });
 }
 
+async function verifyVaultActionIfBiometricBound() {
+  if (!currentUser?.email) return false;
+  const meta = await Vault.getVaultMeta(currentUser.email);
+  if (!meta || meta.mode === "passphrase-only" || meta.biometricBound === false) {
+    // Passphrase-only legacy mode: Vault is already unlocked in RAM (auto-locks in 2 min)
+    return Vault.isVaultUnlocked();
+  }
+  await Vault.verifyBiometric(null);
+  return true;
+}
+
 async function openDecryptedSessionViewer(session) {
-  // Require fresh biometric presence check before viewing transcript
   try {
-    await Vault.verifyBiometric(null);
+    const ok = await verifyVaultActionIfBiometricBound();
+    if (!ok) return;
   } catch (err) {
     showToast("Biometric verification required to view session.");
     return;
@@ -1099,7 +1118,8 @@ $("vaultBackBtn").addEventListener("click", () => {
 
 async function exportJsonWithBiometrics(payload, filename) {
   try {
-    await Vault.verifyBiometric(null);
+    const ok = await verifyVaultActionIfBiometricBound();
+    if (!ok) return;
   } catch {
     showToast("Biometric verification required to export data.");
     return;
@@ -1133,7 +1153,8 @@ $("vaultExportOneBtn").addEventListener("click", async () => {
 $("vaultDeleteOneBtn").addEventListener("click", async () => {
   if (!viewedSession || !Vault.isVaultUnlocked()) return;
   try {
-    await Vault.verifyBiometric(null);
+    const ok = await verifyVaultActionIfBiometricBound();
+    if (!ok) return;
     await Vault.deleteSession(currentUser.email, viewedSession);
     unlockedSessions = unlockedSessions.filter(s => s.sessionId !== viewedSession.sessionId);
     viewedSession = null;
