@@ -1,10 +1,20 @@
-import { CryptoLayer } from "./crypto-hook.js";
+import { CryptoLayer, CryptoEncoding } from "./crypto-hook.js";
+import { Vault } from "./vault.js";
 import {
   DEFAULT_SIGNALING_URL,
   EXTENSION_VERSION,
   GITHUB_DOWNLOAD_URL,
   GITHUB_RELEASES_API
 } from "./config.js";
+
+const { toB64, fromB64 } = CryptoEncoding;
+const encUtf8 = new TextEncoder();
+const decUtf8 = new TextDecoder();
+
+const FILE_CHUNK_SIZE = 32768; // 32 KB raw per AES-GCM encrypted DataChannel frame
+const FILE_HASH_MAX_BYTES = 50 * 1024 * 1024; // SHA-256 pre-hash up to 50 MB (all chunks remain AES-GCM authenticated)
+const DC_HIGH_WATER = 512 * 1024;
+const DC_LOW_WATER = 256 * 1024;
 
 let ws = null, pc = null, dataChannel = null, localStream = null;
 let intentionalWsClose = false;
@@ -14,8 +24,10 @@ let p2pHeartbeatTimer = null;
 let p2pDisconnectTimer = null;
 let lastPeerActivityTs = 0;
 const P2P_PING_INTERVAL_MS = 4000;
-const P2P_TIMEOUT_MS = 10000;
+const P2P_TIMEOUT_MS = 15000;
+
 let currentUser = null, activePeerEmail = null;
+let selectedContactChipEmail = null;
 let pendingIceCandidates = [];
 let isMuted = false, videoEnabled = false;
 let pendingConsent = null;
@@ -27,6 +39,20 @@ let nicknames = {};
 let callHistory = [];
 let importedContacts = [];
 let activeSessionId = null;
+let activeSessionTranscript = null;
+let vaultCheckpointTimer = null;
+let vaultCheckpointDirty = false;
+let activeDriveFileId = null;
+
+// File transfer state
+const outgoingBatches = new Map(); // batchId -> { files: Map<fileId, File>, cancelled, cardEl }
+const incomingBatches = new Map(); // batchId -> { sender, files: Map<fileId, state>, dirHandle, cardEl }
+let activeOutgoingSending = false;
+
+// Vault modal state
+let unlockedSessions = [];
+let viewedSession = null;
+
 let fetchedContacts = [];
 let selectedContactEmails = new Set();
 let latestDownloadUrl = GITHUB_DOWNLOAD_URL;
@@ -62,31 +88,78 @@ if (isStandaloneWindow) {
   setTimeout(focusSelf, 200);
 }
 
+// Listen for encrypted bounds updates from background.js
+chrome.runtime.onMessage.addListener((msg) => {
+  if (msg.type === "SAVE_STANDALONE_BOUNDS" && msg.bounds) {
+    Vault.setLocal("standaloneBounds", msg.bounds).catch(() => {});
+  }
+});
+
+// Auto-lock Vault whenever tab/panel becomes hidden
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && Vault.isVaultUnlocked()) {
+    handleLockVault(true);
+  }
+});
+
+// Initialize encrypted local storage & migrate any legacy plaintext entries immediately
+const storageReadyPromise = (async () => {
+  await Vault.migratePlaintextLocalStorage();
+  const savedServerUrl = await Vault.getLocal("savedServerUrl", null);
+  const isLegacyLocal =
+    !savedServerUrl ||
+    savedServerUrl === "ws://localhost:8080" ||
+    savedServerUrl === "ws://10.0.1.200:8080";
+  if (!isLegacyLocal) {
+    $("serverUrl").value = savedServerUrl;
+  } else {
+    $("serverUrl").value = DEFAULT_SIGNALING_URL;
+    await Vault.setLocal("savedServerUrl", DEFAULT_SIGNALING_URL);
+  }
+  const ps = await Vault.getLocal("permState", null);
+  if (ps) permState = ps;
+  const nn = await Vault.getLocal("nicknames", null);
+  if (nn) nicknames = nn;
+  const ch = await Vault.getLocal("callHistory", null);
+  if (ch) callHistory = ch;
+  const ic = await Vault.getLocal("importedContacts", null);
+  if (ic) importedContacts = ic;
+
+  // Auto-resume session when switching between Side Panel and Standalone Window
+  const savedUser = await Vault.getLocal("savedUser", null);
+  const autoResumeOnce = await Vault.getLocal("autoResumeOnce", false);
+  if ((shouldAutoLogin || autoResumeOnce) && savedUser) {
+    if (autoResumeOnce) await Vault.removeLocal("autoResumeOnce");
+    currentUser = savedUser;
+    enterApp();
+  }
+})();
+
 async function handlePopOutOrDock() {
+  await storageReadyPromise;
+  const bounds = await Vault.getLocal("standaloneBounds", null);
   if (!isStandaloneWindow) {
-    // Pop out from Side Panel into a standalone movable/resizable window
     const wasLoggedIn = Boolean(currentUser);
     await terminateAllConnections(true);
     closeSignalingSocket();
 
     const targetUrl = chrome.runtime.getURL(`sidepanel.html?mode=window${wasLoggedIn ? "&autoLogin=1" : ""}`);
     try {
-      const { standaloneBounds } = await chrome.storage.local.get(["standaloneBounds"]);
       const createOpts = {
         url: targetUrl,
         type: "popup",
-        width: Math.max(360, standaloneBounds?.width || 440),
-        height: Math.max(500, standaloneBounds?.height || 740),
+        width: Math.max(360, bounds?.width || 440),
+        height: Math.max(500, bounds?.height || 740),
         focused: true
       };
       if (
-        typeof standaloneBounds?.left === "number" &&
-        typeof standaloneBounds?.top === "number" &&
-        standaloneBounds.left >= -2000 &&
-        standaloneBounds.top >= -2000
+        typeof bounds?.left === "number" &&
+        typeof bounds?.top === "number" &&
+        bounds.left >= -2000 &&
+        bounds.top >= -2000
       ) {
-        createOpts.left = standaloneBounds.left;
-        createOpts.top = standaloneBounds.top;
+        createOpts.left = bounds.left;
+        createOpts.top = bounds.top;
       }
 
       let win;
@@ -106,8 +179,7 @@ async function handlePopOutOrDock() {
         showToast("Could not open standalone window.");
       }
     } catch (err) {
-      // Fallback to background service worker if direct call fails
-      chrome.runtime.sendMessage({ type: "OPEN_STANDALONE_WINDOW", autoLogin: wasLoggedIn }, (res) => {
+      chrome.runtime.sendMessage({ type: "OPEN_STANDALONE_WINDOW", autoLogin: wasLoggedIn, bounds }, (res) => {
         if (res?.ok) {
           setTimeout(() => window.close(), 120);
         } else {
@@ -117,10 +189,9 @@ async function handlePopOutOrDock() {
       });
     }
   } else {
-    // Dock back to Chrome Side Panel
     const wasLoggedIn = Boolean(currentUser);
     if (wasLoggedIn) {
-      await chrome.storage.local.set({ autoResumeOnce: true });
+      await Vault.setLocal("autoResumeOnce", true);
     }
     await terminateAllConnections(true);
     closeSignalingSocket();
@@ -129,43 +200,12 @@ async function handlePopOutOrDock() {
       if (normalWin && chrome.sidePanel && chrome.sidePanel.open) {
         await chrome.sidePanel.open({ windowId: normalWin.id });
       }
-    } catch {
-      // If no normal browser window is open, user can reopen from toolbar
-    }
+    } catch {}
     window.close();
   }
 }
 
 $("popOutBtn").addEventListener("click", handlePopOutOrDock);
-
-// Auto-resume session when switching between Side Panel and Standalone Window
-chrome.storage.local.get(["savedUser", "autoResumeOnce"], async (res) => {
-  if ((shouldAutoLogin || res.autoResumeOnce) && res.savedUser) {
-    if (res.autoResumeOnce) {
-      await chrome.storage.local.remove("autoResumeOnce");
-    }
-    currentUser = res.savedUser;
-    enterApp();
-  }
-});
-
-
-chrome.storage.local.get(["savedServerUrl", "permState", "nicknames", "callHistory", "importedContacts"], (res) => {
-  const isLegacyLocal =
-    !res.savedServerUrl ||
-    res.savedServerUrl === "ws://localhost:8080" ||
-    res.savedServerUrl === "ws://10.0.1.200:8080";
-  if (!isLegacyLocal) {
-    $("serverUrl").value = res.savedServerUrl;
-  } else {
-    $("serverUrl").value = DEFAULT_SIGNALING_URL;
-    chrome.storage.local.set({ savedServerUrl: DEFAULT_SIGNALING_URL });
-  }
-  if (res.permState) permState = res.permState;
-  if (res.nicknames) nicknames = res.nicknames;
-  if (res.callHistory) callHistory = res.callHistory;
-  if (res.importedContacts) importedContacts = res.importedContacts;
-});
 
 // --- Hardware Detection (Mic & Camera) ---
 async function detectHardware() {
@@ -181,18 +221,15 @@ async function detectHardware() {
     hardwareState = { hasMic: false, hasCam: false };
   }
 
-  // Never keep permission enabled for hardware that does not exist
   if (!hardwareState.hasMic) permState.micAllowed = false;
   if (!hardwareState.hasCam) permState.camAllowed = false;
 
-  // Hide/disable Mic/Cam button if neither device exists
   if (!hardwareState.hasMic && !hardwareState.hasCam) {
     $("permBtn").title = "No microphone or camera detected on this device";
   } else {
     $("permBtn").title = "Manage Microphone & Camera access";
   }
 
-  // Hide Request Video button if no camera is present
   if (!hardwareState.hasCam) {
     $("camBtn").disabled = true;
     $("camBtn").title = "No camera detected on this machine";
@@ -229,11 +266,17 @@ function addSystemMessage(text) {
   line.title = line.textContent;
   log.appendChild(line);
   log.scrollTop = log.scrollHeight;
+  recordTranscriptEvent(text);
 }
 
 // --- Collapsible Menu Bar ---
 $("menuToggleBtn").addEventListener("click", () => {
   $("menuBar").classList.toggle("hidden");
+});
+
+$("menuVaultBtn").addEventListener("click", () => {
+  $("menuBar").classList.add("hidden");
+  openSessionVaultModal();
 });
 
 $("menuAboutBtn").addEventListener("click", () => {
@@ -310,6 +353,7 @@ $("menuShareBtn").addEventListener("click", async () => {
 $("menuQuitBtn").addEventListener("click", async () => {
   $("menuBar").classList.add("hidden");
   await terminateAllConnections(true);
+  handleLockVault(true);
   if (ws) {
     try { ws.close(); } catch {}
     ws = null;
@@ -329,6 +373,27 @@ function formatDateTime(date = new Date()) {
   });
 }
 
+function formatBytes(bytes) {
+  if (!bytes || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  let idx = 0;
+  let val = bytes;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx++;
+  }
+  return `${val < 10 && idx > 0 ? val.toFixed(1) : Math.round(val)} ${units[idx]}`;
+}
+
+function sanitizeFileName(rawName) {
+  const base = String(rawName || "file")
+    .split(/[\\/]/).pop()
+    .replace(/[\x00-\x1f<>:"|?*]/g, "_")
+    .replace(/^\.+/, "")
+    .trim();
+  return base || "received-file";
+}
+
 function getDisplayName(email) {
   if (!email) return "";
   const key = email.toLowerCase();
@@ -341,22 +406,119 @@ function sendSignal(payload) {
   }
 }
 
-// --- History Persistence ---
+async function computeSha256Hex(uint8OrBuffer) {
+  const hash = await crypto.subtle.digest("SHA-256", uint8OrBuffer);
+  return Array.from(new Uint8Array(hash))
+    .map(b => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+// --- Encrypted Session Transcript Tracking & Google Drive Checkpointing ---
+function recordTranscriptMessage(entry) {
+  if (!activeSessionTranscript) return;
+  activeSessionTranscript.messages.push(entry);
+  vaultCheckpointDirty = true;
+}
+
+function recordTranscriptEdit(id, newText) {
+  if (!activeSessionTranscript) return;
+  const m = activeSessionTranscript.messages.find(x => x.id === id);
+  if (m) {
+    m.text = newText;
+    m.edited = true;
+    vaultCheckpointDirty = true;
+  }
+}
+
+function recordTranscriptRecall(id) {
+  if (!activeSessionTranscript) return;
+  const m = activeSessionTranscript.messages.find(x => x.id === id);
+  if (m) {
+    m.text = "[Message recalled]";
+    m.recalled = true;
+    vaultCheckpointDirty = true;
+  }
+}
+
+function recordTranscriptFile(entry) {
+  if (!activeSessionTranscript) return;
+  activeSessionTranscript.files.push({ ...entry, ts: formatDateTime(new Date()) });
+  vaultCheckpointDirty = true;
+}
+
+function recordTranscriptEvent(text) {
+  if (!activeSessionTranscript) return;
+  activeSessionTranscript.events.push({ ts: formatDateTime(new Date()), text });
+  vaultCheckpointDirty = true;
+}
+
+function startVaultCheckpointLoop() {
+  stopVaultCheckpointLoop();
+  vaultCheckpointTimer = setInterval(async () => {
+    if (!vaultCheckpointDirty || !activeSessionTranscript || !currentUser?.email) return;
+    vaultCheckpointDirty = false;
+    try {
+      const snapshot = {
+        ...activeSessionTranscript,
+        cryptoSuite: CryptoLayer.getSuite() || activeSessionTranscript.cryptoSuite,
+        fingerprint: CryptoLayer.getFingerprint() || activeSessionTranscript.fingerprint,
+        driveFileId: activeDriveFileId
+      };
+      const res = await Vault.saveSessionEncrypted(currentUser.email, snapshot);
+      if (res.driveFileId) activeDriveFileId = res.driveFileId;
+    } catch {
+      vaultCheckpointDirty = true;
+    }
+  }, 30000);
+}
+
+function stopVaultCheckpointLoop() {
+  if (vaultCheckpointTimer) {
+    clearInterval(vaultCheckpointTimer);
+    vaultCheckpointTimer = null;
+  }
+}
+
+// --- History Persistence (Encrypted via Vault.setLocal) ---
 async function persistHistory() {
-  await chrome.storage.local.set({ nicknames, callHistory, importedContacts });
+  await Promise.all([
+    Vault.setLocal("nicknames", nicknames),
+    Vault.setLocal("callHistory", callHistory),
+    Vault.setLocal("importedContacts", importedContacts)
+  ]);
   renderHistoryChips();
-  renderCallHistoryModal();
 }
 
 async function startHistorySession(email, mode) {
   await closeAllOpenSessions();
   const id = crypto.randomUUID();
+  const now = new Date();
   activeSessionId = id;
+  activeDriveFileId = null;
+  activeSessionTranscript = {
+    sessionId: id,
+    ownerEmail: currentUser?.email || "",
+    peerEmail: email.toLowerCase(),
+    peerName: getDisplayName(email),
+    mode,
+    cryptoSuite: CryptoLayer.getSuite() || "Pending",
+    fingerprint: CryptoLayer.getFingerprint() || "",
+    startIso: now.toISOString(),
+    startTime: formatDateTime(now),
+    endIso: null,
+    endTime: null,
+    messages: [],
+    files: [],
+    events: [{ ts: formatDateTime(now), text: `Secure session opened (${mode})` }]
+  };
+  vaultCheckpointDirty = true;
+  startVaultCheckpointLoop();
+
   callHistory.unshift({
     id,
     email: email.toLowerCase(),
     mode,
-    startTime: formatDateTime(new Date()),
+    startTime: formatDateTime(now),
     endTime: null
   });
   callHistory = callHistory.slice(0, 100);
@@ -369,19 +531,50 @@ async function upgradeActiveSessionMode(newMode) {
   const entry = callHistory.find(h => h.id === activeSessionId);
   if (entry && entry.endTime === null) {
     entry.mode = newMode;
+    if (activeSessionTranscript) {
+      activeSessionTranscript.mode = newMode;
+      vaultCheckpointDirty = true;
+    }
     await persistHistory();
   }
 }
 
 async function closeAllOpenSessions() {
+  stopVaultCheckpointLoop();
+  const now = new Date();
+  const nowStr = formatDateTime(now);
+
   let changed = false;
-  const nowStr = formatDateTime(new Date());
   callHistory.forEach(entry => {
     if (entry.endTime === null) {
       entry.endTime = nowStr;
       changed = true;
     }
   });
+
+  // Final encrypted save of the session transcript to Google Drive Vault (pure public-key encryption)
+  if (activeSessionTranscript && currentUser?.email) {
+    const finalTranscript = {
+      ...activeSessionTranscript,
+      endIso: now.toISOString(),
+      endTime: nowStr,
+      driveFileId: activeDriveFileId
+    };
+    activeSessionTranscript = null;
+    activeDriveFileId = null;
+    vaultCheckpointDirty = false;
+    try {
+      const saveRes = await Vault.saveSessionEncrypted(currentUser.email, finalTranscript);
+      if (saveRes.ok && saveRes.synced) {
+        addSystemMessage("Session encrypted & saved to Google Drive Vault.");
+      } else if (saveRes.ok && saveRes.queued) {
+        addSystemMessage("Session encrypted & queued locally for Google Drive sync.");
+      }
+    } catch {
+      // Do not block teardown if Drive is unreachable
+    }
+  }
+
   activeSessionId = null;
   $("disconnectBtn").classList.add("hidden");
   if (changed) {
@@ -402,6 +595,7 @@ async function renameContact(email) {
   await persistHistory();
 }
 
+// Contact chip click now ONLY selects the contact into #peerEmailInput — never sends a connect request
 function renderHistoryChips() {
   const container = $("recentContacts");
   container.innerHTML = "";
@@ -428,14 +622,15 @@ function renderHistoryChips() {
   });
 
   if (orderedEmails.length === 0) {
-    container.innerHTML = '<span class="status-text" style="font-size:11px;">No contacts yet — click Import Contacts or connect to a Gmail address.</span>';
+    container.innerHTML = '<span class="status-text" style="font-size:11px;">No contacts yet — click Import Contacts or enter a Gmail address.</span>';
     return;
   }
 
   orderedEmails.forEach(email => {
     const chip = document.createElement("span");
     const connected = isPeerConnected(email);
-    chip.className = connected ? "chip connected" : "chip";
+    const selected = selectedContactChipEmail && selectedContactChipEmail.toLowerCase() === email.toLowerCase();
+    chip.className = connected ? "chip connected" : selected ? "chip selected" : "chip";
 
     if (connected) {
       const dot = document.createElement("span");
@@ -446,10 +641,15 @@ function renderHistoryChips() {
     const nameSpan = document.createElement("span");
     nameSpan.className = "chip-name";
     nameSpan.textContent = getDisplayName(email);
-    nameSpan.title = connected ? `Connected to ${email}` : `${email} — Click to connect`;
+    nameSpan.title = connected
+      ? `Connected to ${email}`
+      : `${email} — Click to select (then press Connect or Call)`;
     nameSpan.onclick = () => {
+      selectedContactChipEmail = email;
       $("peerEmailInput").value = email;
-      requestPqcConnection();
+      $("peerEmailInput").focus();
+      renderHistoryChips();
+      showToast(`Selected ${getDisplayName(email)} — click Connect or Call`);
     };
 
     const editBtn = document.createElement("button");
@@ -466,48 +666,353 @@ function renderHistoryChips() {
   });
 }
 
-function renderCallHistoryModal() {
-  const list = $("callHistoryList");
-  list.innerHTML = "";
-  if (callHistory.length === 0) {
-    list.innerHTML = '<div class="status-text">No calls or connections recorded yet.</div>';
+// --- Biometric-Gated Encrypted Google Drive Session Vault UI ---
+function handleLockVault(silent = false) {
+  Vault.lockVault();
+  unlockedSessions = [];
+  viewedSession = null;
+  if ($("callHistoryList")) $("callHistoryList").innerHTML = "";
+  if ($("vaultViewerBody")) $("vaultViewerBody").innerHTML = "";
+  if ($("vaultUnlockPassphrase")) $("vaultUnlockPassphrase").value = "";
+  if (!silent && !$("historyModal").classList.contains("hidden")) {
+    showVaultLockedView();
+  }
+}
+
+function hideAllVaultSteps() {
+  $("vaultSetupStep").classList.add("hidden");
+  $("vaultLockedStep").classList.add("hidden");
+  $("vaultUnlockedStep").classList.add("hidden");
+  $("vaultViewerStep").classList.add("hidden");
+  $("vaultLockBtn").classList.add("hidden");
+}
+
+async function showVaultLockedView() {
+  hideAllVaultSteps();
+  const meta = currentUser?.email ? await Vault.getVaultMeta(currentUser.email) : null;
+  const queue = currentUser?.email ? await Vault.getPendingQueue(currentUser.email) : [];
+  $("vaultUnlockError").classList.add("hidden");
+
+  if (!meta) {
+    $("vaultSetupError").classList.add("hidden");
+    $("vaultSetupPassphrase").value = "";
+    $("vaultSetupPassphrase2").value = "";
+    $("vaultSetupStep").classList.remove("hidden");
     return;
   }
-  callHistory.forEach(item => {
+
+  $("vaultLockedSummary").textContent =
+    `Encrypted sessions are backed up to your Google Drive (${meta.publicBundle.alg}). ` +
+    `Biometric verification is required to unlock, view, or export.` +
+    (queue.length > 0 ? ` (${queue.length} queued locally for upload.)` : "");
+
+  if (meta.prfWrap) {
+    $("vaultUnlockPassphrase").classList.add("hidden");
+  } else {
+    $("vaultUnlockPassphrase").classList.remove("hidden");
+  }
+  $("vaultLockedStep").classList.remove("hidden");
+}
+
+async function openSessionVaultModal() {
+  if (!currentUser?.email) return showToast("Sign in first to open your Session Vault.");
+  $("historyModal").classList.remove("hidden");
+  handleLockVault(true); // Always require fresh biometrics when opening Vault
+  await showVaultLockedView();
+}
+
+$("openLogBtn").addEventListener("click", openSessionVaultModal);
+
+$("closeHistoryModalBtn").addEventListener("click", () => {
+  handleLockVault(true);
+  $("historyModal").classList.add("hidden");
+});
+
+$("vaultLockBtn").addEventListener("click", () => {
+  handleLockVault(false);
+  showToast("Session Vault locked.");
+});
+
+$("vaultSetupBtn").addEventListener("click", async () => {
+  const errEl = $("vaultSetupError");
+  errEl.classList.add("hidden");
+  const pw1 = $("vaultSetupPassphrase").value;
+  const pw2 = $("vaultSetupPassphrase2").value;
+
+  if (pw1 || pw2) {
+    if (pw1.length < 8) {
+      errEl.textContent = "Passphrase must be at least 8 characters.";
+      errEl.classList.remove("hidden");
+      return;
+    }
+    if (pw1 !== pw2) {
+      errEl.textContent = "Passphrases do not match.";
+      errEl.classList.remove("hidden");
+      return;
+    }
+  }
+
+  $("vaultSetupBtn").disabled = true;
+  $("vaultSetupBtn").textContent = "Setting up encrypted Vault...";
+  try {
+    const res = await Vault.setupVault({
+      email: currentUser.email,
+      name: currentUser.name,
+      passphrase: pw1
+    });
+    $("vaultSetupPassphrase").value = "";
+    $("vaultSetupPassphrase2").value = "";
+    showToast(res.imported ? "Existing Drive Vault imported & locked to biometrics!" : "Google Drive Vault enabled!");
+    await loadAndRenderUnlockedVault(true);
+  } catch (err) {
+    if (err.code === "PASSPHRASE_REQUIRED") {
+      errEl.textContent = "Your authenticator does not expose hardware PRF keys. Enter a Vault passphrase (8+ chars) above to wrap your private key.";
+    } else {
+      errEl.textContent = err.message + " (If Drive API is disabled, enable Google Drive API in Google Cloud Console.)";
+    }
+    errEl.classList.remove("hidden");
+  } finally {
+    $("vaultSetupBtn").disabled = false;
+    $("vaultSetupBtn").textContent = "Enable Google Drive & Set Up Vault";
+  }
+});
+
+$("vaultUnlockBtn").addEventListener("click", async () => {
+  const errEl = $("vaultUnlockError");
+  errEl.classList.add("hidden");
+  const pw = $("vaultUnlockPassphrase").value;
+
+  $("vaultUnlockBtn").disabled = true;
+  $("vaultUnlockBtn").textContent = "Verifying biometrics...";
+  try {
+    await Vault.unlockVault(currentUser.email, pw, () => {
+      if (!$("historyModal").classList.contains("hidden")) {
+        showVaultLockedView();
+        showToast("Session Vault auto-locked after inactivity.");
+      }
+    });
+    $("vaultUnlockPassphrase").value = "";
+    await loadAndRenderUnlockedVault(false);
+  } catch (err) {
+    if (err.code === "PASSPHRASE_REQUIRED") {
+      $("vaultUnlockPassphrase").classList.remove("hidden");
+      errEl.textContent = "Enter your Vault passphrase below and click Unlock with Biometrics.";
+    } else {
+      errEl.textContent = err.message;
+    }
+    errEl.classList.remove("hidden");
+  } finally {
+    $("vaultUnlockBtn").disabled = false;
+    $("vaultUnlockBtn").textContent = "Unlock with Biometrics";
+  }
+});
+
+async function runDriveSyncButton(btn) {
+  if (!currentUser?.email) return;
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "Syncing...";
+  try {
+    const res = await Vault.syncPendingToDrive(currentUser.email, true);
+    if (res.uploaded > 0) {
+      showToast(`Uploaded ${res.uploaded} encrypted session(s) to Google Drive.`);
+    } else if (res.remaining > 0) {
+      showToast(`${res.remaining} encrypted session(s) still queued.`);
+    } else {
+      showToast("Google Drive Vault is up to date.");
+    }
+    if (Vault.isVaultUnlocked()) {
+      await loadAndRenderUnlockedVault(false);
+    } else {
+      await showVaultLockedView();
+    }
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+
+$("vaultSyncBtn").addEventListener("click", () => runDriveSyncButton($("vaultSyncBtn")));
+$("vaultSyncUnlockedBtn").addEventListener("click", () => runDriveSyncButton($("vaultSyncUnlockedBtn")));
+
+async function loadAndRenderUnlockedVault(interactiveDrive) {
+  hideAllVaultSteps();
+  $("vaultUnlockedStep").classList.remove("hidden");
+  $("vaultLockBtn").classList.remove("hidden");
+  $("vaultErrorBanner").classList.add("hidden");
+  $("callHistoryList").innerHTML = '<div class="status-text">Decrypting sessions from Google Drive...</div>';
+
+  Vault.resetIdleLockTimer(() => {
+    if (!$("historyModal").classList.contains("hidden")) {
+      showVaultLockedView();
+      showToast("Session Vault auto-locked.");
+    }
+  });
+
+  try {
+    const { sessions, driveError } = await Vault.listAndDecryptSessions(currentUser.email, interactiveDrive);
+    unlockedSessions = sessions;
+    if (driveError) {
+      $("vaultErrorBanner").textContent = `Drive sync warning: ${driveError}`;
+      $("vaultErrorBanner").classList.remove("hidden");
+    }
+    renderUnlockedSessionList();
+  } catch (err) {
+    $("callHistoryList").innerHTML = "";
+    $("vaultErrorBanner").textContent = err.message;
+    $("vaultErrorBanner").classList.remove("hidden");
+  }
+}
+
+function renderUnlockedSessionList() {
+  const list = $("callHistoryList");
+  list.innerHTML = "";
+  $("vaultUnlockedStatus").textContent = `Unlocked • ${unlockedSessions.length} session(s) (auto-locks in 2 min)`;
+
+  if (unlockedSessions.length === 0) {
+    list.innerHTML = '<div class="status-text">No archived encrypted sessions found yet. Completed sessions are automatically encrypted and uploaded to your Google Drive.</div>';
+    return;
+  }
+
+  unlockedSessions.forEach((s) => {
     const div = document.createElement("div");
-    div.className = "log-item";
+    div.className = "log-item vault-session-card";
+    const peerLabel = s.peerName && s.peerName !== s.peerEmail ? `${s.peerName} (${s.peerEmail})` : (s.peerEmail || "Unknown");
+    const msgCount = Array.isArray(s.messages) ? s.messages.length : 0;
+    const fileCount = Array.isArray(s.files) ? s.files.length : 0;
+    const srcBadge = s.source === "drive" ? "☁️ Drive" : "⏳ Queued";
 
-    const displayName = getDisplayName(item.email);
-    const nameLine = displayName !== item.email ? `${displayName} (${item.email})` : item.email;
-    const isOpen = item.endTime === null;
+    const top = document.createElement("div");
+    top.className = "log-top";
+    const peerEl = document.createElement("span");
+    peerEl.className = "log-peer";
+    peerEl.textContent = peerLabel;
+    const modeEl = document.createElement("span");
+    modeEl.className = "log-sub";
+    modeEl.textContent = `${s.mode || "Chat"} • ${srcBadge}`;
+    top.append(peerEl, modeEl);
 
-    div.innerHTML = `
-      <div class="log-top">
-        <span class="log-peer">${nameLine}</span>
-        ${isOpen ? '<span class="badge-open">open call</span>' : `<span class="log-sub">${item.mode}</span>`}
-      </div>
-      <div class="log-sub">Connected: ${item.startTime}</div>
-      <div class="log-sub">Ended: ${isOpen ? "open call" : item.endTime}</div>
-    `;
+    const timeEl = document.createElement("div");
+    timeEl.className = "log-sub";
+    timeEl.textContent = `${s.startTime || s.startIso || ""} → ${s.endTime || "open"}`;
+
+    const statsEl = document.createElement("div");
+    statsEl.className = "log-sub";
+    statsEl.textContent = `${msgCount} message(s) • ${fileCount} file event(s) • ${s.cryptoSuite || "Encrypted"}`;
+
+    div.append(top, timeEl, statsEl);
+    div.onclick = () => openDecryptedSessionViewer(s);
     list.appendChild(div);
   });
 }
 
-$("openLogBtn").addEventListener("click", () => {
-  renderCallHistoryModal();
-  $("historyModal").classList.remove("hidden");
-});
-$("closeHistoryModalBtn").addEventListener("click", () => $("historyModal").classList.add("hidden"));
+async function openDecryptedSessionViewer(session) {
+  // Require fresh biometric presence check before viewing transcript
+  try {
+    await Vault.verifyBiometric(null);
+  } catch (err) {
+    showToast("Biometric verification required to view session.");
+    return;
+  }
+  Vault.resetIdleLockTimer(() => {
+    if (!$("historyModal").classList.contains("hidden")) {
+      showVaultLockedView();
+    }
+  });
 
-$("exportHistoryBtn").addEventListener("click", () => {
-  const data = JSON.stringify({ nicknames, callHistory }, null, 2);
-  const blob = new Blob([data], { type: "application/json" });
+  viewedSession = session;
+  hideAllVaultSteps();
+  $("vaultViewerStep").classList.remove("hidden");
+  $("vaultLockBtn").classList.remove("hidden");
+
+  $("vaultViewerMeta").textContent =
+    `Peer: ${session.peerEmail} | Mode: ${session.mode || "Chat"} | ` +
+    `${session.startTime || ""} – ${session.endTime || "active"} | ` +
+    `Cipher: ${session.cryptoSuite || "AES-256-GCM"}` +
+    (session.fingerprint ? ` | FP: ${session.fingerprint}` : "");
+
+  const body = $("vaultViewerBody");
+  body.innerHTML = "";
+
+  const entries = [];
+  (session.messages || []).forEach(m => entries.push({ kind: "msg", ...m }));
+  (session.files || []).forEach(f => entries.push({ kind: "file", ...f }));
+
+  if (entries.length === 0) {
+    body.innerHTML = '<div class="status-text">No chat messages or files recorded in this session.</div>';
+  } else {
+    entries.forEach(item => {
+      const line = document.createElement("div");
+      if (item.kind === "file") {
+        line.className = "vault-msg-line file";
+        line.textContent = `[${item.ts || ""}] File (${item.direction}): ${item.summary || ""}`;
+      } else {
+        line.className = `vault-msg-line ${item.isMe ? "me" : "peer"}`;
+        const who = item.isMe ? "You" : (item.sender || session.peerEmail);
+        const suffix = item.edited ? " (edited)" : "";
+        line.textContent = `[${item.ts || ""}] ${who}: ${item.text}${suffix}`;
+      }
+      body.appendChild(line);
+    });
+  }
+}
+
+$("vaultBackBtn").addEventListener("click", () => {
+  viewedSession = null;
+  hideAllVaultSteps();
+  $("vaultUnlockedStep").classList.remove("hidden");
+  $("vaultLockBtn").classList.remove("hidden");
+  renderUnlockedSessionList();
+});
+
+async function exportJsonWithBiometrics(payload, filename) {
+  try {
+    await Vault.verifyBiometric(null);
+  } catch {
+    showToast("Biometric verification required to export data.");
+    return;
+  }
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = "p2p-comm-history.json";
+  a.download = filename;
   a.click();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+  showToast(`Exported ${filename}`);
+}
+
+$("exportHistoryBtn").addEventListener("click", async () => {
+  if (!Vault.isVaultUnlocked()) return showToast("Unlock Vault with biometrics first.");
+  await exportJsonWithBiometrics(
+    { exportedAt: new Date().toISOString(), account: currentUser?.email, sessions: unlockedSessions },
+    "secure-comm-sessions-export.json"
+  );
+});
+
+$("vaultExportOneBtn").addEventListener("click", async () => {
+  if (!viewedSession || !Vault.isVaultUnlocked()) return;
+  await exportJsonWithBiometrics(
+    viewedSession,
+    `secure-comm-session-${(viewedSession.sessionId || "export").slice(0, 8)}.json`
+  );
+});
+
+$("vaultDeleteOneBtn").addEventListener("click", async () => {
+  if (!viewedSession || !Vault.isVaultUnlocked()) return;
+  try {
+    await Vault.verifyBiometric(null);
+    await Vault.deleteSession(currentUser.email, viewedSession);
+    unlockedSessions = unlockedSessions.filter(s => s.sessionId !== viewedSession.sessionId);
+    viewedSession = null;
+    hideAllVaultSteps();
+    $("vaultUnlockedStep").classList.remove("hidden");
+    $("vaultLockBtn").classList.remove("hidden");
+    renderUnlockedSessionList();
+    showToast("Encrypted session deleted from Drive Vault.");
+  } catch (err) {
+    showToast("Delete failed: " + err.message);
+  }
 });
 
 // --- PQC Security Indicator & Active Peer Banner ---
@@ -527,9 +1032,13 @@ function updateActiveConnectionBanner() {
   const banner = $("activePeerBanner");
   const textEl = $("activePeerText");
   const suiteEl = $("activePeerSuite");
+  const attachBtn = $("attachFileBtn");
   if (!banner) return;
 
-  if (activePeerEmail && isPeerConnected(activePeerEmail)) {
+  const connected = Boolean(activePeerEmail && isPeerConnected(activePeerEmail));
+  if (attachBtn) attachBtn.disabled = !connected;
+
+  if (connected) {
     const display = getDisplayName(activePeerEmail);
     const label =
       display.toLowerCase() !== activePeerEmail.toLowerCase()
@@ -538,8 +1047,13 @@ function updateActiveConnectionBanner() {
     textEl.textContent = `Connected to ${label}`;
     textEl.title = `Secure connection active with ${label}`;
     const suite = CryptoLayer.getSuite() || "Secured";
-    suiteEl.textContent = suite.split(" ")[0]; // e.g., ML-KEM-768 or ECDH-P384
+    suiteEl.textContent = suite.split(" ")[0];
     banner.classList.remove("hidden");
+
+    if (activeSessionTranscript) {
+      activeSessionTranscript.cryptoSuite = CryptoLayer.getSuite();
+      activeSessionTranscript.fingerprint = CryptoLayer.getFingerprint();
+    }
   } else {
     banner.classList.add("hidden");
   }
@@ -614,17 +1128,22 @@ function addChatMessage({ id, sender, text, isMe }) {
 function applyMessageEdit(id, newText) {
   const wrap = document.querySelector(`.msg-wrap[data-msg-id="${id}"]`);
   if (!wrap) return;
-  wrap.querySelector(".msg").textContent = `${newText} (edited)`;
+  const msgEl = wrap.querySelector(".msg");
+  if (msgEl) msgEl.textContent = `${newText} (edited)`;
+  recordTranscriptEdit(id, newText);
 }
 
 function applyMessageRecall(id) {
   const wrap = document.querySelector(`.msg-wrap[data-msg-id="${id}"]`);
   if (!wrap) return;
   const bubble = wrap.querySelector(".msg");
-  bubble.textContent = "Message recalled";
-  bubble.classList.add("recalled");
+  if (bubble) {
+    bubble.textContent = "Message recalled";
+    bubble.classList.add("recalled");
+  }
   const actions = wrap.querySelector(".msg-actions");
   if (actions) actions.remove();
+  recordTranscriptRecall(id);
 }
 
 async function editMessage(id) {
@@ -652,6 +1171,491 @@ async function recallMessage(id) {
     addSystemMessage("Recall failed: " + err.message);
   }
 }
+
+// --- Encrypted Multi-File Transfer (All Types, Receiver Consent & Save Location Prompt) ---
+function createFileCard({ batchId, sender, files, isMe, totalSize }) {
+  const wrap = document.createElement("div");
+  wrap.className = `msg-wrap ${isMe ? "me" : "peer"}`;
+  wrap.dataset.batchId = batchId;
+
+  const senderEl = document.createElement("div");
+  senderEl.className = "msg-sender";
+  senderEl.textContent = isMe ? "You" : getDisplayName(sender);
+
+  const card = document.createElement("div");
+  card.className = "file-card";
+
+  const title = document.createElement("div");
+  title.className = "file-card-title";
+  const label = document.createElement("span");
+  label.textContent = files.length === 1 ? "Encrypted File" : `Encrypted Files (${files.length})`;
+  const sizeBadge = document.createElement("span");
+  sizeBadge.className = "file-item-size";
+  sizeBadge.textContent = formatBytes(totalSize);
+  title.append(label, sizeBadge);
+
+  const list = document.createElement("div");
+  list.className = "file-card-list";
+  files.forEach(f => {
+    const row = document.createElement("div");
+    row.className = "file-item-row";
+    const nameEl = document.createElement("span");
+    nameEl.className = "file-item-name";
+    nameEl.textContent = f.name;
+    nameEl.title = `${f.name} (${f.type || "binary"})`;
+    const szEl = document.createElement("span");
+    szEl.className = "file-item-size";
+    szEl.textContent = formatBytes(f.size);
+    row.append(nameEl, szEl);
+    list.appendChild(row);
+  });
+
+  const track = document.createElement("div");
+  track.className = "file-progress-track hidden";
+  const fill = document.createElement("div");
+  fill.className = "file-progress-fill";
+  track.appendChild(fill);
+
+  const statusEl = document.createElement("div");
+  statusEl.className = "file-card-status";
+  statusEl.textContent = isMe ? "Waiting for peer to accept..." : "Accept to choose save location";
+
+  const actionsEl = document.createElement("div");
+  actionsEl.className = "file-card-actions";
+
+  card.append(title, list, track, statusEl, actionsEl);
+  wrap.append(senderEl, card);
+  $("chatLog").appendChild(wrap);
+  $("chatLog").scrollTop = $("chatLog").scrollHeight;
+
+  return { wrap, track, fill, statusEl, actionsEl };
+}
+
+async function sendEncryptedControl(obj) {
+  if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) {
+    throw new Error("Encrypted channel is not open.");
+  }
+  const encrypted = await CryptoLayer.encryptText(JSON.stringify(obj));
+  dataChannel.send(encrypted);
+}
+
+async function waitForBufferDrain(dc) {
+  while (dc && dc.readyState === "open" && dc.bufferedAmount > DC_HIGH_WATER) {
+    await new Promise((resolve) => {
+      const done = () => {
+        dc.removeEventListener("bufferedamountlow", done);
+        clearTimeout(t);
+        resolve();
+      };
+      dc.addEventListener("bufferedamountlow", done, { once: true });
+      const t = setTimeout(done, 120);
+    });
+  }
+}
+
+async function handleSelectedFilesToSend(fileList) {
+  if (!fileList || fileList.length === 0) return;
+  if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) {
+    showToast("Connect to a peer first before sending files.");
+    return;
+  }
+
+  const filesArr = Array.from(fileList);
+  const batchId = crypto.randomUUID();
+  const filesMap = new Map();
+  const offerFiles = [];
+  let totalSize = 0;
+
+  for (const file of filesArr) {
+    const fileId = crypto.randomUUID();
+    const safeName = sanitizeFileName(file.name);
+    let sha256 = null;
+    if (file.size <= FILE_HASH_MAX_BYTES) {
+      try {
+        sha256 = await computeSha256Hex(await file.arrayBuffer());
+      } catch {}
+    }
+    totalSize += file.size;
+    filesMap.set(fileId, { file, name: safeName, size: file.size, type: file.type || "application/octet-stream", sha256 });
+    offerFiles.push({ fileId, name: safeName, size: file.size, type: file.type || "application/octet-stream", sha256 });
+  }
+
+  const ui = createFileCard({ batchId, sender: currentUser.email, files: offerFiles, isMe: true, totalSize });
+  const cancelBtn = document.createElement("button");
+  cancelBtn.className = "danger icon-btn";
+  cancelBtn.textContent = "Cancel";
+  cancelBtn.onclick = async () => {
+    const b = outgoingBatches.get(batchId);
+    if (b) b.cancelled = true;
+    ui.actionsEl.innerHTML = "";
+    ui.statusEl.textContent = "Cancelled";
+    try { await sendEncryptedControl({ kind: "file-cancel", batchId }); } catch {}
+    outgoingBatches.delete(batchId);
+  };
+  ui.actionsEl.appendChild(cancelBtn);
+
+  outgoingBatches.set(batchId, { files: filesMap, offerFiles, totalSize, cancelled: false, ui });
+
+  try {
+    await sendEncryptedControl({
+      kind: "file-offer",
+      batchId,
+      sender: currentUser.email,
+      files: offerFiles,
+      totalSize
+    });
+    recordTranscriptFile({
+      direction: "outgoing-offer",
+      summary: `${offerFiles.map(f => `${f.name} (${formatBytes(f.size)})`).join(", ")}`
+    });
+  } catch (err) {
+    ui.statusEl.textContent = "Failed to send offer: " + err.message;
+    ui.actionsEl.innerHTML = "";
+    outgoingBatches.delete(batchId);
+  }
+}
+
+async function sendAcceptedOutgoingBatch(batchId) {
+  const batch = outgoingBatches.get(batchId);
+  if (!batch || batch.cancelled) return;
+  const { ui, files, totalSize } = batch;
+  ui.track.classList.remove("hidden");
+  ui.statusEl.textContent = "Sending encrypted...";
+
+  activeOutgoingSending = true;
+  let sentBytes = 0;
+
+  try {
+    for (const [fileId, entry] of files.entries()) {
+      if (batch.cancelled) break;
+      const { file, name, sha256 } = entry;
+      const totalChunks = file.size === 0 ? 0 : Math.ceil(file.size / FILE_CHUNK_SIZE);
+
+      for (let index = 0; index < totalChunks; index++) {
+        if (batch.cancelled) break;
+        if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) {
+          throw new Error("Connection closed during encrypted transfer.");
+        }
+        await waitForBufferDrain(dataChannel);
+        const start = index * FILE_CHUNK_SIZE;
+        const end = Math.min(start + FILE_CHUNK_SIZE, file.size);
+        const chunkBytes = new Uint8Array(await file.slice(start, end).arrayBuffer());
+
+        const headerBytes = encUtf8.encode(JSON.stringify({ kind: "file-chunk", batchId, fileId, index, total: totalChunks }));
+        const plainEnv = new Uint8Array(4 + headerBytes.length + chunkBytes.length);
+        new DataView(plainEnv.buffer).setUint32(0, headerBytes.length, false);
+        plainEnv.set(headerBytes, 4);
+        plainEnv.set(chunkBytes, 4 + headerBytes.length);
+
+        const encryptedFrame = await CryptoLayer.encryptBytes(plainEnv, "SC-FILE-CHUNK-V1");
+        dataChannel.send(encryptedFrame);
+        lastPeerActivityTs = Date.now();
+
+        sentBytes += chunkBytes.length;
+        const pct = totalSize > 0 ? Math.min(100, Math.round((sentBytes / totalSize) * 100)) : 100;
+        ui.fill.style.width = `${pct}%`;
+        ui.statusEl.textContent = `Sending encrypted: ${name} (${pct}%)`;
+      }
+
+      if (!batch.cancelled) {
+        await sendEncryptedControl({ kind: "file-complete", batchId, fileId, sha256 });
+      }
+    }
+
+    if (!batch.cancelled) {
+      ui.fill.style.width = "100%";
+      ui.actionsEl.innerHTML = "";
+      ui.statusEl.textContent = "Sent (waiting for save confirmation...)";
+      recordTranscriptFile({
+        direction: "sent",
+        summary: Array.from(files.values()).map(f => `${f.name} (${formatBytes(f.size)})`).join(", ")
+      });
+    }
+  } catch (err) {
+    ui.actionsEl.innerHTML = "";
+    ui.statusEl.textContent = "Transfer failed: " + err.message;
+  } finally {
+    activeOutgoingSending = false;
+  }
+}
+
+async function handleIncomingFileOffer(msg) {
+  const { batchId, sender, files, totalSize } = msg;
+  if (!batchId || !Array.isArray(files) || files.length === 0) return;
+
+  const safeFiles = files.map(f => ({
+    fileId: f.fileId,
+    name: sanitizeFileName(f.name),
+    size: Number(f.size) || 0,
+    type: f.type || "application/octet-stream",
+    sha256: f.sha256 || null
+  }));
+
+  const ui = createFileCard({ batchId, sender, files: safeFiles, isMe: false, totalSize: Number(totalSize) || 0 });
+  const fileStates = new Map();
+  safeFiles.forEach(f => {
+    fileStates.set(f.fileId, {
+      ...f,
+      receivedBytes: 0,
+      expectedIndex: 0,
+      writable: null,
+      chunks: [], // Used only if fallback download mode
+      mode: "pending",
+      saved: false
+    });
+  });
+
+  const acceptBtn = document.createElement("button");
+  acceptBtn.className = "success icon-btn";
+  acceptBtn.textContent = "Accept & Save";
+
+  const declineBtn = document.createElement("button");
+  declineBtn.className = "danger icon-btn";
+  declineBtn.textContent = "Decline";
+
+  acceptBtn.onclick = async () => {
+    acceptBtn.disabled = true;
+    try {
+      // Prompt user on their machine where to save file(s) INSIDE the click gesture
+      if (safeFiles.length === 1 && typeof window.showSaveFilePicker === "function") {
+        const f = safeFiles[0];
+        const handle = await window.showSaveFilePicker({ suggestedName: f.name });
+        const writable = await handle.createWritable();
+        const st = fileStates.get(f.fileId);
+        st.writable = writable;
+        st.mode = "fs";
+      } else if (safeFiles.length > 1 && typeof window.showDirectoryPicker === "function") {
+        const dirHandle = await window.showDirectoryPicker({ mode: "readwrite" });
+        const usedNames = new Set();
+        for (const f of safeFiles) {
+          let targetName = f.name;
+          if (usedNames.has(targetName.toLowerCase())) {
+            const dot = targetName.lastIndexOf(".");
+            const stem = dot > 0 ? targetName.slice(0, dot) : targetName;
+            const ext = dot > 0 ? targetName.slice(dot) : "";
+            let n = 1;
+            while (usedNames.has(`${stem} (${n})${ext}`.toLowerCase())) n++;
+            targetName = `${stem} (${n})${ext}`;
+          }
+          usedNames.add(targetName.toLowerCase());
+          const fh = await dirHandle.getFileHandle(targetName, { create: true });
+          const st = fileStates.get(f.fileId);
+          st.saveName = targetName;
+          st.writable = await fh.createWritable();
+          st.mode = "fs";
+        }
+      } else {
+        // Fallback: collect decrypted chunks into Blob, then trigger OS Save-As prompt via chrome.downloads
+        for (const f of safeFiles) {
+          const st = fileStates.get(f.fileId);
+          st.mode = "download";
+        }
+      }
+    } catch (err) {
+      acceptBtn.disabled = false;
+      if (err && err.name === "AbortError") {
+        showToast("Save dialog cancelled — file transfer not accepted.");
+        return;
+      }
+      // Restricted folder or unsupported API: gracefully fall back to chrome.downloads saveAs prompt
+      showToast("Using browser Save-As prompt for received file(s).");
+      for (const f of safeFiles) {
+        const st = fileStates.get(f.fileId);
+        if (st.writable) {
+          try { await st.writable.abort(); } catch {}
+          st.writable = null;
+        }
+        st.mode = "download";
+      }
+    }
+
+    ui.actionsEl.innerHTML = "";
+    ui.track.classList.remove("hidden");
+    ui.statusEl.textContent = "Accepted — waiting for encrypted chunks...";
+    await sendEncryptedControl({
+      kind: "file-accept",
+      batchId,
+      acceptedFileIds: safeFiles.map(f => f.fileId)
+    });
+  };
+
+  declineBtn.onclick = async () => {
+    ui.actionsEl.innerHTML = "";
+    ui.statusEl.textContent = "Declined";
+    incomingBatches.delete(batchId);
+    try { await sendEncryptedControl({ kind: "file-decline", batchId }); } catch {}
+    recordTranscriptFile({
+      direction: "declined",
+      summary: safeFiles.map(f => f.name).join(", ")
+    });
+  };
+
+  ui.actionsEl.append(declineBtn, acceptBtn);
+  incomingBatches.set(batchId, {
+    sender,
+    files: fileStates,
+    totalSize: Number(totalSize) || 0,
+    totalReceived: 0,
+    ui
+  });
+  showToast(`${getDisplayName(sender)} wants to send ${safeFiles.length} encrypted file(s).`, 4000);
+}
+
+async function handleIncomingBinaryFrame(arrayBuffer) {
+  let plainEnv;
+  try {
+    plainEnv = await CryptoLayer.decryptBytes(arrayBuffer, "SC-FILE-CHUNK-V1");
+  } catch {
+    return; // Drop tampered/unauthenticated binary frames
+  }
+  if (plainEnv.length < 4) return;
+  lastPeerActivityTs = Date.now();
+
+  const headerLen = new DataView(plainEnv.buffer, plainEnv.byteOffset, 4).getUint32(0, false);
+  if (plainEnv.length < 4 + headerLen) return;
+  let header;
+  try {
+    header = JSON.parse(decUtf8.decode(plainEnv.slice(4, 4 + headerLen)));
+  } catch {
+    return;
+  }
+  if (header.kind !== "file-chunk") return;
+
+  const batch = incomingBatches.get(header.batchId);
+  if (!batch) return;
+  const st = batch.files.get(header.fileId);
+  if (!st || st.mode === "pending") return; // Never accept unapproved file chunks
+  if (typeof header.index === "number" && header.index !== st.expectedIndex) return;
+  st.expectedIndex++;
+
+  const chunkBytes = plainEnv.slice(4 + headerLen);
+  if (st.mode === "fs" && st.writable) {
+    await st.writable.write(chunkBytes);
+  } else {
+    st.chunks.push(chunkBytes);
+  }
+  st.receivedBytes += chunkBytes.length;
+  batch.totalReceived += chunkBytes.length;
+
+  const pct = batch.totalSize > 0 ? Math.min(100, Math.round((batch.totalReceived / batch.totalSize) * 100)) : 100;
+  batch.ui.fill.style.width = `${pct}%`;
+  batch.ui.statusEl.textContent = `Receiving encrypted: ${st.name} (${pct}%)`;
+}
+
+async function handleIncomingFileComplete(msg) {
+  const { batchId, fileId, sha256 } = msg;
+  const batch = incomingBatches.get(batchId);
+  if (!batch) return;
+  const st = batch.files.get(fileId);
+  if (!st) return;
+
+  try {
+    if (st.receivedBytes !== st.size) {
+      throw new Error(`Incomplete transfer (${st.receivedBytes} of ${st.size} bytes received).`);
+    }
+    if (st.mode === "fs" && st.writable) {
+      await st.writable.close();
+      st.writable = null;
+      st.saved = true;
+    } else {
+      const blob = new Blob(st.chunks, { type: st.type || "application/octet-stream" });
+      if (sha256 && blob.size <= FILE_HASH_MAX_BYTES) {
+        const actualHash = await computeSha256Hex(await blob.arrayBuffer());
+        if (actualHash !== sha256) {
+          throw new Error("SHA-256 integrity mismatch — file rejected.");
+        }
+      }
+      const url = URL.createObjectURL(blob);
+      if (chrome.downloads && chrome.downloads.download) {
+        await new Promise((resolve, reject) => {
+          chrome.downloads.download({ url, filename: st.name, saveAs: true }, (dlId) => {
+            if (chrome.runtime.lastError || !dlId) {
+              reject(new Error(chrome.runtime.lastError?.message || "Save cancelled."));
+            } else {
+              resolve(dlId);
+            }
+          });
+        });
+      } else {
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = st.name;
+        a.click();
+      }
+      setTimeout(() => URL.revokeObjectURL(url), 15000);
+      st.chunks = [];
+      st.saved = true;
+    }
+    await sendEncryptedControl({ kind: "file-saved", batchId, fileId, ok: true });
+  } catch (err) {
+    if (st.writable) {
+      try { await st.writable.abort(); } catch {}
+      st.writable = null;
+    }
+    st.chunks = [];
+    batch.ui.statusEl.textContent = `Error saving ${st.name}: ${err.message}`;
+    await sendEncryptedControl({ kind: "file-saved", batchId, fileId, ok: false, error: err.message }).catch(() => {});
+    return;
+  }
+
+  const allSaved = Array.from(batch.files.values()).every(f => f.saved);
+  if (allSaved) {
+    batch.ui.fill.style.width = "100%";
+    batch.ui.statusEl.textContent = `Saved securely (${batch.files.size} file${batch.files.size === 1 ? "" : "s"}) ✓`;
+    recordTranscriptFile({
+      direction: "received",
+      summary: Array.from(batch.files.values()).map(f => `${f.name} (${formatBytes(f.size)})`).join(", ")
+    });
+    incomingBatches.delete(batchId);
+    showToast("Encrypted file(s) saved!");
+  }
+}
+
+function clearPendingTransfers() {
+  for (const [, batch] of outgoingBatches.entries()) {
+    batch.cancelled = true;
+  }
+  outgoingBatches.clear();
+  for (const [, batch] of incomingBatches.entries()) {
+    for (const [, st] of batch.files.entries()) {
+      if (st.writable) {
+        st.writable.abort().catch(() => {});
+        st.writable = null;
+      }
+      st.chunks = [];
+    }
+  }
+  incomingBatches.clear();
+  activeOutgoingSending = false;
+}
+
+// Attach button & file input listeners
+$("attachFileBtn").addEventListener("click", () => {
+  if (!isPeerConnected(activePeerEmail)) {
+    return showToast("Connect to a peer first to send encrypted files.");
+  }
+  $("fileInput").value = "";
+  $("fileInput").click();
+});
+
+$("fileInput").addEventListener("change", (e) => {
+  handleSelectedFilesToSend(e.target.files);
+});
+
+// Drag & drop files directly onto #chatLog
+const chatLogEl = $("chatLog");
+chatLogEl.addEventListener("dragover", (e) => {
+  e.preventDefault();
+  if (isPeerConnected(activePeerEmail)) chatLogEl.classList.add("drag-over");
+});
+chatLogEl.addEventListener("dragleave", () => chatLogEl.classList.remove("drag-over"));
+chatLogEl.addEventListener("drop", (e) => {
+  e.preventDefault();
+  chatLogEl.classList.remove("drag-over");
+  if (e.dataTransfer?.files?.length) {
+    handleSelectedFilesToSend(e.dataTransfer.files);
+  }
+});
 
 // --- Mic/Cam Permission Modal (Hardware-Aware) ---
 function refreshPermModalUI() {
@@ -697,7 +1701,7 @@ $("toggleMicPermBtn").addEventListener("click", async () => {
     permState.micAllowed = false;
     if (localStream) localStream.getAudioTracks().forEach(t => { t.stop(); localStream.removeTrack(t); });
   }
-  await chrome.storage.local.set({ permState });
+  await Vault.setLocal("permState", permState);
   refreshPermModalUI();
 });
 
@@ -717,7 +1721,7 @@ $("toggleCamPermBtn").addEventListener("click", async () => {
     if (localStream) localStream.getVideoTracks().forEach(t => { t.stop(); localStream.removeTrack(t); });
     $("localVideo").classList.add("hidden");
   }
-  await chrome.storage.local.set({ permState });
+  await Vault.setLocal("permState", permState);
   refreshPermModalUI();
 });
 
@@ -747,7 +1751,9 @@ function startP2pWatchdog() {
       return;
     }
 
-    if (Date.now() - lastPeerActivityTs > P2P_TIMEOUT_MS) {
+    // Do not falsely time out while saturating a slow uplink during active encrypted file transfer
+    const sendingLargeFile = activeOutgoingSending && dataChannel.bufferedAmount > 0 && pc.iceConnectionState === "connected";
+    if (!sendingLargeFile && Date.now() - lastPeerActivityTs > P2P_TIMEOUT_MS) {
       stopP2pWatchdog();
       await terminateAllConnections(false);
       addSystemMessage("Peer unresponsive (heartbeat timeout). Connection torn down.");
@@ -769,6 +1775,7 @@ function startP2pWatchdog() {
 // --- Terminate All Open Connections ---
 async function terminateAllConnections(notifyPeer = true) {
   stopP2pWatchdog();
+  clearPendingTransfers();
   if (notifyPeer && activePeerEmail) {
     sendSignal({ type: "hangup", to: activePeerEmail, from: currentUser?.email });
   }
@@ -795,13 +1802,14 @@ async function terminateAllConnections(notifyPeer = true) {
   $("camBtn").textContent = "Request Video";
   pendingIceCandidates = [];
   activePeerEmail = null;
+  await closeAllOpenSessions();
   CryptoLayer.reset();
   updatePqcIndicator(false);
-  await closeAllOpenSessions();
 }
 
 async function forceReloadExtension() {
   await terminateAllConnections(true);
+  handleLockVault(true);
   if (ws) {
     try { ws.close(); } catch {}
     ws = null;
@@ -820,14 +1828,18 @@ $("googleLoginBtn").addEventListener("click", () => {
       $("authStatus").textContent = "Login failed: " + (res?.error || "Unknown");
       return;
     }
+    await storageReadyPromise;
     currentUser = res.profile;
-    await chrome.storage.local.set({ savedUser: currentUser, savedServerUrl: $("serverUrl").value.trim() });
+    await Vault.setLocal("savedUser", currentUser);
+    await Vault.setLocal("savedServerUrl", $("serverUrl").value.trim());
     enterApp();
   });
 });
 
 $("bioUnlockBtn").addEventListener("click", async () => {
-  const { savedUser, bioCredId } = await chrome.storage.local.get(["savedUser", "bioCredId"]);
+  await storageReadyPromise;
+  const savedUser = await Vault.getLocal("savedUser", null);
+  const { bioCredId } = await chrome.storage.local.get(["bioCredId"]);
   if (!savedUser) {
     $("authStatus").textContent = "Sign in with Google once first to bind biometrics.";
     return;
@@ -838,26 +1850,20 @@ $("bioUnlockBtn").addEventListener("click", async () => {
         publicKey: {
           challenge: crypto.getRandomValues(new Uint8Array(32)),
           rp: { name: "Secure Comm Extension" },
-          user: { id: new TextEncoder().encode(savedUser.email), name: savedUser.email, displayName: savedUser.name || savedUser.email },
+          user: { id: encUtf8.encode(savedUser.email), name: savedUser.email, displayName: savedUser.name || savedUser.email },
           pubKeyCredParams: [
-            { type: "public-key", alg: -7 },   // ES256
-            { type: "public-key", alg: -257 }  // RS256
+            { type: "public-key", alg: -7 },
+            { type: "public-key", alg: -257 }
           ],
           authenticatorSelection: { authenticatorAttachment: "platform", userVerification: "required" }
         }
       });
       await chrome.storage.local.set({ bioCredId: Array.from(new Uint8Array(cred.rawId)) });
     } else {
-      await navigator.credentials.get({
-        publicKey: {
-          challenge: crypto.getRandomValues(new Uint8Array(32)),
-          allowCredentials: [{ type: "public-key", id: new Uint8Array(bioCredId) }],
-          userVerification: "required"
-        }
-      });
+      await Vault.verifyBiometric(null);
     }
     currentUser = savedUser;
-    await chrome.storage.local.set({ savedServerUrl: $("serverUrl").value.trim() });
+    await Vault.setLocal("savedServerUrl", $("serverUrl").value.trim());
     enterApp();
   } catch (err) {
     $("authStatus").textContent = "Biometric failed: " + err.message;
@@ -866,8 +1872,10 @@ $("bioUnlockBtn").addEventListener("click", async () => {
 
 $("logoutBtn").addEventListener("click", async () => {
   await terminateAllConnections(true);
+  handleLockVault(true);
   closeSignalingSocket();
   activePeerEmail = null;
+  selectedContactChipEmail = null;
   $("appSection").classList.add("hidden");
   $("authSection").classList.remove("hidden");
   $("chatLog").innerHTML = "";
@@ -878,6 +1886,7 @@ window.addEventListener("beforeunload", () => {
   if (activePeerEmail) {
     sendSignal({ type: "hangup", to: activePeerEmail, from: currentUser?.email });
   }
+  handleLockVault(true);
   closeAllOpenSessions();
 });
 
@@ -890,13 +1899,15 @@ async function enterApp() {
 
   await detectHardware();
 
-  const stored = await chrome.storage.local.get(["nicknames", "callHistory", "importedContacts"]);
-  if (stored.nicknames) nicknames = stored.nicknames;
-  if (stored.callHistory) callHistory = stored.callHistory;
-  if (stored.importedContacts) importedContacts = stored.importedContacts;
+  nicknames = (await Vault.getLocal("nicknames", {})) || {};
+  callHistory = (await Vault.getLocal("callHistory", [])) || [];
+  importedContacts = (await Vault.getLocal("importedContacts", [])) || [];
   renderHistoryChips();
 
   connectSignaling();
+  // Silently flush any locally queued encrypted sessions to Google Drive if authorized
+  Vault.syncPendingToDrive(currentUser.email, false).catch(() => {});
+
   setTimeout(() => {
     const input = $("msgInput");
     if (input) input.focus();
@@ -944,21 +1955,17 @@ function connectSignaling() {
     }, wsReconnectDelay);
   };
 
-  ws.onerror = () => {
-    // onclose will handle automatic reconnection
-  };
+  ws.onerror = () => {};
 }
 
-// --- WebRTC with Insertable Streams ---
+// --- WebRTC with Insertable Streams & Binary Encrypted File Channel ---
 async function flushPendingIceCandidates() {
   if (!pc || !pc.remoteDescription) return;
   const queued = pendingIceCandidates.splice(0, pendingIceCandidates.length);
   for (const cand of queued) {
     try {
       await pc.addIceCandidate(new RTCIceCandidate(cand));
-    } catch {
-      // Ignore stale candidates if peer connection state changed
-    }
+    } catch {}
   }
 }
 
@@ -1019,6 +2026,9 @@ function createPeerConnection(peerEmail) {
 
 function setupDataChannel(dc, modeLabel = "Chat") {
   dataChannel = dc;
+  dataChannel.binaryType = "arraybuffer";
+  dataChannel.bufferedAmountLowThreshold = DC_LOW_WATER;
+
   dataChannel.onopen = async () => {
     addSystemMessage(`Secure PQC connection open with ${getDisplayName(activePeerEmail)}`);
     startP2pWatchdog();
@@ -1039,6 +2049,17 @@ function setupDataChannel(dc, modeLabel = "Chat") {
   };
   dataChannel.onmessage = async (e) => {
     if (!CryptoLayer.isReady()) return;
+
+    // Binary encrypted file chunk frame
+    if (e.data instanceof ArrayBuffer) {
+      await handleIncomingBinaryFrame(e.data);
+      return;
+    }
+    if (e.data instanceof Blob) {
+      await handleIncomingBinaryFrame(await e.data.arrayBuffer());
+      return;
+    }
+
     let data;
     try {
       const raw = await CryptoLayer.decryptText(e.data);
@@ -1058,13 +2079,18 @@ function setupDataChannel(dc, modeLabel = "Chat") {
       } catch {}
       return;
     }
-    if (data.kind === "pong") {
-      return;
-    }
+    if (data.kind === "pong") return;
 
     if (data.kind === "chat") {
       $("typingIndicator").classList.add("hidden");
       addChatMessage({ id: data.id, sender: data.sender, text: data.text, isMe: false });
+      recordTranscriptMessage({
+        id: data.id,
+        sender: getDisplayName(data.sender),
+        isMe: false,
+        text: data.text,
+        ts: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+      });
     } else if (data.kind === "typing") {
       $("typingUser").textContent = `${getDisplayName(data.sender)} is typing`;
       $("typingIndicator").classList.remove("hidden");
@@ -1074,6 +2100,43 @@ function setupDataChannel(dc, modeLabel = "Chat") {
       applyMessageEdit(data.id, data.text);
     } else if (data.kind === "recall") {
       applyMessageRecall(data.id);
+    } else if (data.kind === "file-offer") {
+      await handleIncomingFileOffer(data);
+    } else if (data.kind === "file-accept") {
+      await sendAcceptedOutgoingBatch(data.batchId);
+    } else if (data.kind === "file-decline") {
+      const b = outgoingBatches.get(data.batchId);
+      if (b) {
+        b.ui.actionsEl.innerHTML = "";
+        b.ui.statusEl.textContent = "Declined by peer";
+        outgoingBatches.delete(data.batchId);
+      }
+    } else if (data.kind === "file-cancel") {
+      const b = incomingBatches.get(data.batchId);
+      if (b) {
+        b.ui.actionsEl.innerHTML = "";
+        b.ui.statusEl.textContent = "Cancelled by sender";
+        for (const [, st] of b.files.entries()) {
+          if (st.writable) { try { await st.writable.abort(); } catch {} }
+          st.chunks = [];
+        }
+        incomingBatches.delete(data.batchId);
+      }
+    } else if (data.kind === "file-complete") {
+      await handleIncomingFileComplete(data);
+    } else if (data.kind === "file-saved") {
+      const b = outgoingBatches.get(data.batchId);
+      if (b) {
+        const entry = b.files.get(data.fileId);
+        if (entry) entry.savedConfirmed = Boolean(data.ok);
+        const allDone = Array.from(b.files.values()).every(f => f.savedConfirmed);
+        if (allDone) {
+          b.ui.statusEl.textContent = "Saved by peer ✓";
+          outgoingBatches.delete(data.batchId);
+        } else if (!data.ok) {
+          b.ui.statusEl.textContent = `Peer save error: ${data.error || "Unknown"}`;
+        }
+      }
     }
   };
 }
@@ -1081,7 +2144,7 @@ function setupDataChannel(dc, modeLabel = "Chat") {
 // --- Connection & Call Requests ---
 function requestPqcConnection() {
   const peerEmail = $("peerEmailInput").value.trim();
-  if (!peerEmail) return addSystemMessage("Enter a friend's Gmail address first.");
+  if (!peerEmail) return addSystemMessage("Enter or select a friend's Gmail address first.");
   activePeerEmail = peerEmail;
   sendSignal({ type: "connect-request", to: peerEmail, from: currentUser.email });
   addSystemMessage(`Requesting Secure PQC connection with ${getDisplayName(peerEmail)}...`);
@@ -1099,7 +2162,7 @@ async function openPqcTextOffer(peerEmail) {
 
 async function requestAudioCall() {
   const peerEmail = $("peerEmailInput").value.trim();
-  if (!peerEmail) return addSystemMessage("Enter a friend's Gmail address first.");
+  if (!peerEmail) return addSystemMessage("Enter or select a friend's Gmail address first.");
   await detectHardware();
   if (!hardwareState.hasMic) {
     addSystemMessage("Audio call unavailable: no microphone detected on this machine.");
@@ -1235,7 +2298,6 @@ async function handleSignal(msg) {
   } else if (msg.type === "call-request") {
     await detectHardware();
     if (!hardwareState.hasMic) {
-      // Automatically notify caller that audio capabilities are not available
       sendSignal({
         type: "call-response",
         to: msg.from,
@@ -1260,7 +2322,6 @@ async function handleSignal(msg) {
   } else if (msg.type === "video-request") {
     await detectHardware();
     if (!hardwareState.hasCam) {
-      // Automatically notify caller that camera capabilities are not available
       sendSignal({
         type: "video-response",
         to: msg.from,
@@ -1334,9 +2395,7 @@ async function handleSignal(msg) {
     if (pc && pc.remoteDescription) {
       try {
         await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
-      } catch {
-        // Ignore stale ICE candidates
-      }
+      } catch {}
     } else if (msg.candidate) {
       pendingIceCandidates.push(msg.candidate);
     }
@@ -1384,11 +2443,13 @@ async function sendMessage() {
     return;
   }
   const id = crypto.randomUUID();
+  const ts = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   try {
     const payload = JSON.stringify({ kind: "chat", id, sender: currentUser.email, text });
     const encrypted = await CryptoLayer.encryptText(payload);
     dataChannel.send(encrypted);
     addChatMessage({ id, sender: currentUser.email, text, isMe: true });
+    recordTranscriptMessage({ id, sender: currentUser.email, isMe: true, text, ts });
     $("msgInput").value = "";
     $("msgInput").focus();
   } catch (err) {
