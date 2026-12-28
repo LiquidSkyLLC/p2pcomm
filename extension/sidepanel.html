@@ -548,6 +548,70 @@
     .composer input { flex: 1; }
     .status-text { font-size: 12px; color: var(--muted); }
 
+
+    .chip.connected {
+      background: rgba(34, 197, 94, 0.16);
+      border-color: var(--success);
+      color: #86efac;
+      box-shadow: 0 0 8px rgba(34, 197, 94, 0.25);
+    }
+    .chip.connected .chip-name {
+      font-weight: 600;
+      color: #bbf7d0;
+    }
+    .chip-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--success);
+      box-shadow: 0 0 6px rgba(34, 197, 94, 0.9);
+      flex-shrink: 0;
+    }
+
+    /* Active Secure Connection Banner */
+    #activePeerBanner {
+      background: rgba(34, 197, 94, 0.14);
+      border-bottom: 1px solid rgba(34, 197, 94, 0.45);
+      padding: 6px 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      color: #bbf7d0;
+      flex-shrink: 0;
+    }
+    .active-peer-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .active-peer-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--success);
+      box-shadow: 0 0 8px rgba(34, 197, 94, 0.9);
+      flex-shrink: 0;
+    }
+    #activePeerText {
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    #activePeerSuite {
+      font-size: 10px;
+      color: #86efac;
+      background: rgba(34, 197, 94, 0.18);
+      border: 1px solid rgba(34, 197, 94, 0.35);
+      border-radius: 10px;
+      padding: 1px 6px;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
     /* Standalone Movable / Resizable Window Mode */
     body.standalone-mode {
       min-width: 320px;
@@ -571,7 +635,7 @@
     <div class="menu-toggle-bar">
       <div class="brand-title">
         <span>Secure Comm</span>
-        <span class="ver-pill" id="topVersion">v2.7.1</span>
+        <span class="ver-pill" id="topVersion">v2.7.2</span>
       </div>
       <div class="row">
         <button id="popOutBtn" class="secondary icon-btn" title="Pop out as movable &amp; resizable standalone window">&#8599; Pop Out</button>
@@ -634,6 +698,15 @@
         </div>
         <div id="recentContacts" class="contacts-chips"></div>
       </div>
+    </div>
+
+    <!-- Active Secure Connection Banner -->
+    <div id="activePeerBanner" class="hidden">
+      <div class="active-peer-left">
+        <span class="active-peer-dot"></span>
+        <span id="activePeerText">Connected</span>
+      </div>
+      <span id="activePeerSuite">PQC</span>
     </div>
 
     <!-- 3-Line Scrollable Signaling Messages Area -->
@@ -710,7 +783,7 @@
     <div class="modal-card" style="text-align: center;">
       <h3>About</h3>
       <p style="font-size: 14px; color: var(--text); font-weight: 600;">Secure Comm by LiquidSky LLC</p>
-      <p id="aboutVersionText">Version 2.7.1</p>
+      <p id="aboutVersionText">Version 2.7.2</p>
       <button id="closeAboutModalBtn" class="secondary">Close</button>
     </div>
   </div>

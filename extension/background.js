@@ -27,12 +27,15 @@ if (chrome.windows && chrome.windows.onRemoved) {
 }
 
 async function openStandaloneWindow(autoLogin) {
-  // If already open, focus it instead of opening a duplicate
+  // If already open, restore and focus it instead of opening a duplicate
   if (standaloneWindowId !== null) {
     try {
       const existing = await chrome.windows.get(standaloneWindowId);
       if (existing) {
-        await chrome.windows.update(standaloneWindowId, { focused: true });
+        await chrome.windows.update(standaloneWindowId, {
+          focused: true,
+          state: existing.state === "minimized" ? "normal" : existing.state
+        });
         return { ok: true, windowId: standaloneWindowId, reused: true };
       }
     } catch {
@@ -44,16 +47,29 @@ async function openStandaloneWindow(autoLogin) {
   const createOpts = {
     url: chrome.runtime.getURL(`sidepanel.html?mode=window${autoLogin ? "&autoLogin=1" : ""}`),
     type: "popup",
-    width: Math.max(340, standaloneBounds?.width || 440),
-    height: Math.max(480, standaloneBounds?.height || 740),
+    width: Math.max(360, standaloneBounds?.width || 440),
+    height: Math.max(500, standaloneBounds?.height || 740),
     focused: true
   };
-  if (typeof standaloneBounds?.left === "number" && typeof standaloneBounds?.top === "number") {
+  if (
+    typeof standaloneBounds?.left === "number" &&
+    typeof standaloneBounds?.top === "number" &&
+    standaloneBounds.left >= -2000 &&
+    standaloneBounds.top >= -2000
+  ) {
     createOpts.left = standaloneBounds.left;
     createOpts.top = standaloneBounds.top;
   }
 
-  const win = await chrome.windows.create(createOpts);
+  let win;
+  try {
+    win = await chrome.windows.create(createOpts);
+  } catch {
+    // Fallback without saved coordinates in case monitor layout changed
+    delete createOpts.left;
+    delete createOpts.top;
+    win = await chrome.windows.create(createOpts);
+  }
   standaloneWindowId = win.id;
   return { ok: true, windowId: win.id, reused: false };
 }
@@ -63,6 +79,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     openStandaloneWindow(Boolean(msg.autoLogin))
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (msg.type === "REGISTER_STANDALONE_WINDOW" && typeof msg.windowId === "number") {
+    standaloneWindowId = msg.windowId;
+    sendResponse({ ok: true });
     return true;
   }
 

@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA7xcaItUHOZvJuytPiul3u9y53qoBe+F4i9nbvm0A1Vq9iTWLZHifefqgkWdwFxsJgEDVuN7Nspb+RjJ+BlYwbPk3nPhPt73f0EcSN5YC7P9Nl9CdycM4JOO5KdjNNwRdjEPVrh6jh974o5zCazS3UVAGUNEI3o1aK3vM5DyyR8ztUKPS89XRt8WtFaNbYFDAuvY+lsjRWfflaHn82pvLQiT4JRjZTWiWufbgP8ZeSkNeYsqeMIjjszylxdKucC4veGh1/O91TLt7mbUhrAgTqjUNbuHm/PTr9H4xK9sw4Fva2KMrSzYw0exDVcMgKH5dRU5Vhy1hbxb0MnoKsrSz2QIDAQAB",
   "name": "Secure Comm",
-  "version": "2.7.1",
+  "version": "2.7.2",
   "description": "Secure Comm by LiquidSky LLC \u2014 Post-Quantum Encrypted P2P messaging and A/V communicator.",
   "permissions": [
     "sidePanel",

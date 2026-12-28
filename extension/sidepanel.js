@@ -50,13 +50,53 @@ async function handlePopOutOrDock() {
     const wasLoggedIn = Boolean(currentUser);
     await terminateAllConnections(true);
     closeSignalingSocket();
-    chrome.runtime.sendMessage({ type: "OPEN_STANDALONE_WINDOW", autoLogin: wasLoggedIn }, (res) => {
-      if (res?.ok) {
-        window.close();
-      } else {
-        showToast("Could not pop out window: " + (res?.error || "Unknown error"));
+
+    const targetUrl = chrome.runtime.getURL(`sidepanel.html?mode=window${wasLoggedIn ? "&autoLogin=1" : ""}`);
+    try {
+      const { standaloneBounds } = await chrome.storage.local.get(["standaloneBounds"]);
+      const createOpts = {
+        url: targetUrl,
+        type: "popup",
+        width: Math.max(360, standaloneBounds?.width || 440),
+        height: Math.max(500, standaloneBounds?.height || 740),
+        focused: true
+      };
+      if (
+        typeof standaloneBounds?.left === "number" &&
+        typeof standaloneBounds?.top === "number" &&
+        standaloneBounds.left >= -2000 &&
+        standaloneBounds.top >= -2000
+      ) {
+        createOpts.left = standaloneBounds.left;
+        createOpts.top = standaloneBounds.top;
       }
-    });
+
+      let win;
+      try {
+        win = await chrome.windows.create(createOpts);
+      } catch {
+        delete createOpts.left;
+        delete createOpts.top;
+        win = await chrome.windows.create(createOpts);
+      }
+
+      if (win && win.id) {
+        chrome.runtime.sendMessage({ type: "REGISTER_STANDALONE_WINDOW", windowId: win.id }).catch?.(() => {});
+        setTimeout(() => window.close(), 120);
+      } else {
+        showToast("Could not open standalone window.");
+      }
+    } catch (err) {
+      // Fallback to background service worker if direct call fails
+      chrome.runtime.sendMessage({ type: "OPEN_STANDALONE_WINDOW", autoLogin: wasLoggedIn }, (res) => {
+        if (res?.ok) {
+          setTimeout(() => window.close(), 120);
+        } else {
+          showToast("Pop Out failed: " + (res?.error || err.message));
+          addSystemMessage("Pop Out failed: " + (res?.error || err.message));
+        }
+      });
+    }
   } else {
     // Dock back to Chrome Side Panel
     const wasLoggedIn = Boolean(currentUser);
@@ -375,12 +415,19 @@ function renderHistoryChips() {
 
   orderedEmails.forEach(email => {
     const chip = document.createElement("span");
-    chip.className = "chip";
+    const connected = isPeerConnected(email);
+    chip.className = connected ? "chip connected" : "chip";
+
+    if (connected) {
+      const dot = document.createElement("span");
+      dot.className = "chip-dot";
+      chip.appendChild(dot);
+    }
 
     const nameSpan = document.createElement("span");
     nameSpan.className = "chip-name";
     nameSpan.textContent = getDisplayName(email);
-    nameSpan.title = `${email} — Click to reconnect`;
+    nameSpan.title = connected ? `Connected to ${email}` : `${email} — Click to connect`;
     nameSpan.onclick = () => {
       $("peerEmailInput").value = email;
       requestPqcConnection();
@@ -444,7 +491,42 @@ $("exportHistoryBtn").addEventListener("click", () => {
   URL.revokeObjectURL(url);
 });
 
-// --- PQC Security Indicator ---
+// --- PQC Security Indicator & Active Peer Banner ---
+function isPeerConnected(email) {
+  if (!email || !activePeerEmail) return false;
+  const channelOrMediaUp =
+    (dataChannel && dataChannel.readyState === "open") ||
+    (pc && pc.connectionState === "connected");
+  return (
+    email.toLowerCase() === activePeerEmail.toLowerCase() &&
+    CryptoLayer.isReady() &&
+    channelOrMediaUp
+  );
+}
+
+function updateActiveConnectionBanner() {
+  const banner = $("activePeerBanner");
+  const textEl = $("activePeerText");
+  const suiteEl = $("activePeerSuite");
+  if (!banner) return;
+
+  if (activePeerEmail && isPeerConnected(activePeerEmail)) {
+    const display = getDisplayName(activePeerEmail);
+    const label =
+      display.toLowerCase() !== activePeerEmail.toLowerCase()
+        ? `${display} (${activePeerEmail})`
+        : activePeerEmail;
+    textEl.textContent = `Connected to ${label}`;
+    textEl.title = `Secure connection active with ${label}`;
+    const suite = CryptoLayer.getSuite() || "Secured";
+    suiteEl.textContent = suite.split(" ")[0]; // e.g., ML-KEM-768 or ECDH-P384
+    banner.classList.remove("hidden");
+  } else {
+    banner.classList.add("hidden");
+  }
+  renderHistoryChips();
+}
+
 function updatePqcIndicator(peerAuthenticated) {
   const el = $("pqcStatusIndicator");
   const label = $("pqcStatusLabel");
@@ -455,6 +537,7 @@ function updatePqcIndicator(peerAuthenticated) {
     el.classList.remove("secured");
     label.textContent = "unsecured";
   }
+  updateActiveConnectionBanner();
 }
 
 $("pqcStatusIndicator").addEventListener("click", () => {
@@ -807,7 +890,9 @@ function createPeerConnection(peerEmail) {
     }
   };
   pc.onconnectionstatechange = async () => {
-    if (pc && (pc.connectionState === "failed" || pc.connectionState === "closed")) {
+    if (pc && pc.connectionState === "connected") {
+      updateActiveConnectionBanner();
+    } else if (pc && (pc.connectionState === "failed" || pc.connectionState === "closed")) {
       CryptoLayer.reset();
       updatePqcIndicator(false);
       await closeAllOpenSessions();
@@ -830,6 +915,7 @@ function setupDataChannel(dc, modeLabel = "Chat") {
   dataChannel = dc;
   dataChannel.onopen = async () => {
     addSystemMessage(`Secure PQC connection open with ${getDisplayName(activePeerEmail)}`);
+    updateActiveConnectionBanner();
     if (!activeSessionId) {
       await startHistorySession(activePeerEmail, modeLabel);
     }

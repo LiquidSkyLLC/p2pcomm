@@ -480,8 +480,8 @@
       gap: 10px;
     }
     .msg-wrap { display: flex; flex-direction: column; max-width: 84%; }
-    .msg-wrap.me { align-self: flex-end; align-items: flex-end; }
-    .msg-wrap.peer { align-self: flex-start; align-items: flex-start; }
+    .msg-wrap.me { align-self: flex-start; align-items: flex-start; }
+    .msg-wrap.peer { align-self: flex-end; align-items: flex-end; }
     .msg-sender { font-size: 10px; color: var(--muted); margin-bottom: 2px; padding: 0 4px; }
     .msg {
       padding: 8px 12px;
@@ -490,8 +490,8 @@
       line-height: 1.4;
       word-wrap: break-word;
     }
-    .msg-wrap.me .msg { background: var(--accent); color: #fff; border-bottom-right-radius: 3px; }
-    .msg-wrap.peer .msg { background: var(--surface-2); color: var(--text); border-bottom-left-radius: 3px; }
+    .msg-wrap.me .msg { background: var(--accent); color: #fff; border-bottom-left-radius: 3px; }
+    .msg-wrap.peer .msg { background: #16a34a; color: #fff; border-bottom-right-radius: 3px; }
     .msg.recalled { font-style: italic; opacity: 0.65; }
     .msg-footer {
       display: flex;
@@ -635,7 +635,7 @@
     <div class="menu-toggle-bar">
       <div class="brand-title">
         <span>Secure Comm</span>
-        <span class="ver-pill" id="topVersion">v2.7.2</span>
+        <span class="ver-pill" id="topVersion">v2.7.3</span>
       </div>
       <div class="row">
         <button id="popOutBtn" class="secondary icon-btn" title="Pop out as movable &amp; resizable standalone window">&#8599; Pop Out</button>
@@ -783,7 +783,7 @@
     <div class="modal-card" style="text-align: center;">
       <h3>About</h3>
       <p style="font-size: 14px; color: var(--text); font-weight: 600;">Secure Comm by LiquidSky LLC</p>
-      <p id="aboutVersionText">Version 2.7.2</p>
+      <p id="aboutVersionText">Version 2.7.3</p>
       <button id="closeAboutModalBtn" class="secondary">Close</button>
     </div>
   </div>
