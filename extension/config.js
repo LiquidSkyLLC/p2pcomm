@@ -1,6 +1,6 @@
-// Pre-configured settings for Secure Comm v2.7.20
+// Pre-configured settings for Secure Comm v2.7.21
 export const DEFAULT_SIGNALING_URL = "wss://secure-comm-signaling-674340361768.us-west1.run.app";
-export const EXTENSION_VERSION = "2.7.20";
+export const EXTENSION_VERSION = "2.7.21";
 
 // GitHub repository used for "Share Extension", "Updates", and optional Error Reports (supports Pre-releases)
 export const GITHUB_REPO_OWNER = "LiquidSkyLLC";
@@ -17,3 +17,7 @@ export const DEVELOPER_REPORT_ENDPOINT = "";  // Optional: set an HTTPS POST end
 export const DRIVE_VAULT_FOLDER_NAME = "Secure Comm Vault";
 export const DRIVE_VAULT_KEY_FILENAME = "secure-comm-vault-key.json";
 export const DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file";
+
+// Optional HTTPS endpoint for sending 6-digit Email 2FA verification codes to non-Gmail users
+// Expected: POST { action: "send", email } -> { ok: true } and POST { action: "verify", email, code } -> { ok: true }
+export const AUTH_OTP_ENDPOINT = "";

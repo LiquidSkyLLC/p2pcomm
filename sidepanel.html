@@ -1164,6 +1164,87 @@
       color: var(--muted);
     }
 
+
+    /* Multi-Option Non-Gmail 2FA Auth Panel */
+    .auth-divider {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 10px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      margin: 2px 0;
+    }
+    .auth-divider::before,
+    .auth-divider::after {
+      content: "";
+      flex: 1;
+      height: 1px;
+      background: var(--border);
+    }
+    .non-gmail-box {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      background: #131720;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      text-align: left;
+    }
+    .non-gmail-label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .auth-2fa-grid {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .auth-2fa-btn {
+      width: 100%;
+      padding: 8px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      border-radius: 8px;
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+    .auth-2fa-btn:hover:not(:disabled) {
+      background: #2c3344;
+      border-color: var(--accent);
+    }
+    #emailOtpVerifyBox {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-top: 4px;
+      border-top: 1px solid var(--border);
+    }
+    .otp-row {
+      display: flex;
+      gap: 6px;
+    }
+    #emailOtpInput {
+      letter-spacing: 3px;
+      text-align: center;
+      font-weight: 700;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .auth-note {
+      font-size: 10px;
+      color: var(--muted);
+      line-height: 1.35;
+    }
+
     /* Standalone Movable / Resizable Window Mode */
     body.standalone-mode {
       min-width: 320px;
@@ -1187,7 +1268,7 @@
     <div class="menu-toggle-bar">
       <div class="brand-title">
         <span>Secure Comm</span>
-        <span class="ver-pill" id="topVersion">v2.7.20</span>
+        <span class="ver-pill" id="topVersion">v2.7.21</span>
       </div>
       <div class="row">
         <button id="errorBadgeBtn" class="err-badge-btn hidden" title="View captured diagnostic errors">&#9888; <span id="errorBadgeCount">0</span></button>
@@ -1209,8 +1290,29 @@
   <div id="authSection">
     <h2>Secure Comm</h2>
     <p>End-to-End Encrypted P2P Chat, Files &amp; A/V</p>
-    <button id="googleLoginBtn">Sign in with Google</button>
-    <button id="bioUnlockBtn" class="secondary">Unlock with Biometrics</button>
+    <button id="googleLoginBtn">Sign in with Google (Gmail)</button>
+    <button id="bioUnlockBtn" class="secondary">Quick Unlock (Google Biometrics)</button>
+
+    <div class="auth-divider">or any email with 2FA</div>
+
+    <div class="non-gmail-box">
+      <span class="non-gmail-label">Non-Gmail / Any Email Sign-In</span>
+      <input id="nonGmailEmailInput" type="email" placeholder="you@domain.com" autocomplete="email" />
+      <div class="auth-2fa-grid">
+        <button id="authDeviceBioBtn" class="auth-2fa-btn" type="button" title="Authenticate with Touch ID, Face ID, or Windows Hello">&#128272; Desktop / Laptop Biometrics</button>
+        <button id="authPhonePasskeyBtn" class="auth-2fa-btn" type="button" title="Authenticate via phone passkey (QR) or hardware security key">&#128241; Phone Biometrics / Passkey</button>
+        <button id="authEmailCodeBtn" class="auth-2fa-btn" type="button" title="Send a 6-digit verification code to your email">&#9993; Email Verification Code</button>
+      </div>
+      <div id="emailOtpVerifyBox" class="hidden">
+        <div id="emailOtpHint" class="auth-note"></div>
+        <div class="otp-row">
+          <input id="emailOtpInput" type="text" inputmode="numeric" maxlength="6" placeholder="6-digit code" />
+          <button id="verifyEmailOtpBtn" class="success icon-btn" type="button">Verify</button>
+        </div>
+      </div>
+      <div class="auth-note">2FA session stays active while online and is revoked on Sign Out.</div>
+    </div>
+
     <details class="adv">
       <summary>Server Settings (Auto-configured)</summary>
       <input id="serverUrl" placeholder="wss://secure-comm-signaling-674340361768.us-west1.run.app" />
@@ -1239,7 +1341,7 @@
 
     <div class="connect-bar">
       <div class="row">
-        <input id="peerEmailInput" style="flex:1; min-width:0;" placeholder="Friend's Gmail (e.g. ryw797979@gmail.com)" />
+        <input id="peerEmailInput" style="flex:1; min-width:0;" placeholder="Friend's Email (Gmail or any email)" />
         <button id="connectBtn" class="icon-btn" title="Establish encrypted text &amp; file connection">Connect</button>
         <button id="callBtn" class="call-btn icon-btn" title="Start encrypted Audio Call (add video after)">&#128222; Call</button>
         <button id="disconnectBtn" class="danger icon-btn hidden" title="End the entire secure connection">End</button>
@@ -1398,7 +1500,7 @@
     <div class="modal-card" style="text-align: center;">
       <h3>About</h3>
       <p style="font-size: 14px; color: var(--text); font-weight: 600;">Secure Comm by LiquidSky LLC</p>
-      <p id="aboutVersionText">Version 2.7.20</p>
+      <p id="aboutVersionText">Version 2.7.21</p>
       <button id="closeAboutModalBtn" class="secondary">Close</button>
     </div>
   </div>

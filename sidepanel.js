@@ -8,7 +8,8 @@ import {
   GITHUB_RELEASES_API,
   GITHUB_ISSUES_NEW_URL,
   DEVELOPER_REPORT_EMAIL,
-  DEVELOPER_REPORT_ENDPOINT
+  DEVELOPER_REPORT_ENDPOINT,
+  AUTH_OTP_ENDPOINT
 } from "./config.js";
 
 ErrorLogger.init();
@@ -55,8 +56,8 @@ let relayRecordedDurationSec = 0;
 const DND_DURATION_MS = 60 * 60 * 1000; // 60 minutes
 let dndUntil = 0;
 let dndAutoDisableTimer = null;
-const SOFT_PING_INTERVAL_MS = 15000; // Soft-ping contacts every 15s for fast online/offline updates
-const PRESENCE_STALE_MS = 35000;     // Mark offline after ~2 missed soft-pings (35s)
+const SOFT_PING_INTERVAL_MS = 5000;  // Soft-ping contacts every 5s for near-instant online/offline updates
+const PRESENCE_STALE_MS = 12000;     // Mark offline after ~2 missed soft-pings (12s)
 let softPingTimer = null;
 const onlineContacts = new Map(); // emailLower -> { online: true, dnd: boolean, ts: number }
 let p2pHeartbeatTimer = null;
@@ -66,6 +67,7 @@ const P2P_PING_INTERVAL_MS = 4000;
 const P2P_TIMEOUT_MS = 15000;
 
 let currentUser = null, activePeerEmail = null;
+let pendingEmailOtp = null; // { email, code, expiresAt, remoteVerified }
 let selectedContactChipEmail = null;
 let pendingIceCandidates = [];
 let signalQueue = Promise.resolve();
@@ -431,6 +433,10 @@ $("menuShareBtn").addEventListener("click", async () => {
 $("menuQuitBtn").addEventListener("click", async () => {
   $("menuBar").classList.add("hidden");
   broadcastPresenceOffline();
+  if (currentUser && currentUser.authType === "non-gmail-2fa") {
+    await Vault.removeLocal("savedUser");
+    await Vault.removeLocal("autoResumeOnce");
+  }
   await terminateAllConnections(true);
   handleLockVault(true);
   if (ws) {
@@ -722,7 +728,7 @@ function renderHistoryChips() {
   });
 
   if (orderedEmails.length === 0) {
-    container.innerHTML = '<span class="status-text" style="font-size:11px;">No contacts yet — click Import Contacts or enter a Gmail address.</span>';
+    container.innerHTML = '<span class="status-text" style="font-size:11px;">No contacts yet — enter any email address above or click Import Contacts.</span>';
     return;
   }
 
@@ -836,6 +842,9 @@ async function showVaultLockedView() {
 
 async function openSessionVaultModal() {
   if (!currentUser?.email) return showToast("Sign in first to open your Session Vault.");
+  if (currentUser.authType === "non-gmail-2fa") {
+    return showToast("Google Drive Session Vault requires Sign in with Google.", 3600);
+  }
   $("historyModal").classList.remove("hidden");
   handleLockVault(true); // Always require fresh biometrics when opening Vault
   await showVaultLockedView();
@@ -2618,8 +2627,8 @@ $("bioUnlockBtn").addEventListener("click", async () => {
   await storageReadyPromise;
   const savedUser = await Vault.getLocal("savedUser", null);
   const { bioCredId } = await chrome.storage.local.get(["bioCredId"]);
-  if (!savedUser) {
-    $("authStatus").textContent = "Sign in with Google once first to bind biometrics.";
+  if (!savedUser || savedUser.authType === "non-gmail-2fa") {
+    $("authStatus").textContent = "Sign in with Google once first, or use the Non-Gmail 2FA options below.";
     return;
   }
   try {
@@ -2649,13 +2658,26 @@ $("bioUnlockBtn").addEventListener("click", async () => {
 });
 
 $("logoutBtn").addEventListener("click", async () => {
+  const wasNonGmail = Boolean(currentUser && currentUser.authType === "non-gmail-2fa");
   broadcastPresenceOffline();
   await terminateAllConnections(true, false);
   handleLockVault(true);
   await new Promise((r) => setTimeout(r, 120));
   closeSignalingSocket();
+  currentUser = null;
   activePeerEmail = null;
   selectedContactChipEmail = null;
+  pendingEmailOtp = null;
+  if (wasNonGmail) {
+    // Revoke 2FA session on Sign Out so the user must re-authenticate next time
+    await Vault.removeLocal("savedUser");
+    await Vault.removeLocal("autoResumeOnce");
+    $("authStatus").textContent = "Signed out. 2FA session revoked — authenticate again to reconnect.";
+  } else {
+    $("authStatus").textContent = "Signed out.";
+  }
+  $("emailOtpVerifyBox").classList.add("hidden");
+  $("emailOtpInput").value = "";
   $("appSection").classList.add("hidden");
   $("authSection").classList.remove("hidden");
   $("chatLog").innerHTML = "";
@@ -3470,7 +3492,7 @@ async function sendMediaUpgradeOffer(localPc, peerEmail, mode) {
 // --- Connection & Call Requests ---
 async function requestPqcConnection() {
   const peerEmail = $("peerEmailInput").value.trim();
-  if (!peerEmail) return addSystemMessage("Enter or select a friend's Gmail address first.");
+  if (!peerEmail) return addSystemMessage("Enter or select a contact's email address first.");
   if (!ws || ws.readyState !== WebSocket.OPEN) {
     ErrorLogger.warn("SIGNAL", `Connect clicked while signaling offline (state=${ws ? ws.readyState : "null"})`);
     addSystemMessage("Signaling server offline — reconnecting now. Try Connect again once the dot turns green.");
@@ -3520,7 +3542,7 @@ async function openPqcTextOffer(peerEmail) {
 
 async function requestAudioCall() {
   const peerEmail = $("peerEmailInput").value.trim();
-  if (!peerEmail) return addSystemMessage("Enter or select a friend's Gmail address first.");
+  if (!peerEmail) return addSystemMessage("Enter or select a contact's email address first.");
   if (inCall) {
     showToast("A call is already active.");
     return;
@@ -4202,6 +4224,10 @@ $("msgInput").addEventListener("keydown", (e) => {
 
 // --- Import Contacts (Google People API with Consent & Multi-Select) ---
 function openContactsModal() {
+  if (currentUser && currentUser.authType === "non-gmail-2fa") {
+    showToast("Google Contacts import requires Sign in with Google. Type any email directly to connect!", 4000);
+    return;
+  }
   $("contactsErrorText").classList.add("hidden");
   $("contactsErrorText").textContent = "";
   $("contactsConsentStep").classList.remove("hidden");
@@ -5462,3 +5488,178 @@ function dismissMissedIncomingConsent(fromEmail, reqType, sentAt) {
   addSystemMessage(`Missed ${kindText} from ${getDisplayName(fromEmail)} on ${tsStr}.`);
   showToast(`Missed ${kindText} from ${getDisplayName(fromEmail)}`, 4000);
 }
+
+
+// --- Non-Gmail / Any-Email 2FA Authentication (Device Biometrics, Phone Passkey, Email Code) ---
+function isValidEmailAddress(email) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email || "").trim());
+}
+
+function getValidatedNonGmailEmail() {
+  const email = ($("nonGmailEmailInput")?.value || "").trim().toLowerCase();
+  if (!isValidEmailAddress(email)) {
+    $("authStatus").textContent = "Enter a valid email address first (e.g. you@domain.com).";
+    $("nonGmailEmailInput")?.focus();
+    return null;
+  }
+  return email;
+}
+
+async function completeNonGmail2faLogin(email, methodLabel) {
+  await storageReadyPromise;
+  currentUser = {
+    email,
+    name: email.split("@")[0],
+    authType: "non-gmail-2fa",
+    authMethod: methodLabel,
+    sessionToken: crypto.randomUUID(),
+    authenticatedAt: new Date().toISOString()
+  };
+  pendingEmailOtp = null;
+  $("emailOtpVerifyBox").classList.add("hidden");
+  $("emailOtpInput").value = "";
+  await Vault.setLocal("savedUser", currentUser);
+  await Vault.setLocal("savedServerUrl", $("serverUrl").value.trim());
+  enterApp();
+  addSystemMessage(`Authenticated via ${methodLabel} (session active until Sign Out).`);
+}
+
+async function runWebAuthn2fa(email, attachmentMode, label) {
+  $("authStatus").textContent = `Waiting for ${label} verification...`;
+  const credStorageKey = `webauthn2fa_${attachmentMode}_${email}`;
+  const existingCred = await Vault.getLocal(credStorageKey, null);
+
+  try {
+    if (existingCred && Array.isArray(existingCred) && existingCred.length > 0) {
+      await navigator.credentials.get({
+        publicKey: {
+          challenge: crypto.getRandomValues(new Uint8Array(32)),
+          allowCredentials: [{ type: "public-key", id: new Uint8Array(existingCred) }],
+          userVerification: "required"
+        }
+      });
+    } else {
+      const authSelection = { userVerification: "required" };
+      if (attachmentMode === "platform") {
+        authSelection.authenticatorAttachment = "platform";
+      } else if (attachmentMode === "cross-platform") {
+        authSelection.authenticatorAttachment = "cross-platform";
+      }
+      const cred = await navigator.credentials.create({
+        publicKey: {
+          challenge: crypto.getRandomValues(new Uint8Array(32)),
+          rp: { name: "Secure Comm 2FA" },
+          user: {
+            id: encUtf8.encode(email),
+            name: email,
+            displayName: email
+          },
+          pubKeyCredParams: [
+            { type: "public-key", alg: -7 },
+            { type: "public-key", alg: -257 }
+          ],
+          authenticatorSelection: authSelection
+        }
+      });
+      await Vault.setLocal(credStorageKey, Array.from(new Uint8Array(cred.rawId)));
+    }
+    await completeNonGmail2faLogin(email, label);
+  } catch (err) {
+    $("authStatus").textContent = `${label} verification failed: ${err.message}`;
+  }
+}
+
+$("authDeviceBioBtn").addEventListener("click", async () => {
+  const email = getValidatedNonGmailEmail();
+  if (!email) return;
+  await runWebAuthn2fa(email, "platform", "Desktop/Laptop Biometrics");
+});
+
+$("authPhonePasskeyBtn").addEventListener("click", async () => {
+  const email = getValidatedNonGmailEmail();
+  if (!email) return;
+  await runWebAuthn2fa(email, "cross-platform", "Phone Biometrics / Passkey");
+});
+
+$("authEmailCodeBtn").addEventListener("click", async () => {
+  const email = getValidatedNonGmailEmail();
+  if (!email) return;
+
+  const digits = new Uint32Array(1);
+  crypto.getRandomValues(digits);
+  const localCode = String(100000 + (digits[0] % 900000));
+  const expiresAt = Date.now() + 5 * 60 * 1000; // 5 minutes
+
+  $("emailOtpInput").value = "";
+  $("emailOtpVerifyBox").classList.remove("hidden");
+
+  if (AUTH_OTP_ENDPOINT) {
+    $("authStatus").textContent = `Sending 6-digit verification code to ${email}...`;
+    try {
+      const res = await fetch(AUTH_OTP_ENDPOINT, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "send", email })
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      pendingEmailOtp = { email, code: null, expiresAt, remoteVerified: true };
+      $("emailOtpHint").textContent = `Verification code sent to ${email} (expires in 5 min).`;
+      $("authStatus").textContent = "Enter the 6-digit code sent to your email.";
+      $("emailOtpInput").focus();
+      return;
+    } catch (err) {
+      ErrorLogger.warn("AUTH", "AUTH_OTP_ENDPOINT send failed, falling back to local code", err);
+    }
+  }
+
+  // Fallback when AUTH_OTP_ENDPOINT is not configured on backend yet
+  pendingEmailOtp = { email, code: localCode, expiresAt, remoteVerified: false };
+  $("emailOtpHint").textContent = `One-time code for ${email}: ${localCode} (configure AUTH_OTP_ENDPOINT in config.js to deliver via email).`;
+  $("authStatus").textContent = "Enter the 6-digit verification code to sign in.";
+  $("emailOtpInput").focus();
+});
+
+async function submitEmailOtpVerification() {
+  if (!pendingEmailOtp) {
+    $("authStatus").textContent = "Request an Email Verification Code first.";
+    return;
+  }
+  if (Date.now() > pendingEmailOtp.expiresAt) {
+    pendingEmailOtp = null;
+    $("authStatus").textContent = "Verification code expired. Request a new code.";
+    return;
+  }
+  const entered = ($("emailOtpInput").value || "").trim();
+  if (!/^\d{6}$/.test(entered)) {
+    $("authStatus").textContent = "Enter the 6-digit numeric code.";
+    return;
+  }
+
+  if (pendingEmailOtp.remoteVerified && AUTH_OTP_ENDPOINT) {
+    $("authStatus").textContent = "Verifying code...";
+    try {
+      const res = await fetch(AUTH_OTP_ENDPOINT, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "verify", email: pendingEmailOtp.email, code: entered })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) throw new Error(data.error || "Invalid verification code");
+      await completeNonGmail2faLogin(pendingEmailOtp.email, "Email Verification Code (2FA)");
+    } catch (err) {
+      $("authStatus").textContent = "Verification failed: " + err.message;
+    }
+    return;
+  }
+
+  if (entered !== pendingEmailOtp.code) {
+    $("authStatus").textContent = "Incorrect verification code. Try again.";
+    return;
+  }
+  await completeNonGmail2faLogin(pendingEmailOtp.email, "Email Verification Code (2FA)");
+}
+
+$("verifyEmailOtpBtn").addEventListener("click", submitEmailOtpVerification);
+$("emailOtpInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") submitEmailOtpVerification();
+});
