@@ -26,6 +26,15 @@ if (chrome.windows && chrome.windows.onRemoved) {
   });
 }
 
+function bringStandaloneToFront(winId) {
+  const focusOnce = () => {
+    chrome.windows.update(winId, { focused: true, drawAttention: true }).catch(() => {});
+  };
+  focusOnce();
+  setTimeout(focusOnce, 180);
+  setTimeout(focusOnce, 420);
+}
+
 async function openStandaloneWindow(autoLogin) {
   // If already open, restore and focus it instead of opening a duplicate
   if (standaloneWindowId !== null) {
@@ -71,6 +80,7 @@ async function openStandaloneWindow(autoLogin) {
     win = await chrome.windows.create(createOpts);
   }
   standaloneWindowId = win.id;
+  bringStandaloneToFront(win.id);
   return { ok: true, windowId: win.id, reused: false };
 }
 
@@ -84,6 +94,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
   if (msg.type === "REGISTER_STANDALONE_WINDOW" && typeof msg.windowId === "number") {
     standaloneWindowId = msg.windowId;
+    bringStandaloneToFront(msg.windowId);
     sendResponse({ ok: true });
     return true;
   }

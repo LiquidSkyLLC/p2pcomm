@@ -16,6 +16,7 @@ let lastPeerActivityTs = 0;
 const P2P_PING_INTERVAL_MS = 4000;
 const P2P_TIMEOUT_MS = 10000;
 let currentUser = null, activePeerEmail = null;
+let pendingIceCandidates = [];
 let isMuted = false, videoEnabled = false;
 let pendingConsent = null;
 let typingTimer = null, remoteTypingTimer = null;
@@ -47,6 +48,18 @@ if (isStandaloneWindow) {
   document.title = "Secure Comm";
   $("popOutBtn").innerHTML = "&#8601; Dock";
   $("popOutBtn").title = "Dock back into Chrome Side Panel";
+  const focusSelf = () => {
+    window.focus();
+    if (chrome.windows && chrome.windows.getCurrent) {
+      chrome.windows.getCurrent((w) => {
+        if (w && w.id) {
+          chrome.windows.update(w.id, { focused: true }).catch?.(() => {});
+        }
+      });
+    }
+  };
+  focusSelf();
+  setTimeout(focusSelf, 200);
 }
 
 async function handlePopOutOrDock() {
@@ -87,7 +100,8 @@ async function handlePopOutOrDock() {
 
       if (win && win.id) {
         chrome.runtime.sendMessage({ type: "REGISTER_STANDALONE_WINDOW", windowId: win.id }).catch?.(() => {});
-        setTimeout(() => window.close(), 120);
+        chrome.windows.update(win.id, { focused: true, drawAttention: true }).catch?.(() => {});
+        setTimeout(() => window.close(), 60);
       } else {
         showToast("Could not open standalone window.");
       }
@@ -779,6 +793,7 @@ async function terminateAllConnections(notifyPeer = true) {
   videoEnabled = false;
   $("muteBtn").textContent = "Mute";
   $("camBtn").textContent = "Request Video";
+  pendingIceCandidates = [];
   activePeerEmail = null;
   CryptoLayer.reset();
   updatePqcIndicator(false);
@@ -935,8 +950,21 @@ function connectSignaling() {
 }
 
 // --- WebRTC with Insertable Streams ---
+async function flushPendingIceCandidates() {
+  if (!pc || !pc.remoteDescription) return;
+  const queued = pendingIceCandidates.splice(0, pendingIceCandidates.length);
+  for (const cand of queued) {
+    try {
+      await pc.addIceCandidate(new RTCIceCandidate(cand));
+    } catch {
+      // Ignore stale candidates if peer connection state changed
+    }
+  }
+}
+
 function createPeerConnection(peerEmail) {
   if (pc) pc.close();
+  pendingIceCandidates = [];
   activePeerEmail = peerEmail;
   pc = new RTCPeerConnection({ ...STUN_CONFIG, encodedInsertableStreams: true });
 
@@ -1286,6 +1314,7 @@ async function handleSignal(msg) {
       }
     }
     await pc.setRemoteDescription(new RTCSessionDescription(msg.offer));
+    await flushPendingIceCandidates();
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
     sendSignal({ type: "answer", to: msg.from, from: currentUser.email, answer, pqcResp });
@@ -1300,8 +1329,17 @@ async function handleSignal(msg) {
       }
     }
     await pc.setRemoteDescription(new RTCSessionDescription(msg.answer));
-  } else if (msg.type === "ice" && pc) {
-    await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
+    await flushPendingIceCandidates();
+  } else if (msg.type === "ice") {
+    if (pc && pc.remoteDescription) {
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
+      } catch {
+        // Ignore stale ICE candidates
+      }
+    } else if (msg.candidate) {
+      pendingIceCandidates.push(msg.candidate);
+    }
   }
 }
 
