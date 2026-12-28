@@ -1,0 +1,836 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8" />
+  <style>
+    :root {
+      --bg: #0f1117;
+      --surface: #181c24;
+      --surface-2: #222733;
+      --border: #2c3344;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --danger: #ef4444;
+      --success: #22c55e;
+      --text: #f3f4f6;
+      --muted: #9ca3af;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .hidden { display: none !important; }
+
+    /* Top Collapsible Menu Bar */
+    .menu-shell {
+      background: #131720;
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    .menu-toggle-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 5px 10px;
+    }
+    .brand-title {
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.3px;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .ver-pill {
+      font-size: 10px;
+      font-weight: 500;
+      color: var(--muted);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1px 6px;
+    }
+    #menuBar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      padding: 6px 10px 8px;
+      border-top: 1px solid var(--border);
+      background: #10141c;
+    }
+    .menu-item-btn {
+      flex: 1;
+      min-width: 72px;
+      padding: 6px 8px;
+      font-size: 11px;
+      font-weight: 600;
+      border-radius: 6px;
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      cursor: pointer;
+    }
+    .menu-item-btn:hover { background: #2c3344; border-color: var(--accent); }
+    .menu-item-btn.quit-btn { color: #fca5a5; border-color: rgba(239, 68, 68, 0.4); }
+    .menu-item-btn.quit-btn:hover { background: var(--danger); color: #fff; border-color: var(--danger); }
+
+    /* Toast Notification */
+    #toast {
+      position: fixed;
+      bottom: 62px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: #1e293b;
+      color: #f8fafc;
+      border: 1px solid var(--accent);
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-size: 12px;
+      z-index: 100;
+      box-shadow: 0 4px 16px rgba(0,0,0,0.45);
+      white-space: nowrap;
+    }
+
+    #authSection {
+      margin: auto;
+      width: 90%;
+      max-width: 320px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 24px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      text-align: center;
+    }
+    #authSection h2 { font-size: 18px; font-weight: 600; }
+    #authSection p { font-size: 12px; color: var(--muted); }
+    details.adv { text-align: left; font-size: 11px; color: var(--muted); }
+    details.adv summary { cursor: pointer; margin-bottom: 6px; }
+
+    input {
+      width: 100%;
+      padding: 9px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 13px;
+      outline: none;
+    }
+    input:focus { border-color: var(--accent); }
+    button {
+      padding: 9px 14px;
+      border-radius: 8px;
+      border: none;
+      background: var(--accent);
+      color: #fff;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s;
+    }
+    button:hover { background: var(--accent-hover); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.secondary { background: var(--surface-2); color: var(--text); border: 1px solid var(--border); }
+    button.secondary:hover:not(:disabled) { background: #2c3344; }
+    button.success { background: var(--success); color: #052e16; }
+    button.danger { background: var(--danger); }
+    button.icon-btn {
+      padding: 5px 8px;
+      font-size: 11px;
+      border-radius: 6px;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      white-space: nowrap;
+    }
+
+    #pqcStatusIndicator {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background: transparent;
+      border: none;
+      padding: 2px 5px;
+      cursor: pointer;
+      gap: 3px;
+    }
+    #pqcStatusIndicator:hover { background: rgba(255,255,255,0.05); border-radius: 6px; }
+    .pqc-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--danger);
+      box-shadow: 0 0 6px rgba(239, 68, 68, 0.7);
+    }
+    .pqc-label {
+      font-size: 10px;
+      font-weight: 600;
+      text-transform: lowercase;
+      color: var(--danger);
+      line-height: 1;
+    }
+    #pqcStatusIndicator.secured .pqc-dot {
+      background: #3b82f6;
+      box-shadow: 0 0 8px rgba(59, 130, 246, 0.9);
+      animation: blueBlink 1.4s infinite ease-in-out;
+    }
+    #pqcStatusIndicator.secured .pqc-label {
+      color: #60a5fa;
+    }
+    @keyframes blueBlink {
+      0%, 100% { opacity: 1; transform: scale(1); box-shadow: 0 0 10px rgba(59, 130, 246, 0.95); }
+      50% { opacity: 0.35; transform: scale(0.85); box-shadow: 0 0 2px rgba(59, 130, 246, 0.3); }
+    }
+
+    #appSection { display: flex; flex-direction: column; flex: 1; min-height: 0; position: relative; }
+    header {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 7px 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .user-info { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--danger); flex-shrink: 0; }
+    .dot.online { background: var(--success); }
+    #userEmail { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    .connect-bar {
+      background: var(--surface);
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .row { display: flex; gap: 5px; align-items: center; }
+
+    /* Dedicated 3-Line Scrollable Signaling Messages Area */
+    #signalLog {
+      background: #0c0f16;
+      border-bottom: 1px solid var(--border);
+      padding: 4px 10px;
+      height: 54px;          /* Strictly 3 lines (3 * 15px + padding) */
+      min-height: 54px;
+      max-height: 54px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      font-size: 11px;
+      line-height: 15px;
+      color: var(--muted);
+    }
+    .sig-line {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      flex-shrink: 0;
+    }
+
+    .history-section {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .history-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .history-title {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      color: var(--muted);
+    }
+    .link-btn {
+      background: none;
+      border: none;
+      color: #60a5fa;
+      font-size: 10px;
+      padding: 0;
+      cursor: pointer;
+      text-decoration: underline;
+    }
+    .link-btn:hover { background: none; color: #93c5fd; }
+    .contacts-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      max-height: 78px;
+      overflow-y: auto;
+    }
+    .chip {
+      font-size: 11px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 4px 8px;
+      border-radius: 12px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .chip-name { cursor: pointer; }
+    .chip-name:hover { color: #60a5fa; }
+    .chip-edit {
+      background: none;
+      border: none;
+      color: var(--muted);
+      font-size: 11px;
+      padding: 0 2px;
+      cursor: pointer;
+      line-height: 1;
+    }
+    .chip-edit:hover { color: var(--text); background: none; }
+
+    .modal-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.72);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 60;
+      padding: 16px;
+    }
+    .modal-card {
+      width: 100%;
+      max-width: 340px;
+      max-height: 80vh;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .modal-card h3 { font-size: 15px; }
+    .modal-card p { font-size: 12px; color: var(--muted); line-height: 1.45; }
+    .perm-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: var(--surface-2);
+      padding: 10px;
+      border-radius: 8px;
+      font-size: 12px;
+    }
+    #callHistoryList {
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-height: 52vh;
+    }
+    .log-item {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .log-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+    }
+    .log-peer { font-weight: 600; font-size: 12px; color: var(--text); }
+    .log-sub { font-size: 10px; color: var(--muted); }
+    .badge-open {
+      background: rgba(34, 197, 94, 0.18);
+      color: #4ade80;
+      border: 1px solid rgba(34, 197, 94, 0.4);
+      padding: 1px 6px;
+      border-radius: 10px;
+      font-size: 10px;
+      font-weight: 600;
+    }
+    /* Import Contacts Picker */
+    .contacts-toolbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .contacts-toolbar label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      color: var(--text);
+      font-weight: 600;
+    }
+    .contacts-toolbar input[type="checkbox"],
+    .contact-pick-row input[type="checkbox"] {
+      width: auto;
+      margin: 0;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+    #contactsPickerList {
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 44vh;
+    }
+    .contact-pick-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 9px;
+      cursor: pointer;
+    }
+    .contact-pick-row:hover { border-color: var(--accent); }
+    .contact-pick-info {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      flex: 1;
+    }
+    .contact-pick-name {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .contact-pick-email {
+      font-size: 10px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    #consentBanner {
+      background: #1e293b;
+      border-bottom: 1px solid var(--accent);
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      font-size: 12px;
+    }
+    #consentBanner .row { justify-content: flex-end; }
+
+    #videoStage {
+      position: relative;
+      background: #000;
+      border-bottom: 1px solid var(--border);
+    }
+    #remoteVideo { width: 100%; max-height: 200px; display: block; object-fit: cover; }
+    #audioOnlyPlaceholder {
+      padding: 20px 12px;
+      text-align: center;
+      font-size: 13px;
+      color: var(--muted);
+      background: #111622;
+    }
+    #localVideo {
+      position: absolute;
+      bottom: 44px;
+      right: 10px;
+      width: 88px;
+      height: 66px;
+      border-radius: 8px;
+      border: 1px solid rgba(255,255,255,0.25);
+      object-fit: cover;
+      background: #111;
+    }
+    .call-controls {
+      display: flex;
+      justify-content: center;
+      gap: 8px;
+      padding: 8px;
+      background: rgba(15, 17, 23, 0.92);
+    }
+
+    #chatLog {
+      flex: 1;
+      overflow-y: auto;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .msg-wrap { display: flex; flex-direction: column; max-width: 84%; }
+    .msg-wrap.me { align-self: flex-end; align-items: flex-end; }
+    .msg-wrap.peer { align-self: flex-start; align-items: flex-start; }
+    .msg-sender { font-size: 10px; color: var(--muted); margin-bottom: 2px; padding: 0 4px; }
+    .msg {
+      padding: 8px 12px;
+      border-radius: 12px;
+      font-size: 13px;
+      line-height: 1.4;
+      word-wrap: break-word;
+    }
+    .msg-wrap.me .msg { background: var(--accent); color: #fff; border-bottom-right-radius: 3px; }
+    .msg-wrap.peer .msg { background: var(--surface-2); color: var(--text); border-bottom-left-radius: 3px; }
+    .msg.recalled { font-style: italic; opacity: 0.65; }
+    .msg-footer {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 3px;
+      font-size: 10px;
+      color: var(--muted);
+      padding: 0 4px;
+    }
+    .msg-actions { display: none; gap: 6px; }
+    .msg-wrap.me:hover .msg-actions { display: inline-flex; }
+    .msg-action-link {
+      background: none;
+      border: none;
+      color: var(--muted);
+      font-size: 10px;
+      padding: 0;
+      cursor: pointer;
+      text-decoration: underline;
+    }
+    .msg-action-link:hover { color: var(--text); background: none; }
+
+    #typingIndicator {
+      padding: 4px 14px 8px;
+      font-size: 11px;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .typing-dots { display: inline-flex; gap: 3px; }
+    .typing-dots span {
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: var(--muted);
+      animation: bounce 1.2s infinite ease-in-out;
+    }
+    .typing-dots span:nth-child(2) { animation-delay: 0.2s; }
+    .typing-dots span:nth-child(3) { animation-delay: 0.4s; }
+    @keyframes bounce {
+      0%, 80%, 100% { transform: translateY(0); opacity: 0.4; }
+      40% { transform: translateY(-4px); opacity: 1; }
+    }
+
+    .composer {
+      background: var(--surface);
+      border-top: 1px solid var(--border);
+      padding: 10px 12px;
+      display: flex;
+      gap: 8px;
+    }
+    .composer input { flex: 1; }
+    .status-text { font-size: 12px; color: var(--muted); }
+
+
+    .chip.connected {
+      background: rgba(34, 197, 94, 0.16);
+      border-color: var(--success);
+      color: #86efac;
+      box-shadow: 0 0 8px rgba(34, 197, 94, 0.25);
+    }
+    .chip.connected .chip-name {
+      font-weight: 600;
+      color: #bbf7d0;
+    }
+    .chip-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--success);
+      box-shadow: 0 0 6px rgba(34, 197, 94, 0.9);
+      flex-shrink: 0;
+    }
+
+    /* Active Secure Connection Banner */
+    #activePeerBanner {
+      background: rgba(34, 197, 94, 0.14);
+      border-bottom: 1px solid rgba(34, 197, 94, 0.45);
+      padding: 6px 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      color: #bbf7d0;
+      flex-shrink: 0;
+    }
+    .active-peer-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .active-peer-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--success);
+      box-shadow: 0 0 8px rgba(34, 197, 94, 0.9);
+      flex-shrink: 0;
+    }
+    #activePeerText {
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    #activePeerSuite {
+      font-size: 10px;
+      color: #86efac;
+      background: rgba(34, 197, 94, 0.18);
+      border: 1px solid rgba(34, 197, 94, 0.35);
+      border-radius: 10px;
+      padding: 1px 6px;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    /* Standalone Movable / Resizable Window Mode */
+    body.standalone-mode {
+      min-width: 320px;
+      min-height: 460px;
+    }
+    body.standalone-mode #remoteVideo {
+      max-height: 45vh;
+    }
+    body.standalone-mode #localVideo {
+      width: 112px;
+      height: 84px;
+    }
+    body.standalone-mode .modal-card {
+      max-width: min(440px, 92vw);
+    }
+  </style>
+</head>
+<body>
+  <!-- Collapsible Menu Bar (always accessible) -->
+  <div class="menu-shell">
+    <div class="menu-toggle-bar">
+      <div class="brand-title">
+        <span>Secure Comm</span>
+        <span class="ver-pill" id="topVersion">v2.7.2</span>
+      </div>
+      <div class="row">
+        <button id="popOutBtn" class="secondary icon-btn" title="Pop out as movable &amp; resizable standalone window">&#8599; Pop Out</button>
+        <button id="menuToggleBtn" class="secondary icon-btn" title="Toggle Menu">&#9776; Menu</button>
+      </div>
+    </div>
+    <div id="menuBar" class="hidden">
+      <button id="menuAboutBtn" class="menu-item-btn">About</button>
+      <button id="menuUpdatesBtn" class="menu-item-btn">Updates</button>
+      <button id="menuShareBtn" class="menu-item-btn">Share Extension</button>
+      <button id="menuQuitBtn" class="menu-item-btn quit-btn">Quit</button>
+    </div>
+  </div>
+
+  <!-- Login View -->
+  <div id="authSection">
+    <h2>Secure Comm</h2>
+    <p>Post-Quantum Encrypted P2P Chat &amp; A/V</p>
+    <button id="googleLoginBtn">Sign in with Google</button>
+    <button id="bioUnlockBtn" class="secondary">Unlock with Biometrics</button>
+    <details class="adv">
+      <summary>Server Settings (Auto-configured)</summary>
+      <input id="serverUrl" placeholder="wss://secure-comm-signaling-674340361768.us-west1.run.app" />
+    </details>
+    <div id="authStatus" class="status-text"></div>
+  </div>
+
+  <!-- Main Messenger View -->
+  <div id="appSection" class="hidden">
+    <header>
+      <div class="user-info">
+        <span id="connDot" class="dot"></span>
+        <span id="userEmail">Not signed in</span>
+      </div>
+      <div class="row">
+        <button id="pqcStatusIndicator" title="Click to view encryption fingerprint">
+          <span class="pqc-dot"></span>
+          <span id="pqcStatusLabel" class="pqc-label">unsecured</span>
+        </button>
+        <button id="permBtn" class="secondary icon-btn">Mic/Cam</button>
+        <button id="reloadExtBtn" class="secondary icon-btn" title="Reload extension">&#8635;</button>
+        <button id="logoutBtn" class="secondary icon-btn">Sign Out</button>
+      </div>
+    </header>
+
+    <div class="connect-bar">
+      <div class="row">
+        <input id="peerEmailInput" placeholder="Friend's Gmail (e.g. ryw797979@gmail.com)" />
+        <button id="connectBtn" class="icon-btn">Connect</button>
+        <button id="callBtn" class="secondary icon-btn">Call</button>
+        <button id="disconnectBtn" class="danger icon-btn hidden">End</button>
+      </div>
+      <div id="historySection" class="history-section">
+        <div class="history-header">
+          <span class="history-title">Contacts (click to connect, &#9998; to rename)</span>
+          <div class="row" style="gap: 10px;">
+            <button id="importContactsBtn" class="link-btn">Import Contacts</button>
+            <button id="openLogBtn" class="link-btn">Call Log</button>
+          </div>
+        </div>
+        <div id="recentContacts" class="contacts-chips"></div>
+      </div>
+    </div>
+
+    <!-- Active Secure Connection Banner -->
+    <div id="activePeerBanner" class="hidden">
+      <div class="active-peer-left">
+        <span class="active-peer-dot"></span>
+        <span id="activePeerText">Connected</span>
+      </div>
+      <span id="activePeerSuite">PQC</span>
+    </div>
+
+    <!-- 3-Line Scrollable Signaling Messages Area -->
+    <div id="signalLog" title="Signaling &amp; Status Log"></div>
+
+    <div id="consentBanner" class="hidden">
+      <span id="consentText"></span>
+      <div class="row">
+        <button id="consentAllowBtn" class="success icon-btn">Allow</button>
+        <button id="consentDenyBtn" class="danger icon-btn">Deny</button>
+      </div>
+    </div>
+
+    <div id="videoStage" class="hidden">
+      <div id="audioOnlyPlaceholder">Audio Call Active (Video Off)</div>
+      <video id="remoteVideo" class="hidden" autoplay playsinline></video>
+      <video id="localVideo" class="hidden" autoplay playsinline muted></video>
+      <div class="call-controls">
+        <button id="muteBtn" class="secondary icon-btn">Mute</button>
+        <button id="camBtn" class="secondary icon-btn">Request Video</button>
+        <button id="hangupBtn" class="danger icon-btn">End Call</button>
+      </div>
+    </div>
+
+    <div id="chatLog"></div>
+
+    <div id="typingIndicator" class="hidden">
+      <span id="typingUser"></span>
+      <span class="typing-dots"><span></span><span></span><span></span></span>
+    </div>
+
+    <div class="composer">
+      <input id="msgInput" placeholder="Type a message... (Enter to send)" />
+      <button id="sendBtn">Send</button>
+    </div>
+  </div>
+
+  <!-- Mic/Cam Permission Modal -->
+  <div id="permModal" class="modal-overlay hidden">
+    <div class="modal-card">
+      <h3>Microphone &amp; Camera Access</h3>
+      <div class="perm-row" id="micPermRow">
+        <div>
+          <strong>Microphone</strong>
+          <div id="micPermState" class="status-text">Detecting...</div>
+        </div>
+        <button id="toggleMicPermBtn" class="secondary icon-btn">Allow</button>
+      </div>
+      <div class="perm-row" id="camPermRow">
+        <div>
+          <strong>Camera</strong>
+          <div id="camPermState" class="status-text">Detecting...</div>
+        </div>
+        <button id="toggleCamPermBtn" class="secondary icon-btn">Allow</button>
+      </div>
+      <button id="closePermModalBtn" class="secondary">Close</button>
+    </div>
+  </div>
+
+  <!-- Call & Connection History Modal -->
+  <div id="historyModal" class="modal-overlay hidden">
+    <div class="modal-card">
+      <div class="history-header">
+        <h3>Call &amp; Connection History</h3>
+        <button id="exportHistoryBtn" class="link-btn">Export JSON</button>
+      </div>
+      <div id="callHistoryList"></div>
+      <button id="closeHistoryModalBtn" class="secondary">Close</button>
+    </div>
+  </div>
+
+  <!-- About Modal -->
+  <div id="aboutModal" class="modal-overlay hidden">
+    <div class="modal-card" style="text-align: center;">
+      <h3>About</h3>
+      <p style="font-size: 14px; color: var(--text); font-weight: 600;">Secure Comm by LiquidSky LLC</p>
+      <p id="aboutVersionText">Version 2.7.2</p>
+      <button id="closeAboutModalBtn" class="secondary">Close</button>
+    </div>
+  </div>
+
+  <!-- Updates Modal -->
+  <div id="updatesModal" class="modal-overlay hidden">
+    <div class="modal-card">
+      <h3>Extension Updates</h3>
+      <p id="updateStatusText">Checking for updates...</p>
+      <div id="updateActions" class="row hidden" style="justify-content: flex-end;">
+        <button id="downloadUpdateBtn" class="success icon-btn">Download Update</button>
+        <button id="reloadAfterUpdateBtn" class="secondary icon-btn">&#8635; Reload</button>
+      </div>
+      <button id="closeUpdatesModalBtn" class="secondary">Close</button>
+    </div>
+  </div>
+
+  <!-- Import Contacts Modal -->
+  <div id="contactsModal" class="modal-overlay hidden">
+    <div class="modal-card">
+      <h3>Import Contacts</h3>
+      <div id="contactsConsentStep" style="display: flex; flex-direction: column; gap: 10px;">
+        <p>Allow Secure Comm read-only access to your Google Contacts to choose one, multiple, or all contacts to import.</p>
+        <div id="contactsErrorText" class="status-text hidden" style="color: #fca5a5;"></div>
+        <div class="row" style="justify-content: flex-end;">
+          <button id="cancelContactsBtn" class="secondary icon-btn">Cancel</button>
+          <button id="allowContactsBtn" class="success icon-btn">Allow &amp; Load Contacts</button>
+        </div>
+      </div>
+      <div id="contactsPickerStep" class="hidden" style="display: flex; flex-direction: column; gap: 8px;">
+        <input id="contactsSearchInput" placeholder="Search contacts by name or email..." />
+        <div class="contacts-toolbar">
+          <label><input type="checkbox" id="selectAllContactsChk" /> Select All</label>
+          <span id="contactsCountText">0 selected</span>
+        </div>
+        <div id="contactsPickerList"></div>
+        <div class="row" style="justify-content: flex-end;">
+          <button id="closeContactsModalBtn" class="secondary icon-btn">Cancel</button>
+          <button id="confirmImportBtn" class="success icon-btn" disabled>Import Selected (0)</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="hidden"></div>
+
+  <script type="module" src="sidepanel.js"></script>
+</body>
+</html>
