@@ -52,6 +52,9 @@ let relayRecordedDurationSec = 0;
 const DND_DURATION_MS = 60 * 60 * 1000; // 60 minutes
 let dndUntil = 0;
 let dndAutoDisableTimer = null;
+const SOFT_PING_INTERVAL_MS = 15000; // Soft-ping contacts every 15s for fast online/offline updates
+const PRESENCE_STALE_MS = 35000;     // Mark offline after ~2 missed soft-pings (35s)
+let softPingTimer = null;
 const onlineContacts = new Map(); // emailLower -> { online: true, dnd: boolean, ts: number }
 let p2pHeartbeatTimer = null;
 let p2pDisconnectTimer = null;
@@ -424,6 +427,7 @@ $("menuShareBtn").addEventListener("click", async () => {
 
 $("menuQuitBtn").addEventListener("click", async () => {
   $("menuBar").classList.add("hidden");
+  broadcastPresenceOffline();
   await terminateAllConnections(true);
   handleLockVault(true);
   if (ws) {
@@ -724,7 +728,7 @@ function renderHistoryChips() {
     const connected = isPeerConnected(email);
     const selected = selectedContactChipEmail && selectedContactChipEmail.toLowerCase() === email.toLowerCase();
     const presence = onlineContacts.get(email.toLowerCase());
-    const isOnline = Boolean(presence && presence.online && Date.now() - presence.ts < 150000);
+    const isOnline = Boolean(presence && presence.online && Date.now() - presence.ts < PRESENCE_STALE_MS);
     const isPeerDnd = Boolean(isOnline && presence.dnd);
 
     if (connected) {
@@ -2641,6 +2645,7 @@ $("bioUnlockBtn").addEventListener("click", async () => {
 });
 
 $("logoutBtn").addEventListener("click", async () => {
+  broadcastPresenceOffline();
   await terminateAllConnections(true, false);
   handleLockVault(true);
   await new Promise((r) => setTimeout(r, 120));
@@ -2654,6 +2659,7 @@ $("logoutBtn").addEventListener("click", async () => {
 });
 
 window.addEventListener("beforeunload", () => {
+  broadcastPresenceOffline();
   if (activePeerEmail) {
     sendSignal({ type: "hangup", to: activePeerEmail, from: currentUser?.email });
   }
@@ -2714,6 +2720,7 @@ function startWsKeepalive(targetWs) {
 function closeSignalingSocket() {
   intentionalWsClose = true;
   stopWsKeepalive();
+  stopSoftPingPoller();
   stopRelayPoller();
   if (wsReconnectTimer) {
     clearTimeout(wsReconnectTimer);
@@ -2760,11 +2767,12 @@ function connectSignaling() {
     $("connDot").classList.add("online");
     sendSignal({ type: "register", email: currentUser.email });
     startWsKeepalive(currentWs);
+    startSoftPingPoller();
     startRelayPoller();
     setTimeout(() => {
       softPingAllContacts();
       pollPendingRelays();
-    }, 1000);
+    }, 800);
     addSystemMessage(`Connected to signaling server (v${EXTENSION_VERSION}).`);
   };
 
@@ -3826,6 +3834,12 @@ async function handleSignal(msg) {
   } else if (msg.type === "presence-pong") {
     handlePresencePong(msg);
     return;
+  } else if (msg.type === "presence-offline") {
+    const senderLower = String(msg.from || "").toLowerCase();
+    if (senderLower && onlineContacts.delete(senderLower)) {
+      renderHistoryChips();
+    }
+    return;
   } else if (msg.type === "relay-offer") {
     handleIncomingRelayOffer(msg);
     return;
@@ -4637,13 +4651,38 @@ function getAllKnownContactEmails() {
   return Array.from(seen);
 }
 
+function stopSoftPingPoller() {
+  if (softPingTimer) {
+    clearInterval(softPingTimer);
+    softPingTimer = null;
+  }
+}
+
+function startSoftPingPoller() {
+  stopSoftPingPoller();
+  softPingTimer = setInterval(() => {
+    softPingAllContacts();
+  }, SOFT_PING_INTERVAL_MS);
+}
+
+function broadcastPresenceOffline() {
+  if (!currentUser || !ws || ws.readyState !== WebSocket.OPEN) return;
+  const emails = getAllKnownContactEmails();
+  emails.forEach((email) => {
+    sendSignal({
+      type: "presence-offline",
+      to: email,
+      from: currentUser.email
+    });
+  });
+}
+
 function softPingAllContacts() {
   if (!currentUser || !ws || ws.readyState !== WebSocket.OPEN) return;
   const emails = getAllKnownContactEmails();
-  // Prune stale online flags older than 2.5 minutes
   const now = Date.now();
   for (const [email, info] of onlineContacts.entries()) {
-    if (now - info.ts > 150000) onlineContacts.delete(email);
+    if (now - info.ts > PRESENCE_STALE_MS) onlineContacts.delete(email);
   }
   emails.forEach((email) => {
     sendSignal({
@@ -4750,7 +4789,6 @@ function stopRelayPoller() {
 function startRelayPoller() {
   stopRelayPoller();
   relayPollTimer = setInterval(() => {
-    softPingAllContacts();
     pollPendingRelays();
   }, RELAY_POLL_INTERVAL_MS);
 }
