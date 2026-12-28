@@ -85,6 +85,7 @@ function pushEntry({ level = "ERROR", source = "APP", message = "", details = ""
     const entry = {
       id: id || (crypto?.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2)),
       ts: ts || new Date().toISOString(),
+      version: EXTENSION_VERSION,
       level: level === "WARN" ? "WARN" : "ERROR",
       source: String(source || "APP").toUpperCase().slice(0, 20),
       message: cleanMsg,
@@ -171,10 +172,14 @@ async function attachPersistence(adapter) {
       const seen = new Set(entries.map(e => e.id));
       const merged = [];
       for (const s of savedLogs) {
-        if (s && s.id && !seen.has(s.id)) {
-          seen.add(s.id);
-          merged.push(s);
+        if (!s || !s.id || seen.has(s.id)) continue;
+        // Auto-prune legacy benign SCTP Cause Code 12 ("User-Initiated Abort") entries from pre-v2.7.11 builds
+        const det = String(s.details || "");
+        if (!s.version && s.source === "WEBRTC" && (det.includes('"sctpCauseCode": 12') || det.includes("User-Initiated Abort"))) {
+          continue;
         }
+        seen.add(s.id);
+        merged.push(s);
       }
       merged.push(...entries);
       merged.sort((a, b) => String(a.ts || "").localeCompare(String(b.ts || "")));
@@ -278,7 +283,8 @@ function formatReport(context = {}) {
     lines.push("(No errors or warnings recorded.)");
   } else {
     entries.forEach((e, idx) => {
-      lines.push(`[${idx + 1}] ${e.ts} | ${e.level} | ${e.source} | ${e.message}`);
+      const verTag = e.version ? `v${e.version}` : "legacy";
+      lines.push(`[${idx + 1}] ${e.ts} | ${verTag} | ${e.level} | ${e.source} | ${e.message}`);
       if (e.details) {
         const indented = String(e.details).split("\n").map(l => `    ${l}`).join("\n");
         lines.push(indented);

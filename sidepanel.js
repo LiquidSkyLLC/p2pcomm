@@ -29,6 +29,9 @@ let ws = null, pc = null, dataChannel = null, localStream = null;
 let intentionalWsClose = false;
 let wsReconnectTimer = null;
 let wsReconnectDelay = 1500;
+let wsKeepaliveTimer = null;
+let wsConsecutiveDrops = 0;
+const WS_KEEPALIVE_INTERVAL_MS = 25000;
 let p2pHeartbeatTimer = null;
 let p2pDisconnectTimer = null;
 let lastPeerActivityTs = 0;
@@ -2637,8 +2640,31 @@ async function enterApp() {
   }, 50);
 }
 
+function stopWsKeepalive() {
+  if (wsKeepaliveTimer) {
+    clearInterval(wsKeepaliveTimer);
+    wsKeepaliveTimer = null;
+  }
+}
+
+function startWsKeepalive(targetWs) {
+  stopWsKeepalive();
+  wsKeepaliveTimer = setInterval(() => {
+    if (ws !== targetWs || !targetWs || targetWs.readyState !== WebSocket.OPEN) {
+      stopWsKeepalive();
+      return;
+    }
+    try {
+      targetWs.send(JSON.stringify({ type: "ping", ts: Date.now() }));
+    } catch {
+      stopWsKeepalive();
+    }
+  }, WS_KEEPALIVE_INTERVAL_MS);
+}
+
 function closeSignalingSocket() {
   intentionalWsClose = true;
+  stopWsKeepalive();
   if (wsReconnectTimer) {
     clearTimeout(wsReconnectTimer);
     wsReconnectTimer = null;
@@ -2680,8 +2706,10 @@ function connectSignaling() {
   currentWs.onopen = () => {
     if (ws !== currentWs) return;
     wsReconnectDelay = 1500;
+    wsConsecutiveDrops = 0;
     $("connDot").classList.add("online");
     sendSignal({ type: "register", email: currentUser.email });
+    startWsKeepalive(currentWs);
     addSystemMessage(`Connected to signaling server (v${EXTENSION_VERSION}).`);
   };
 
@@ -2707,11 +2735,15 @@ function connectSignaling() {
 
   currentWs.onclose = (event) => {
     if (ws !== currentWs) return;
+    stopWsKeepalive();
     $("connDot").classList.remove("online");
     ws = null;
     if (intentionalWsClose || !currentUser) return;
+    wsConsecutiveDrops++;
     if (event && event.code && event.code !== 1000 && event.code !== 1001) {
-      ErrorLogger.warn("SIGNAL", `WebSocket closed unexpectedly (code=${event.code}, reason=${event.reason || "none"})`);
+      if (event.code !== 1006 || wsConsecutiveDrops >= 2) {
+        ErrorLogger.warn("SIGNAL", `WebSocket closed unexpectedly (code=${event.code}, reason=${event.reason || "none"})`);
+      }
     }
     addSystemMessage(`Signaling disconnected. Reconnecting in ${Math.round(wsReconnectDelay / 1000)}s...`);
     wsReconnectTimer = setTimeout(() => {
@@ -4153,7 +4185,7 @@ function renderErrorLogList() {
     top.className = "err-top";
     const tag = document.createElement("span");
     tag.className = "err-tag";
-    tag.textContent = `${e.level} • ${e.source}`;
+    tag.textContent = `${e.level} • ${e.source}${e.version ? ` • v${e.version}` : " • legacy"}`;
     const ts = document.createElement("span");
     ts.textContent = new Date(e.ts).toLocaleString();
     top.append(tag, ts);
