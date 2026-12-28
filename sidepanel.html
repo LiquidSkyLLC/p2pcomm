@@ -144,6 +144,21 @@
     button.secondary:hover:not(:disabled) { background: #2c3344; }
     button.success { background: var(--success); color: #052e16; }
     button.danger { background: var(--danger); }
+    button.call-btn {
+      background: #0d9488;
+      color: #ffffff;
+      border: 1px solid #14b8a6;
+    }
+    button.call-btn:hover:not(:disabled) {
+      background: #0f766e;
+      border-color: #2dd4bf;
+    }
+    button.call-btn.in-call {
+      background: #115e59;
+      border-color: #2dd4bf;
+      color: #ccfbf1;
+      opacity: 0.85;
+    }
     button.icon-btn {
       padding: 5px 8px;
       font-size: 11px;
@@ -917,7 +932,7 @@
     <div class="menu-toggle-bar">
       <div class="brand-title">
         <span>Secure Comm</span>
-        <span class="ver-pill" id="topVersion">v2.7.10</span>
+        <span class="ver-pill" id="topVersion">v2.7.12</span>
       </div>
       <div class="row">
         <button id="errorBadgeBtn" class="err-badge-btn hidden" title="View captured diagnostic errors">&#9888; <span id="errorBadgeCount">0</span></button>
@@ -968,10 +983,10 @@
 
     <div class="connect-bar">
       <div class="row">
-        <input id="peerEmailInput" placeholder="Friend's Gmail (e.g. ryw797979@gmail.com)" />
-        <button id="connectBtn" class="icon-btn">Connect</button>
-        <button id="callBtn" class="secondary icon-btn">Call</button>
-        <button id="disconnectBtn" class="danger icon-btn hidden">End</button>
+        <input id="peerEmailInput" style="flex:1; min-width:0;" placeholder="Friend's Gmail (e.g. ryw797979@gmail.com)" />
+        <button id="connectBtn" class="icon-btn" title="Establish encrypted text &amp; file connection">Connect</button>
+        <button id="callBtn" class="call-btn icon-btn" title="Start encrypted Audio Call (add video after)">&#128222; Call</button>
+        <button id="disconnectBtn" class="danger icon-btn hidden" title="End the entire secure connection">End</button>
       </div>
       <div id="historySection" class="history-section">
         <div class="history-header">
@@ -1016,13 +1031,14 @@
     </div>
 
     <div id="videoStage" class="hidden">
+      <audio id="remoteAudio" autoplay playsinline></audio>
       <div id="audioOnlyPlaceholder">Audio Call Active (Video Off)</div>
-      <video id="remoteVideo" class="hidden" autoplay playsinline></video>
+      <video id="remoteVideo" class="hidden" autoplay playsinline muted></video>
       <video id="localVideo" class="hidden" autoplay playsinline muted></video>
       <div class="call-controls">
         <button id="muteBtn" class="secondary icon-btn">Mute</button>
-        <button id="camBtn" class="secondary icon-btn">Request Video</button>
-        <button id="hangupBtn" class="danger icon-btn">End Call</button>
+        <button id="camBtn" class="secondary icon-btn" title="Request to turn on video for both users">Request Video</button>
+        <button id="hangupBtn" class="danger icon-btn" title="End audio/video call only (keeps secure chat &amp; files connected)">End Call</button>
       </div>
     </div>
 
@@ -1126,7 +1142,7 @@
     <div class="modal-card" style="text-align: center;">
       <h3>About</h3>
       <p style="font-size: 14px; color: var(--text); font-weight: 600;">Secure Comm by LiquidSky LLC</p>
-      <p id="aboutVersionText">Version 2.7.10</p>
+      <p id="aboutVersionText">Version 2.7.12</p>
       <button id="closeAboutModalBtn" class="secondary">Close</button>
     </div>
   </div>

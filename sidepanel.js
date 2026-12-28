@@ -43,7 +43,14 @@ let dcMessageQueue = Promise.resolve();
 let pcEpoch = 0;
 let dcEpoch = 0;
 let errorBannerDismissedThisSession = false;
-let isMuted = false, videoEnabled = false;
+let inCall = false;
+let isMuted = false;
+let videoEnabled = false;
+let videoRequestPending = false;
+let remoteVideoActive = false;
+let pendingLocalAudioTrack = null;
+let pendingLocalVideoTrack = null;
+const boundRemoteTracks = new WeakSet();
 let pendingConsent = null;
 let typingTimer = null, remoteTypingTimer = null;
 let permState = { micAllowed: false, camAllowed: false };
@@ -168,7 +175,8 @@ async function handlePopOutOrDock() {
   const bounds = await Vault.getLocal("standaloneBounds", null);
   if (!isStandaloneWindow) {
     const wasLoggedIn = Boolean(currentUser);
-    await terminateAllConnections(true);
+    await terminateAllConnections(true, false);
+    await new Promise((r) => setTimeout(r, 120));
     closeSignalingSocket();
 
     const targetUrl = chrome.runtime.getURL(`sidepanel.html?mode=window${wasLoggedIn ? "&autoLogin=1" : ""}`);
@@ -221,7 +229,8 @@ async function handlePopOutOrDock() {
     if (wasLoggedIn) {
       await Vault.setLocal("autoResumeOnce", true);
     }
-    await terminateAllConnections(true);
+    await terminateAllConnections(true, false);
+    await new Promise((r) => setTimeout(r, 120));
     closeSignalingSocket();
     try {
       const normalWin = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
@@ -258,14 +267,7 @@ async function detectHardware() {
     $("permBtn").title = "Manage Microphone & Camera access";
   }
 
-  if (!hardwareState.hasCam) {
-    $("camBtn").disabled = true;
-    $("camBtn").title = "No camera detected on this machine";
-  } else {
-    $("camBtn").disabled = false;
-    $("camBtn").title = "";
-  }
-
+  syncCallButtonsUI();
   refreshPermModalUI();
 }
 
@@ -2111,13 +2113,37 @@ function stopP2pWatchdog() {
   lastPeerActivityTs = 0;
 }
 
+function isBenignPeerCloseError(errObj) {
+  if (!errObj) return false;
+  const cause = errObj.sctpCauseCode;
+  const detail = String(errObj.errorDetail || "").toLowerCase();
+  const msg = String(errObj.message || "").toLowerCase();
+  // RFC 9260 / RFC 4960 Cause Code 12 = User-Initiated Abort (fired by Chromium dcSCTP
+  // as OperationError: "User-Initiated Abort, reason=Close called" when the remote peer closes pc/tab/panel).
+  if (cause === 12 && (detail === "sctp-failure" || !detail)) return true;
+  if (msg.includes("user-initiated abort")) return true;
+  return false;
+}
+
+function detachHandlers(target) {
+  if (!target) return;
+  try {
+    target.onopen = null;
+    target.onclose = null;
+    target.onerror = null;
+    target.onmessage = null;
+    target.onicecandidate = null;
+    target.onconnectionstatechange = null;
+    target.oniceconnectionstatechange = null;
+    target.ontrack = null;
+    target.ondatachannel = null;
+  } catch {}
+}
+
 function detachAndCloseDataChannel(targetDc) {
   if (!targetDc) return;
+  detachHandlers(targetDc);
   try {
-    targetDc.onopen = null;
-    targetDc.onclose = null;
-    targetDc.onerror = null;
-    targetDc.onmessage = null;
     if (targetDc.readyState !== "closed") {
       targetDc.close();
     }
@@ -2139,7 +2165,7 @@ function startP2pWatchdog() {
     if (!dcOpen || !CryptoLayer.isReady() || pcBroken) {
       stopP2pWatchdog();
       ErrorLogger.warn("WEBRTC", `Watchdog teardown (dc=${watchDc?.readyState}, pc=${watchPc?.connectionState}, crypto=${CryptoLayer.isReady()})`);
-      await terminateAllConnections(false);
+      await terminateAllConnections(false, true);
       addSystemMessage("Secure connection lost. Torn down.");
       return;
     }
@@ -2149,7 +2175,7 @@ function startP2pWatchdog() {
     if (!sendingLargeFile && Date.now() - lastPeerActivityTs > P2P_TIMEOUT_MS) {
       stopP2pWatchdog();
       ErrorLogger.warn("WEBRTC", `Peer heartbeat timeout after ${Date.now() - lastPeerActivityTs}ms`);
-      await terminateAllConnections(false);
+      await terminateAllConnections(false, true);
       addSystemMessage("Peer unresponsive (heartbeat timeout). Connection torn down.");
       showToast("Peer disconnected — secure session ended.");
       return;
@@ -2164,49 +2190,88 @@ function startP2pWatchdog() {
       if (pc !== watchPc || dataChannel !== watchDc) return;
       stopP2pWatchdog();
       ErrorLogger.capture("WEBRTC", "Heartbeat send failed on DataChannel", err);
-      await terminateAllConnections(false);
+      await terminateAllConnections(false, true);
       addSystemMessage("Secure channel send failed. Connection torn down.");
     }
   }, P2P_PING_INTERVAL_MS);
 }
 
-// --- Terminate All Open Connections ---
-async function terminateAllConnections(notifyPeer = true) {
+// --- Terminate All Open Connections (Two-Phase Graceful SCTP Shutdown) ---
+async function terminateAllConnections(notifyPeer = true, immediateClose = false) {
   stopP2pWatchdog();
   clearPendingTransfers();
-  if (notifyPeer && activePeerEmail) {
-    sendSignal({ type: "hangup", to: activePeerEmail, from: currentUser?.email });
-  }
-  if (localStream) {
-    localStream.getTracks().forEach(t => t.stop());
-    localStream = null;
-  }
-  detachAndCloseDataChannel(dataChannel);
+
+  const oldPc = pc;
+  const oldDc = dataChannel;
+  const peerEmail = activePeerEmail;
+  const wasCryptoReady = CryptoLayer.isReady();
+
+  // Detach global state & bump epochs immediately so stale callbacks cannot touch future sessions
   dataChannel = null;
   dcEpoch++;
   dcMessageQueue = Promise.resolve();
-  detachAndClosePc(pc);
   pc = null;
-  pcEpoch++;
-  $("localVideo").srcObject = null;
-  $("remoteVideo").srcObject = null;
-  $("videoStage").classList.add("hidden");
-  $("consentBanner").classList.add("hidden");
-  pendingConsent = null;
-  isMuted = false;
-  videoEnabled = false;
-  $("muteBtn").textContent = "Mute";
-  $("camBtn").textContent = "Request Video";
+  const myPcEpoch = ++pcEpoch;
   pendingIceCandidates = [];
   activePeerEmail = null;
+
+  detachHandlers(oldDc);
+  detachHandlers(oldPc);
+
+  if (notifyPeer && peerEmail) {
+    // 1. Out-of-band signaling hangup
+    sendSignal({ type: "hangup", to: peerEmail, from: currentUser?.email });
+    // 2. In-band encrypted hangup on the ordered DataChannel so the peer marks closure
+    //    as intentional even if it arrives before the WebSocket message
+    if (oldDc && oldDc.readyState === "open" && wasCryptoReady) {
+      try {
+        const encHangup = await CryptoLayer.encryptText(JSON.stringify({ kind: "hangup" }));
+        if (oldDc.readyState === "open") {
+          oldDc.send(encHangup);
+        }
+      } catch {}
+    }
+  }
+
+  // Close DataChannel first so dcSCTP initiates a graceful stream close before transport teardown
+  if (oldDc && oldDc.readyState !== "closed") {
+    try { oldDc.close(); } catch {}
+  }
+
+  // Reset call media & UI right away without blocking on the delayed pc.close()
+  if (pcEpoch === myPcEpoch) {
+    resetCallMediaAndUI(oldPc);
+    $("consentBanner").classList.add("hidden");
+    pendingConsent = null;
+  } else {
+    stopAllLocalTracks();
+  }
+
   await closeAllOpenSessions();
-  CryptoLayer.reset();
-  updatePqcIndicator(false);
+
+  if (pcEpoch === myPcEpoch) {
+    CryptoLayer.reset();
+    updatePqcIndicator(false);
+  }
+
+  // Briefly delay pc.close() on peer-notifying teardown so the remote peer receives
+  // the hangup control frame and graceful DC close before the SCTP transport aborts.
+  if (oldPc) {
+    if (notifyPeer && !immediateClose && oldDc) {
+      setTimeout(() => {
+        try { oldPc.close(); } catch {}
+      }, 180);
+    } else {
+      try { oldPc.close(); } catch {}
+    }
+  }
 }
 
 async function forceReloadExtension() {
-  await terminateAllConnections(true);
+  await terminateAllConnections(true, false);
   handleLockVault(true);
+  // Brief grace period so WS/DC hangup & graceful close flush before reloading the worker
+  await new Promise((r) => setTimeout(r, 220));
   if (ws) {
     try { ws.close(); } catch {}
     ws = null;
@@ -2268,8 +2333,9 @@ $("bioUnlockBtn").addEventListener("click", async () => {
 });
 
 $("logoutBtn").addEventListener("click", async () => {
-  await terminateAllConnections(true);
+  await terminateAllConnections(true, false);
   handleLockVault(true);
+  await new Promise((r) => setTimeout(r, 120));
   closeSignalingSocket();
   activePeerEmail = null;
   selectedContactChipEmail = null;
@@ -2282,6 +2348,10 @@ $("logoutBtn").addEventListener("click", async () => {
 window.addEventListener("beforeunload", () => {
   if (activePeerEmail) {
     sendSignal({ type: "hangup", to: activePeerEmail, from: currentUser?.email });
+  }
+  if (dataChannel) {
+    detachAndCloseDataChannel(dataChannel);
+    dataChannel = null;
   }
   handleLockVault(true);
   closeAllOpenSessions();
@@ -2436,6 +2506,11 @@ async function flushPendingIceCandidates(targetPc = pc) {
 }
 
 function createPeerConnection(peerEmail) {
+  if (dataChannel) {
+    detachAndCloseDataChannel(dataChannel);
+    dataChannel = null;
+    dcEpoch++;
+  }
   if (pc) detachAndClosePc(pc);
   pcEpoch++;
   pendingIceCandidates = [];
@@ -2468,7 +2543,7 @@ function createPeerConnection(peerEmail) {
         }, 3000);
       }
     } else if (state === "failed" || state === "closed") {
-      await terminateAllConnections(false);
+      await terminateAllConnections(false, true);
       addSystemMessage("Secure P2P connection closed.");
     }
   };
@@ -2482,12 +2557,22 @@ function createPeerConnection(peerEmail) {
   localPc.ontrack = (e) => {
     if (pc !== localPc) return;
     CryptoLayer.attachReceiverTransform(e.receiver);
-    $("videoStage").classList.remove("hidden");
-    $("remoteVideo").srcObject = e.streams[0];
-    if (e.track.kind === "video") {
-      $("audioOnlyPlaceholder").classList.add("hidden");
-      $("remoteVideo").classList.remove("hidden");
+    const track = e.track;
+    if (track && !boundRemoteTracks.has(track)) {
+      boundRemoteTracks.add(track);
+      track.addEventListener("unmute", () => {
+        if (pc === localPc && inCall) syncRemoteMediaElements(localPc);
+      });
+      track.addEventListener("ended", () => {
+        if (pc === localPc && inCall) syncRemoteMediaElements(localPc);
+      });
+    }
+    if (track?.kind === "video" && inCall && (videoEnabled || remoteVideoActive)) {
+      remoteVideoActive = true;
       upgradeActiveSessionMode("Video Call");
+    }
+    if (inCall) {
+      syncRemoteMediaElements(localPc);
     }
   };
   localPc.ondatachannel = (e) => {
@@ -2525,22 +2610,33 @@ function setupDataChannel(dc, modeLabel = "Chat") {
 
   localDc.onclose = async () => {
     if (dataChannel !== localDc || dcEpoch !== myDcEpoch) return;
-    await terminateAllConnections(false);
+    await terminateAllConnections(false, true);
     addSystemMessage("P2P connection closed.");
   };
+
+  let peerInitiatedClose = false;
 
   localDc.onerror = async (ev) => {
     if (dataChannel !== localDc || dcEpoch !== myDcEpoch) return;
     const errObj = ev?.error || null;
+    if (peerInitiatedClose || isBenignPeerCloseError(errObj)) {
+      // Normal peer-initiated close (RFC 9260/4960 SCTP Cause Code 12: User-Initiated Abort).
+      // Tear down quietly without logging a false ERROR or prompting to report to the developer.
+      await terminateAllConnections(false, true);
+      addSystemMessage("Peer closed the connection.");
+      return;
+    }
     ErrorLogger.capture("WEBRTC", `DataChannel error (state=${localDc.readyState})`, {
       name: errObj?.name,
       message: errObj?.message,
       errorDetail: errObj?.errorDetail,
       sctpCauseCode: errObj?.sctpCauseCode,
-      bufferedAmount: localDc.bufferedAmount
+      bufferedAmount: localDc.bufferedAmount,
+      pcState: pc?.connectionState || "none",
+      iceState: pc?.iceConnectionState || "none"
     });
     if (localDc.readyState === "closed" || localDc.readyState === "closing") {
-      await terminateAllConnections(false);
+      await terminateAllConnections(false, true);
       addSystemMessage("P2P connection error. Torn down.");
     } else {
       addSystemMessage(`DataChannel warning: ${errObj?.message || "transfer error"}`);
@@ -2592,6 +2688,39 @@ function setupDataChannel(dc, modeLabel = "Chat") {
           return;
         }
         if (data.kind === "pong") return;
+
+        if (data.kind === "hangup") {
+          peerInitiatedClose = true;
+          const peerLabel = getDisplayName(activePeerEmail);
+          await terminateAllConnections(false, true);
+          addSystemMessage(`${peerLabel} ended the connection.`);
+          return;
+        }
+
+        // In-band encrypted call/video/renegotiation controls (serialized into signalQueue)
+        const INBAND_CALL_KINDS = new Set([
+          "call-request",
+          "call-response",
+          "video-request",
+          "video-response",
+          "call-end",
+          "media-offer",
+          "media-answer"
+        ]);
+        if (INBAND_CALL_KINDS.has(data.kind)) {
+          const sigMsg = { ...data, type: data.kind === "media-offer" ? "offer" : data.kind === "media-answer" ? "answer" : data.kind, viaDc: true };
+          if (!sigMsg.from) sigMsg.from = activePeerEmail;
+          signalQueue = signalQueue
+            .then(() => {
+              if (dataChannel !== localDc || dcEpoch !== myDcEpoch) return;
+              return handleSignal(sigMsg);
+            })
+            .catch((err) => {
+              ErrorLogger.capture("CALL", `In-band call signal failed (${data.kind})`, err);
+              addSystemMessage(`Call signal error (${data.kind}): ${err?.name || "Error"}`);
+            });
+          return;
+        }
 
         if (data.kind === "chat") {
           $("typingIndicator").classList.add("hidden");
@@ -2665,6 +2794,302 @@ function setupDataChannel(dc, modeLabel = "Chat") {
   };
 }
 
+// --- Call Media Helpers (Audio-Only Default, Safe Renegotiation, Keep Connection Alive on End Call) ---
+function sendCallControl(payload) {
+  const dcReady = dataChannel && dataChannel.readyState === "open" && CryptoLayer.isReady();
+  if (dcReady) {
+    let kind = payload.type;
+    if (kind === "offer") kind = "media-offer";
+    else if (kind === "answer") kind = "media-answer";
+    const obj = { ...payload, kind, from: payload.from || currentUser?.email };
+    return CryptoLayer.encryptText(JSON.stringify(obj))
+      .then((enc) => {
+        if (dataChannel && dataChannel.readyState === "open") {
+          dataChannel.send(enc);
+          return true;
+        }
+        return sendSignal(payload);
+      })
+      .catch(() => sendSignal(payload));
+  }
+  return Promise.resolve(sendSignal(payload));
+}
+
+function syncCallButtonsUI() {
+  const callBtn = $("callBtn");
+  if (callBtn) {
+    if (inCall) {
+      callBtn.disabled = true;
+      callBtn.classList.add("in-call");
+      callBtn.innerHTML = "&#128222; In Call";
+      callBtn.title = "Call is active — click End Call to return to chat & files";
+    } else {
+      callBtn.disabled = false;
+      callBtn.classList.remove("in-call");
+      callBtn.innerHTML = "&#128222; Call";
+      callBtn.title = "Start encrypted Audio Call (add video after)";
+    }
+  }
+
+  const camBtn = $("camBtn");
+  if (camBtn) {
+    if (videoEnabled) {
+      camBtn.disabled = true;
+      camBtn.textContent = "Video On";
+      camBtn.title = "Video is active";
+    } else if (videoRequestPending) {
+      camBtn.disabled = true;
+      camBtn.textContent = "Video Pending...";
+      camBtn.title = "Waiting for peer to approve video";
+    } else if (!hardwareState.hasCam) {
+      camBtn.disabled = true;
+      camBtn.textContent = "Request Video";
+      camBtn.title = "No camera detected on this machine";
+    } else {
+      camBtn.disabled = false;
+      camBtn.textContent = "Request Video";
+      camBtn.title = "Request to turn on video for both users";
+    }
+  }
+}
+
+function stopAllLocalTracks() {
+  if (pendingLocalAudioTrack) {
+    try { pendingLocalAudioTrack.stop(); } catch {}
+    pendingLocalAudioTrack = null;
+  }
+  if (pendingLocalVideoTrack) {
+    try { pendingLocalVideoTrack.stop(); } catch {}
+    pendingLocalVideoTrack = null;
+  }
+  if (localStream) {
+    localStream.getTracks().forEach((t) => {
+      try { t.stop(); } catch {}
+    });
+    localStream = null;
+  }
+}
+
+function resetCallMediaAndUI(targetPc = pc) {
+  stopAllLocalTracks();
+  // Null out sender tracks so RTP stops immediately while keeping transceivers reusable & pc/DC alive
+  if (targetPc && typeof targetPc.getSenders === "function") {
+    try {
+      targetPc.getSenders().forEach((sender) => {
+        if (sender && sender.track) {
+          sender.replaceTrack(null).catch(() => {});
+        }
+      });
+    } catch {}
+  }
+
+  const remoteAudioEl = $("remoteAudio");
+  const remoteVideoEl = $("remoteVideo");
+  const localVideoEl = $("localVideo");
+  if (remoteAudioEl) remoteAudioEl.srcObject = null;
+  if (remoteVideoEl) {
+    remoteVideoEl.srcObject = null;
+    remoteVideoEl.classList.add("hidden");
+  }
+  if (localVideoEl) {
+    localVideoEl.srcObject = null;
+    localVideoEl.classList.add("hidden");
+  }
+  $("audioOnlyPlaceholder").textContent = "Audio Call Active (Video Off)";
+  $("audioOnlyPlaceholder").classList.remove("hidden");
+  $("videoStage").classList.add("hidden");
+
+  if (pendingConsent && (pendingConsent.type === "audio" || pendingConsent.type === "video")) {
+    pendingConsent = null;
+    $("consentBanner").classList.add("hidden");
+  }
+
+  inCall = false;
+  isMuted = false;
+  videoEnabled = false;
+  videoRequestPending = false;
+  remoteVideoActive = false;
+  $("muteBtn").textContent = "Mute";
+  syncCallButtonsUI();
+}
+
+async function endActiveCallMedia(notifyPeer = true) {
+  if (!inCall && !localStream && !pendingLocalAudioTrack && !pendingLocalVideoTrack) {
+    resetCallMediaAndUI(pc);
+    return;
+  }
+  if (notifyPeer && activePeerEmail) {
+    await sendCallControl({ type: "call-end", to: activePeerEmail, from: currentUser?.email });
+  }
+  resetCallMediaAndUI(pc);
+  // Keep pc, dataChannel, CryptoLayer, heartbeat watchdog, activePeerEmail, banner, and file transfers LIVE!
+  if (activePeerEmail && isPeerConnected(activePeerEmail)) {
+    addSystemMessage("Call ended. Secure chat & file connection remains open.");
+    showToast("Call ended — still connected for chat & files.");
+    const input = $("msgInput");
+    if (input) input.focus();
+  } else {
+    addSystemMessage("Call ended.");
+  }
+}
+
+function findTransceiverByKind(targetPc, kind) {
+  if (!targetPc || typeof targetPc.getTransceivers !== "function") return null;
+  return (
+    targetPc.getTransceivers().find(
+      (t) => t.receiver?.track?.kind === kind || t.sender?.track?.kind === kind
+    ) || null
+  );
+}
+
+function addTrackToLocalStream(track) {
+  if (!track) return;
+  if (!localStream) localStream = new MediaStream();
+  localStream.getTracks().forEach((existing) => {
+    if (existing.kind === track.kind && existing !== track) {
+      try { existing.stop(); } catch {}
+      localStream.removeTrack(existing);
+    }
+  });
+  localStream.addTrack(track);
+}
+
+async function attachOrReplaceTrack(targetPc, kind, track, isOfferer) {
+  if (!targetPc || targetPc.signalingState === "closed") {
+    return { sender: null, transceiver: null, needsNegotiation: false };
+  }
+  let tx = findTransceiverByKind(targetPc, kind);
+
+  if (track) {
+    addTrackToLocalStream(track);
+    if (kind === "audio") track.enabled = !isMuted;
+    if (tx) {
+      await tx.sender.replaceTrack(track);
+      const wasActive = tx.currentDirection === "sendrecv";
+      if (tx.direction !== "sendrecv") tx.direction = "sendrecv";
+      CryptoLayer.attachSenderTransform(tx.sender);
+      return { sender: tx.sender, transceiver: tx, needsNegotiation: Boolean(isOfferer && !wasActive) };
+    }
+    const sender = targetPc.addTrack(track, localStream);
+    CryptoLayer.attachSenderTransform(sender);
+    tx = findTransceiverByKind(targetPc, kind);
+    return { sender, transceiver: tx, needsNegotiation: Boolean(isOfferer) };
+  }
+
+  // Receive-only fallback when user has no mic or camera
+  if (tx) {
+    if (isOfferer && tx.direction === "inactive") {
+      tx.direction = "recvonly";
+      return { sender: tx.sender, transceiver: tx, needsNegotiation: true };
+    }
+    return { sender: tx.sender, transceiver: tx, needsNegotiation: false };
+  }
+  if (isOfferer && typeof targetPc.addTransceiver === "function") {
+    tx = targetPc.addTransceiver(kind, { direction: "recvonly" });
+    return { sender: tx.sender, transceiver: tx, needsNegotiation: true };
+  }
+  return { sender: null, transceiver: null, needsNegotiation: false };
+}
+
+async function acquireLocalMediaTrack(kind) {
+  await detectHardware();
+  if (kind === "audio" && !hardwareState.hasMic) {
+    return { track: null, reason: "no-hardware" };
+  }
+  if (kind === "video" && !hardwareState.hasCam) {
+    return { track: null, reason: "no-hardware" };
+  }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    return { track: null, reason: "unsupported" };
+  }
+  try {
+    const constraints = kind === "audio" ? { audio: true, video: false } : { video: true, audio: false };
+    const stream = await navigator.mediaDevices.getUserMedia(constraints);
+    const track = kind === "audio" ? stream.getAudioTracks()[0] : stream.getVideoTracks()[0];
+    if (!track) return { track: null, reason: "no-track" };
+
+    if (kind === "audio" && !permState.micAllowed) {
+      permState.micAllowed = true;
+      await Vault.setLocal("permState", permState);
+      refreshPermModalUI();
+    }
+    if (kind === "video" && !permState.camAllowed) {
+      permState.camAllowed = true;
+      await Vault.setLocal("permState", permState);
+      refreshPermModalUI();
+    }
+    return { track, reason: null };
+  } catch (err) {
+    ErrorLogger.warn("MEDIA", `Could not access ${kind}: ${err?.name || "Error"}`, err);
+    return { track: null, reason: err?.name || "denied" };
+  }
+}
+
+function showCallStageUI() {
+  $("videoStage").classList.remove("hidden");
+
+  if (videoEnabled && localStream && localStream.getVideoTracks().length > 0) {
+    $("localVideo").srcObject = localStream;
+    $("localVideo").classList.remove("hidden");
+  } else {
+    $("localVideo").srcObject = null;
+    $("localVideo").classList.add("hidden");
+  }
+
+  if (remoteVideoActive) {
+    $("audioOnlyPlaceholder").classList.add("hidden");
+    $("remoteVideo").classList.remove("hidden");
+  } else if (videoEnabled) {
+    $("audioOnlyPlaceholder").textContent = "Your video is on (peer camera off)";
+    $("audioOnlyPlaceholder").classList.remove("hidden");
+    $("remoteVideo").classList.add("hidden");
+  } else {
+    $("audioOnlyPlaceholder").textContent = "Audio Call Active (Video Off)";
+    $("audioOnlyPlaceholder").classList.remove("hidden");
+    $("remoteVideo").classList.add("hidden");
+  }
+  syncCallButtonsUI();
+}
+
+function syncRemoteMediaElements(targetPc = pc) {
+  if (!targetPc || !inCall) return;
+  const audioTracks = [];
+  const videoTracks = [];
+  targetPc.getReceivers().forEach((r) => {
+    const t = r.track;
+    if (!t || t.readyState === "ended") return;
+    if (t.kind === "audio") audioTracks.push(t);
+    else if (t.kind === "video") videoTracks.push(t);
+  });
+
+  const remoteAudioEl = $("remoteAudio");
+  if (remoteAudioEl && audioTracks.length > 0) {
+    remoteAudioEl.srcObject = new MediaStream(audioTracks);
+    remoteAudioEl.play().catch(() => {});
+  }
+
+  const remoteVideoEl = $("remoteVideo");
+  if (remoteVideoEl && videoTracks.length > 0 && (videoEnabled || remoteVideoActive)) {
+    remoteVideoEl.muted = true; // Audio plays exclusively via #remoteAudio
+    remoteVideoEl.srcObject = new MediaStream(videoTracks);
+    remoteVideoEl.play().catch(() => {});
+  }
+  showCallStageUI();
+}
+
+async function sendMediaUpgradeOffer(localPc, peerEmail, mode) {
+  if (!localPc || pc !== localPc || localPc.signalingState !== "stable") return;
+  try {
+    const offer = await localPc.createOffer();
+    if (pc !== localPc || localPc.signalingState !== "stable") return;
+    await localPc.setLocalDescription(offer);
+    await sendCallControl({ type: "offer", to: peerEmail, from: currentUser.email, offer, mode });
+  } catch (err) {
+    ErrorLogger.capture("CALL", `Media upgrade offer (${mode}) failed`, err);
+    addSystemMessage(`Call upgrade failed (${mode}): ${err?.name || "Error"}`);
+  }
+}
+
 // --- Connection & Call Requests ---
 async function requestPqcConnection() {
   const peerEmail = $("peerEmailInput").value.trim();
@@ -2676,9 +3101,8 @@ async function requestPqcConnection() {
     connectSignaling();
     return;
   }
-  // Clean up any stale failed/closed peer connection before starting a fresh request
   if (pc && (pc.connectionState === "failed" || pc.connectionState === "closed" || pc.signalingState === "closed" || (dataChannel && dataChannel.readyState === "closed"))) {
-    await terminateAllConnections(false);
+    await terminateAllConnections(false, true);
   }
   activePeerEmail = peerEmail;
   const sent = sendSignal({ type: "connect-request", to: peerEmail, from: currentUser.email });
@@ -2709,53 +3133,101 @@ async function openPqcTextOffer(peerEmail) {
 async function requestAudioCall() {
   const peerEmail = $("peerEmailInput").value.trim();
   if (!peerEmail) return addSystemMessage("Enter or select a friend's Gmail address first.");
-  if (!ws || ws.readyState !== WebSocket.OPEN) {
+  if (inCall) {
+    showToast("A call is already active.");
+    return;
+  }
+  const hasActiveP2p = Boolean(isPeerConnected(peerEmail));
+  if (activePeerEmail && activePeerEmail.toLowerCase() !== peerEmail.toLowerCase() && isPeerConnected(activePeerEmail)) {
+    showToast(`Already connected to ${getDisplayName(activePeerEmail)}. Click End first.`);
+    return;
+  }
+  if (!hasActiveP2p && (!ws || ws.readyState !== WebSocket.OPEN)) {
     ErrorLogger.warn("SIGNAL", "Call clicked while signaling offline");
     addSystemMessage("Signaling server offline — reconnecting now.");
     showToast("Signaling reconnecting — please retry in a moment.");
     connectSignaling();
     return;
   }
+
   await detectHardware();
   if (!hardwareState.hasMic) {
     addSystemMessage("Audio call unavailable: no microphone detected on this machine.");
     showToast("No microphone detected on this machine.");
     return;
   }
+
   activePeerEmail = peerEmail;
-  sendSignal({ type: "call-request", to: peerEmail, from: currentUser.email });
-  addSystemMessage(`Calling ${getDisplayName(peerEmail)} (waiting for approval)...`);
+  await sendCallControl({
+    type: "call-request",
+    to: peerEmail,
+    from: currentUser.email,
+    hasActiveP2p
+  });
+  addSystemMessage(`Calling ${getDisplayName(peerEmail)} (audio only, waiting for approval)...`);
 }
 
-async function startAudioOffer(peerEmail) {
+async function startAudioOffer(peerEmail, peerNeedsAudioNegotiation = true) {
+  const alreadyConnected = Boolean(isPeerConnected(peerEmail));
+  if (alreadyConnected && pc && pc.signalingState !== "closed") {
+    // Upgrade or re-initiate Audio on the EXISTING secure connection (zero chat/file teardown!)
+    const localPc = pc;
+    const { track, reason } = await acquireLocalMediaTrack("audio");
+    if (!track && reason) {
+      addSystemMessage(`Mic unavailable (${reason}) — joining audio receive-only.`);
+    }
+    inCall = true;
+    isMuted = false;
+    videoEnabled = false;
+    remoteVideoActive = false;
+    videoRequestPending = false;
+    $("muteBtn").textContent = "Mute";
+    await upgradeActiveSessionMode("Audio Call");
+
+    const { needsNegotiation } = await attachOrReplaceTrack(localPc, "audio", track, true);
+    showCallStageUI();
+    syncRemoteMediaElements(localPc);
+    if (needsNegotiation || peerNeedsAudioNegotiation) {
+      await sendMediaUpgradeOffer(localPc, peerEmail, "audio-upgrade");
+    } else {
+      addSystemMessage(`Audio call resumed with ${getDisplayName(peerEmail)}.`);
+    }
+    return;
+  }
+
+  // Fresh connection + Audio-Only call (never requests video transceiver upfront!)
   const localPc = createPeerConnection(peerEmail);
   setupDataChannel(localPc.createDataChannel("chat"), "Audio Call");
-  await startHistorySession(peerEmail, "Audio Call");
+  if (!activeSessionId) {
+    await startHistorySession(peerEmail, "Audio Call");
+  } else {
+    await upgradeActiveSessionMode("Audio Call");
+  }
   if (pc !== localPc || localPc.signalingState === "closed") return;
 
-  $("videoStage").classList.remove("hidden");
-  $("audioOnlyPlaceholder").classList.remove("hidden");
-  $("remoteVideo").classList.add("hidden");
-  $("localVideo").classList.add("hidden");
+  inCall = true;
+  isMuted = false;
   videoEnabled = false;
-  $("camBtn").textContent = "Request Video";
+  remoteVideoActive = false;
+  videoRequestPending = false;
+  $("muteBtn").textContent = "Mute";
 
-  if (hardwareState.hasMic && permState.micAllowed) {
-    try {
-      localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-      if (pc !== localPc || localPc.signalingState === "closed") return;
-      localStream.getTracks().forEach(t => {
-        const sender = localPc.addTrack(t, localStream);
-        CryptoLayer.attachSenderTransform(sender);
-      });
-    } catch {
-      addSystemMessage("Mic unavailable — joining audio receive-only.");
-    }
+  const { track, reason } = await acquireLocalMediaTrack("audio");
+  if (pc !== localPc || localPc.signalingState === "closed") {
+    if (track) track.stop();
+    return;
   }
+  if (track) {
+    await attachOrReplaceTrack(localPc, "audio", track, true);
+  } else {
+    addSystemMessage(`Mic unavailable (${reason || "off"}) — joining audio receive-only.`);
+  }
+  showCallStageUI();
+
   try {
     const pqcInit = await CryptoLayer.createHandshakeInit();
     if (pc !== localPc || localPc.signalingState === "closed") return;
-    const offer = await localPc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true });
+    const offer = await localPc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: false });
     if (pc !== localPc || localPc.signalingState !== "stable") return;
     await localPc.setLocalDescription(offer);
     sendSignal({ type: "offer", to: peerEmail, from: currentUser.email, offer, mode: "audio", pqcInit });
@@ -2765,60 +3237,51 @@ async function startAudioOffer(peerEmail) {
   }
 }
 
-async function enableVideoTrack(renegotiate) {
-  if (!hardwareState.hasCam) {
-    addSystemMessage("Video unavailable: no camera detected on this machine.");
-    return;
-  }
-  if (!permState.camAllowed) {
-    addSystemMessage("Enable Camera in the Mic/Cam popup first.");
-    return;
-  }
-  try {
-    const camStream = await navigator.mediaDevices.getUserMedia({ video: true });
-    const videoTrack = camStream.getVideoTracks()[0];
-    if (!localStream) localStream = new MediaStream();
-    localStream.addTrack(videoTrack);
-    $("localVideo").srcObject = localStream;
-    $("localVideo").classList.remove("hidden");
-    $("audioOnlyPlaceholder").classList.add("hidden");
-    $("remoteVideo").classList.remove("hidden");
-    const localPc = pc;
-    if (!localPc || localPc.signalingState === "closed") return;
-    const sender = localPc.addTrack(videoTrack, localStream);
-    CryptoLayer.attachSenderTransform(sender);
-    videoEnabled = true;
-    $("camBtn").textContent = "Video On";
-    await upgradeActiveSessionMode("Video Call");
+async function startVideoUpgradeAsOfferer(peerHasCam = true, peerNeedsVideoNegotiation = true) {
+  const localPc = pc;
+  if (!localPc || localPc.signalingState === "closed" || !inCall) return;
 
-    if (renegotiate && pc === localPc && localPc.signalingState === "stable") {
-      const offer = await localPc.createOffer();
-      if (pc !== localPc || localPc.signalingState !== "stable") return;
-      await localPc.setLocalDescription(offer);
-      sendSignal({ type: "offer", to: activePeerEmail, from: currentUser.email, offer, mode: "video-upgrade" });
-    }
-  } catch {
-    addSystemMessage("Could not access camera.");
+  const { track, reason } = await acquireLocalMediaTrack("video");
+  if (pc !== localPc || localPc.signalingState === "closed" || !inCall) {
+    if (track) track.stop();
+    return;
+  }
+  if (!track) {
+    addSystemMessage(`Local camera unavailable (${reason || "off"}) — viewing peer video only.`);
+  }
+
+  videoRequestPending = false;
+  videoEnabled = Boolean(track);
+  remoteVideoActive = Boolean(peerHasCam);
+  await upgradeActiveSessionMode("Video Call");
+
+  const { needsNegotiation } = await attachOrReplaceTrack(localPc, "video", track, true);
+  showCallStageUI();
+  syncRemoteMediaElements(localPc);
+  if (needsNegotiation || peerNeedsVideoNegotiation) {
+    await sendMediaUpgradeOffer(localPc, activePeerEmail, "video-upgrade");
+  } else {
+    addSystemMessage(`Video call resumed with ${getDisplayName(activePeerEmail)}.`);
   }
 }
 
 // --- Consent Prompts ---
-function showConsentPrompt(type, from) {
-  pendingConsent = { type, from };
+function showConsentPrompt(type, from, extra = {}) {
+  pendingConsent = { type, from, ...extra };
   const label = getDisplayName(from);
   if (type === "connect") {
     $("consentText").textContent = `${label} is trying to connect with you via Secure Post Quantum Encryption connection.`;
   } else if (type === "audio") {
     $("consentText").textContent = `${label} wants to start an Audio Call.`;
   } else if (type === "video") {
-    $("consentText").textContent = `${label} wants to turn on Video.`;
+    $("consentText").textContent = `${label} wants to turn on Video for both users.`;
   }
   $("consentBanner").classList.remove("hidden");
 }
 
 $("consentAllowBtn").addEventListener("click", async () => {
   if (!pendingConsent) return;
-  const { type, from } = pendingConsent;
+  const { type, from, hasActiveP2p } = pendingConsent;
   pendingConsent = null;
   $("consentBanner").classList.add("hidden");
 
@@ -2830,10 +3293,95 @@ $("consentAllowBtn").addEventListener("click", async () => {
   } else if (type === "audio") {
     $("peerEmailInput").value = from;
     activePeerEmail = from;
-    sendSignal({ type: "call-response", to: from, from: currentUser.email, accepted: true });
+
+    // Acquire mic inside the Allow click gesture (never wait for a separate pre-toggle!)
+    const { track, reason } = await acquireLocalMediaTrack("audio");
+    if (!track && reason) {
+      addSystemMessage(`Mic unavailable (${reason}) — joining audio receive-only.`);
+    }
+    if (pendingLocalAudioTrack && pendingLocalAudioTrack !== track) {
+      try { pendingLocalAudioTrack.stop(); } catch {}
+    }
+
+    const useExistingPc = Boolean(hasActiveP2p && isPeerConnected(from) && pc && pc.signalingState !== "closed");
+    let needsAudioNegotiation = true;
+
+    inCall = true;
+    isMuted = false;
+    videoEnabled = false;
+    remoteVideoActive = false;
+    videoRequestPending = false;
+    $("muteBtn").textContent = "Mute";
+
+    if (useExistingPc) {
+      await upgradeActiveSessionMode("Audio Call");
+      const existingAudioTx = findTransceiverByKind(pc, "audio");
+      if (existingAudioTx && existingAudioTx.currentDirection === "sendrecv") {
+        // Reuse existing active audio transceiver immediately — zero SDP renegotiation needed!
+        await attachOrReplaceTrack(pc, "audio", track, false);
+        pendingLocalAudioTrack = null;
+        needsAudioNegotiation = false;
+      } else {
+        // Save track to attach ONLY after caller's audio-upgrade offer arrives (prevents duplicate m-lines!)
+        pendingLocalAudioTrack = track;
+        needsAudioNegotiation = true;
+      }
+      showCallStageUI();
+      syncRemoteMediaElements(pc);
+    } else {
+      pendingLocalAudioTrack = track;
+      needsAudioNegotiation = true;
+    }
+
+    await sendCallControl({
+      type: "call-response",
+      to: from,
+      from: currentUser.email,
+      accepted: true,
+      needsAudioNegotiation
+    });
+    if (useExistingPc && !needsAudioNegotiation) {
+      addSystemMessage(`Audio call resumed with ${getDisplayName(from)}.`);
+    }
   } else if (type === "video") {
-    sendSignal({ type: "video-response", to: from, from: currentUser.email, accepted: true });
-    await enableVideoTrack(false);
+    // Acquire camera inside the Allow click gesture
+    const { track, reason } = await acquireLocalMediaTrack("video");
+    if (!track && reason) {
+      addSystemMessage(`Local camera unavailable (${reason}) — viewing peer video only.`);
+      showToast("No local camera available — you will still see the peer's video.");
+    }
+    if (pendingLocalVideoTrack && pendingLocalVideoTrack !== track) {
+      try { pendingLocalVideoTrack.stop(); } catch {}
+    }
+
+    const existingVideoTx = findTransceiverByKind(pc, "video");
+    let needsVideoNegotiation = true;
+    videoRequestPending = false;
+    videoEnabled = Boolean(track);
+    remoteVideoActive = true;
+    await upgradeActiveSessionMode("Video Call");
+
+    if (existingVideoTx && existingVideoTx.currentDirection === "sendrecv" && pc && pc.signalingState !== "closed") {
+      await attachOrReplaceTrack(pc, "video", track, false);
+      pendingLocalVideoTrack = null;
+      needsVideoNegotiation = false;
+      showCallStageUI();
+      syncRemoteMediaElements(pc);
+    } else {
+      // Save track to attach right after caller's video-upgrade offer sets remoteDescription (prevents duplicate m-lines!)
+      pendingLocalVideoTrack = track;
+      needsVideoNegotiation = true;
+      showCallStageUI();
+    }
+
+    await sendCallControl({
+      type: "video-response",
+      to: from,
+      from: currentUser.email,
+      accepted: true,
+      peerHasCam: Boolean(track),
+      needsVideoNegotiation
+    });
   }
 });
 
@@ -2844,13 +3392,20 @@ $("consentDenyBtn").addEventListener("click", () => {
   $("consentBanner").classList.add("hidden");
   const respType =
     type === "connect" ? "connect-response" : type === "audio" ? "call-response" : "video-response";
-  sendSignal({ type: respType, to: from, from: currentUser.email, accepted: false });
+  if (type === "connect") {
+    sendSignal({ type: respType, to: from, from: currentUser.email, accepted: false });
+  } else {
+    sendCallControl({ type: respType, to: from, from: currentUser.email, accepted: false });
+  }
 });
 
 async function handleSignal(msg) {
   if (msg.type === "hangup") {
-    await terminateAllConnections(false);
-    addSystemMessage(`${getDisplayName(msg.from)} ended the call/connection.`);
+    await terminateAllConnections(false, true);
+    addSystemMessage(`${getDisplayName(msg.from)} ended the connection.`);
+  } else if (msg.type === "call-end") {
+    // Ends Audio/Video call ONLY — keeps pc, dataChannel, crypto, chat, and files LIVE!
+    await endActiveCallMedia(false);
   } else if (msg.type === "connect-request") {
     showConsentPrompt("connect", msg.from);
   } else if (msg.type === "connect-response") {
@@ -2861,65 +3416,64 @@ async function handleSignal(msg) {
       addSystemMessage(`${getDisplayName(msg.from)} denied the connection request.`);
     }
   } else if (msg.type === "call-request") {
-    await detectHardware();
-    if (!hardwareState.hasMic) {
-      sendSignal({
+    if (inCall) {
+      await sendCallControl({
         type: "call-response",
         to: msg.from,
         from: currentUser.email,
         accepted: false,
-        reason: "Audio call capabilities (microphone) are not available on this device."
+        reason: "User is already in an active call."
       });
-      addSystemMessage(`Auto-declined audio call from ${getDisplayName(msg.from)} (no microphone detected).`);
       return;
     }
-    showConsentPrompt("audio", msg.from);
+    showConsentPrompt("audio", msg.from, { hasActiveP2p: Boolean(msg.hasActiveP2p || msg.viaDc) });
   } else if (msg.type === "call-response") {
     if (msg.accepted) {
       addSystemMessage(`${getDisplayName(msg.from)} accepted the audio call.`);
-      await startAudioOffer(msg.from);
+      await startAudioOffer(msg.from, msg.needsAudioNegotiation !== false);
     } else if (msg.reason) {
       addSystemMessage(`${getDisplayName(msg.from)}: ${msg.reason}`);
-      showToast(`${getDisplayName(msg.from)}: Audio capabilities unavailable`);
+      showToast(`${getDisplayName(msg.from)}: ${msg.reason}`);
     } else {
       addSystemMessage(`${getDisplayName(msg.from)} declined the audio call.`);
     }
   } else if (msg.type === "video-request") {
-    await detectHardware();
-    if (!hardwareState.hasCam) {
-      sendSignal({
+    if (!inCall) {
+      await sendCallControl({
         type: "video-response",
         to: msg.from,
         from: currentUser.email,
         accepted: false,
-        reason: "Video capabilities (camera) are not available on this device."
+        reason: "No active audio call to upgrade."
       });
-      addSystemMessage(`Auto-declined video from ${getDisplayName(msg.from)} (no camera detected).`);
       return;
     }
     showConsentPrompt("video", msg.from);
   } else if (msg.type === "video-response") {
+    videoRequestPending = false;
     if (msg.accepted) {
       addSystemMessage(`${getDisplayName(msg.from)} approved video.`);
-      await enableVideoTrack(true);
+      await startVideoUpgradeAsOfferer(msg.peerHasCam !== false, msg.needsVideoNegotiation !== false);
     } else if (msg.reason) {
+      syncCallButtonsUI();
       addSystemMessage(`${getDisplayName(msg.from)}: ${msg.reason}`);
-      showToast(`${getDisplayName(msg.from)}: Camera unavailable`);
+      showToast(`${getDisplayName(msg.from)}: ${msg.reason}`);
     } else {
+      syncCallButtonsUI();
       addSystemMessage(`${getDisplayName(msg.from)} declined video.`);
     }
   } else if (msg.type === "offer") {
     $("peerEmailInput").value = msg.from;
-    const isVideoUpgrade = msg.mode === "video-upgrade";
+    const isMediaUpgrade = msg.mode === "video-upgrade" || msg.mode === "audio-upgrade";
     let localPc = pc;
 
-    if (isVideoUpgrade) {
+    if (isMediaUpgrade) {
       if (!localPc || localPc.signalingState === "closed") {
-        addSystemMessage("Ignored video upgrade (no active peer connection).");
+        addSystemMessage(`Ignored ${msg.mode} (no active peer connection).`);
         return;
       }
       if (localPc.signalingState !== "stable") {
-        console.warn("Secure Comm: video-upgrade offer arrived in state:", localPc.signalingState);
+        console.warn(`Secure Comm: ${msg.mode} offer arrived in state:`, localPc.signalingState);
         return;
       }
     } else {
@@ -2928,7 +3482,7 @@ async function handleSignal(msg) {
 
     const offerEpoch = pcEpoch;
     let pqcResp = null;
-    if (msg.pqcInit) {
+    if (!isMediaUpgrade && msg.pqcInit) {
       try {
         pqcResp = await CryptoLayer.respondHandshake(msg.pqcInit);
       } catch (err) {
@@ -2938,35 +3492,64 @@ async function handleSignal(msg) {
       if (pc !== localPc || pcEpoch !== offerEpoch || localPc.signalingState === "closed") return;
     }
 
-    if (!isVideoUpgrade && msg.mode === "audio") {
-      await startHistorySession(msg.from, "Audio Call");
-      if (pc !== localPc || pcEpoch !== offerEpoch || localPc.signalingState === "closed") return;
-      $("videoStage").classList.remove("hidden");
-      $("audioOnlyPlaceholder").classList.remove("hidden");
-      if (hardwareState.hasMic && permState.micAllowed) {
-        try {
-          localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-          if (pc !== localPc || pcEpoch !== offerEpoch || localPc.signalingState === "closed") return;
-          localStream.getTracks().forEach(t => {
-            const sender = localPc.addTrack(t, localStream);
-            CryptoLayer.attachSenderTransform(sender);
-          });
-        } catch {}
-      }
-    }
-
     try {
       await localPc.setRemoteDescription(new RTCSessionDescription(msg.offer));
       if (pc !== localPc || pcEpoch !== offerEpoch || localPc.signalingState === "closed") return;
       if (pqcResp) updatePqcIndicator(true);
       await flushPendingIceCandidates(localPc);
       if (pc !== localPc || pcEpoch !== offerEpoch || localPc.signalingState !== "have-remote-offer") return;
+
+      // Attach answerer's pending audio/video track AFTER setRemoteDescription so Unified Plan matches the exact m-line!
+      if (msg.mode === "audio" || msg.mode === "audio-upgrade") {
+        if (!activeSessionId) {
+          await startHistorySession(msg.from, "Audio Call");
+        } else {
+          await upgradeActiveSessionMode("Audio Call");
+        }
+        inCall = true;
+        isMuted = false;
+        videoEnabled = false;
+        remoteVideoActive = false;
+        videoRequestPending = false;
+        $("muteBtn").textContent = "Mute";
+
+        let audioTrack = pendingLocalAudioTrack;
+        pendingLocalAudioTrack = null;
+        if (!audioTrack) {
+          const acq = await acquireLocalMediaTrack("audio");
+          audioTrack = acq.track;
+        }
+        if (pc !== localPc || pcEpoch !== offerEpoch || localPc.signalingState !== "have-remote-offer") {
+          if (audioTrack) audioTrack.stop();
+          return;
+        }
+        await attachOrReplaceTrack(localPc, "audio", audioTrack, false);
+        showCallStageUI();
+      } else if (msg.mode === "video-upgrade") {
+        inCall = true;
+        videoRequestPending = false;
+        let videoTrack = pendingLocalVideoTrack;
+        pendingLocalVideoTrack = null;
+        if (videoTrack) {
+          await attachOrReplaceTrack(localPc, "video", videoTrack, false);
+          videoEnabled = true;
+        }
+        remoteVideoActive = true;
+        await upgradeActiveSessionMode("Video Call");
+        showCallStageUI();
+      }
+
       const answer = await localPc.createAnswer();
       if (pc !== localPc || pcEpoch !== offerEpoch || localPc.signalingState !== "have-remote-offer") return;
       await localPc.setLocalDescription(answer);
-      sendSignal({ type: "answer", to: msg.from, from: currentUser.email, answer, pqcResp });
+      if (isMediaUpgrade) {
+        await sendCallControl({ type: "answer", to: msg.from, from: currentUser.email, answer });
+      } else {
+        sendSignal({ type: "answer", to: msg.from, from: currentUser.email, answer, pqcResp });
+      }
+      if (inCall) syncRemoteMediaElements(localPc);
     } catch (err) {
-      console.warn("Secure Comm: offer handling failed:", localPc.signalingState, err?.name, err?.message);
+      ErrorLogger.capture("CALL", `Offer failed (${msg.mode}, state=${localPc.signalingState})`, err);
       addSystemMessage(`Offer failed (${localPc.signalingState}): ${err?.name || "Error"}`);
     }
   } else if (msg.type === "answer") {
@@ -2991,8 +3574,9 @@ async function handleSignal(msg) {
       if (pc !== localPc || pcEpoch !== answerEpoch || localPc.signalingState === "closed") return;
       if (msg.pqcResp) updatePqcIndicator(true);
       await flushPendingIceCandidates(localPc);
+      if (inCall) syncRemoteMediaElements(localPc);
     } catch (err) {
-      console.warn("Secure Comm: answer handling failed:", localPc.signalingState, err?.name, err?.message);
+      ErrorLogger.capture("CALL", `Answer failed (state=${localPc.signalingState})`, err);
       addSystemMessage(`Answer failed (${localPc.signalingState}): ${err?.name || "Error"}`);
     }
   } else if (msg.type === "ice") {
@@ -3014,30 +3598,36 @@ async function handleSignal(msg) {
 $("muteBtn").addEventListener("click", () => {
   if (!localStream) return;
   isMuted = !isMuted;
-  localStream.getAudioTracks().forEach(t => (t.enabled = !isMuted));
+  localStream.getAudioTracks().forEach((t) => (t.enabled = !isMuted));
   $("muteBtn").textContent = isMuted ? "Unmute" : "Mute";
 });
 
 $("camBtn").addEventListener("click", async () => {
-  if (!activePeerEmail || !pc) return;
+  if (!activePeerEmail || !pc || !inCall) return;
+  if (videoEnabled || videoRequestPending) return;
   await detectHardware();
   if (!hardwareState.hasCam) {
     addSystemMessage("Video unavailable: no camera detected on this machine.");
     showToast("No camera detected on this machine.");
     return;
   }
-  if (!videoEnabled) {
-    sendSignal({ type: "video-request", to: activePeerEmail, from: currentUser.email });
-    addSystemMessage(`Requested video with ${getDisplayName(activePeerEmail)}...`);
-  }
+  videoRequestPending = true;
+  syncCallButtonsUI();
+  await sendCallControl({ type: "video-request", to: activePeerEmail, from: currentUser.email });
+  addSystemMessage(`Requested video with ${getDisplayName(activePeerEmail)}...`);
 });
+
+async function handleEndCallOnly() {
+  // Ends ONLY the audio/video call — secure connection stays live for text, files, or re-initiating calls!
+  await endActiveCallMedia(true);
+}
 
 async function handleDisconnect() {
   await terminateAllConnections(true);
   addSystemMessage("Connection ended.");
 }
 
-$("hangupBtn").addEventListener("click", handleDisconnect);
+$("hangupBtn").addEventListener("click", handleEndCallOnly);
 $("disconnectBtn").addEventListener("click", handleDisconnect);
 $("connectBtn").addEventListener("click", requestPqcConnection);
 $("callBtn").addEventListener("click", requestAudioCall);

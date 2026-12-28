@@ -25,6 +25,8 @@ let myEcdhKeyPair = null;
 let sessionAesKey = null;
 let sessionFingerprint = null;
 let activeSuite = "None";
+const transformedSenders = new WeakSet();
+const transformedReceivers = new WeakSet();
 
 async function deriveAesKey(sharedSecretBytes, suiteName) {
   const hash = await crypto.subtle.digest("SHA-256", sharedSecretBytes);
@@ -183,9 +185,11 @@ export const CryptoLayer = {
 
   attachSenderTransform(sender) {
     if (!sender || !sender.createEncodedStreams) return;
+    if (transformedSenders.has(sender)) return;
     let streams;
     try {
       streams = sender.createEncodedStreams();
+      transformedSenders.add(sender);
     } catch (err) {
       console.warn("Secure Comm: attachSenderTransform skipped:", err?.name, err?.message);
       return;
@@ -214,9 +218,11 @@ export const CryptoLayer = {
 
   attachReceiverTransform(receiver) {
     if (!receiver || !receiver.createEncodedStreams) return;
+    if (transformedReceivers.has(receiver)) return;
     let streams;
     try {
       streams = receiver.createEncodedStreams();
+      transformedReceivers.add(receiver);
     } catch (err) {
       console.warn("Secure Comm: attachReceiverTransform skipped:", err?.name, err?.message);
       return;
