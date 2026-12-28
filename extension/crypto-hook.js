@@ -4,9 +4,13 @@ const toB64 = (u8) => {
   return btoa(bin);
 };
 const fromB64 = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+const encUtf8 = new TextEncoder();
+const decUtf8 = new TextDecoder();
+
+export const CryptoEncoding = { toB64, fromB64 };
 
 let mlKemModule = null;
-async function loadMlKem() {
+export async function loadMlKem() {
   if (mlKemModule !== null) return mlKemModule;
   try {
     mlKemModule = await import("./lib/ml-kem.bundle.js");
@@ -129,7 +133,7 @@ export const CryptoLayer = {
   async encryptText(plaintext) {
     if (!sessionAesKey) throw new Error("Encrypted session not established");
     const iv = crypto.getRandomValues(new Uint8Array(12));
-    const encoded = new TextEncoder().encode(plaintext);
+    const encoded = encUtf8.encode(plaintext);
     const cipher = new Uint8Array(
       await crypto.subtle.encrypt({ name: "AES-GCM", iv }, sessionAesKey, encoded)
     );
@@ -142,38 +146,85 @@ export const CryptoLayer = {
   async decryptText(b64Payload) {
     if (!sessionAesKey) throw new Error("Encrypted session not established");
     const combined = fromB64(b64Payload);
+    if (combined.length < 28) throw new Error("Encrypted frame too short");
     const iv = combined.slice(0, 12);
     const cipher = combined.slice(12);
     const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, sessionAesKey, cipher);
-    return new TextDecoder().decode(plain);
+    return decUtf8.decode(plain);
+  },
+
+  // Binary AES-256-GCM envelope for encrypted file chunks: [0x01][12-byte IV][ciphertext + 16-byte tag]
+  async encryptBytes(plainBytes, aadLabel = "SC-FILE-CHUNK-V1") {
+    if (!sessionAesKey) throw new Error("Encrypted session not established");
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const aad = encUtf8.encode(aadLabel);
+    const cipher = new Uint8Array(
+      await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad }, sessionAesKey, plainBytes)
+    );
+    const out = new Uint8Array(1 + iv.length + cipher.length);
+    out[0] = 0x01;
+    out.set(iv, 1);
+    out.set(cipher, 1 + iv.length);
+    return out;
+  },
+
+  async decryptBytes(rawBuffer, aadLabel = "SC-FILE-CHUNK-V1") {
+    if (!sessionAesKey) throw new Error("Encrypted session not established");
+    const data = rawBuffer instanceof Uint8Array ? rawBuffer : new Uint8Array(rawBuffer);
+    if (data.length < 29 || data[0] !== 0x01) {
+      throw new Error("Invalid encrypted binary frame");
+    }
+    const iv = data.slice(1, 13);
+    const cipher = data.slice(13);
+    const aad = encUtf8.encode(aadLabel);
+    const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad }, sessionAesKey, cipher);
+    return new Uint8Array(plain);
   },
 
   attachSenderTransform(sender) {
-    if (!sender.createEncodedStreams) return;
-    const { readable, writable } = sender.createEncodedStreams();
+    if (!sender || !sender.createEncodedStreams) return;
+    let streams;
+    try {
+      streams = sender.createEncodedStreams();
+    } catch (err) {
+      console.warn("Secure Comm: attachSenderTransform skipped:", err?.name, err?.message);
+      return;
+    }
+    const { readable, writable } = streams;
     const transform = new TransformStream({
       async transform(frame, controller) {
-        if (!sessionAesKey) return;
-        const iv = crypto.getRandomValues(new Uint8Array(12));
-        const cipher = new Uint8Array(
-          await crypto.subtle.encrypt({ name: "AES-GCM", iv }, sessionAesKey, frame.data)
-        );
-        const out = new Uint8Array(iv.length + cipher.length);
-        out.set(iv, 0);
-        out.set(cipher, iv.length);
-        frame.data = out.buffer;
-        controller.enqueue(frame);
+        if (!sessionAesKey) return; // Never send plaintext frames
+        try {
+          const iv = crypto.getRandomValues(new Uint8Array(12));
+          const cipher = new Uint8Array(
+            await crypto.subtle.encrypt({ name: "AES-GCM", iv }, sessionAesKey, frame.data)
+          );
+          const out = new Uint8Array(iv.length + cipher.length);
+          out.set(iv, 0);
+          out.set(cipher, iv.length);
+          frame.data = out.buffer;
+          controller.enqueue(frame);
+        } catch {
+          // Drop frame rather than transmitting unencrypted media
+        }
       }
     });
-    readable.pipeThrough(transform).pipeTo(writable);
+    readable.pipeThrough(transform).pipeTo(writable).catch(() => {});
   },
 
   attachReceiverTransform(receiver) {
-    if (!receiver.createEncodedStreams) return;
-    const { readable, writable } = receiver.createEncodedStreams();
+    if (!receiver || !receiver.createEncodedStreams) return;
+    let streams;
+    try {
+      streams = receiver.createEncodedStreams();
+    } catch (err) {
+      console.warn("Secure Comm: attachReceiverTransform skipped:", err?.name, err?.message);
+      return;
+    }
+    const { readable, writable } = streams;
     const transform = new TransformStream({
       async transform(frame, controller) {
-        if (!sessionAesKey || frame.data.byteLength <= 12) return;
+        if (!sessionAesKey || frame.data.byteLength <= 28) return;
         try {
           const data = new Uint8Array(frame.data);
           const iv = data.slice(0, 12);
@@ -185,6 +236,6 @@ export const CryptoLayer = {
         }
       }
     });
-    readable.pipeThrough(transform).pipeTo(writable);
+    readable.pipeThrough(transform).pipeTo(writable).catch(() => {});
   }
 };

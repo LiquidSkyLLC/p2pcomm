@@ -29,6 +29,8 @@ const P2P_TIMEOUT_MS = 15000;
 let currentUser = null, activePeerEmail = null;
 let selectedContactChipEmail = null;
 let pendingIceCandidates = [];
+let signalQueue = Promise.resolve();
+let pcEpoch = 0;
 let isMuted = false, videoEnabled = false;
 let pendingConsent = null;
 let typingTimer = null, remoteTypingTimer = null;
@@ -1787,10 +1789,9 @@ async function terminateAllConnections(notifyPeer = true) {
     try { dataChannel.close(); } catch {}
     dataChannel = null;
   }
-  if (pc) {
-    try { pc.close(); } catch {}
-    pc = null;
-  }
+  detachAndClosePc(pc);
+  pc = null;
+  pcEpoch++;
   $("localVideo").srcObject = null;
   $("remoteVideo").srcObject = null;
   $("videoStage").classList.add("hidden");
@@ -1936,16 +1937,36 @@ function connectSignaling() {
   const url = $("serverUrl").value.trim() || DEFAULT_SIGNALING_URL;
   ws = new WebSocket(url);
 
-  ws.onopen = () => {
+  currentWs.onopen = () => {
+    if (ws !== currentWs) return;
     wsReconnectDelay = 1500;
     $("connDot").classList.add("online");
     sendSignal({ type: "register", email: currentUser.email });
     addSystemMessage(`Connected to signaling server (v${EXTENSION_VERSION}).`);
   };
 
-  ws.onmessage = async (event) => handleSignal(JSON.parse(event.data));
+  const currentWs = ws;
+  currentWs.onmessage = (event) => {
+    if (ws !== currentWs) return;
+    let msg;
+    try {
+      msg = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+    signalQueue = signalQueue
+      .then(() => {
+        if (ws !== currentWs) return;
+        return handleSignal(msg);
+      })
+      .catch((err) => {
+        console.warn("Secure Comm signal handler error:", msg?.type, err?.name, err?.message, err);
+        addSystemMessage(`Signal error (${msg?.type || "unknown"}): ${err?.name || "Error"}`);
+      });
+  };
 
-  ws.onclose = async () => {
+  currentWs.onclose = async () => {
+    if (ws !== currentWs) return;
     $("connDot").classList.remove("online");
     if (intentionalWsClose || !currentUser) return;
     addSystemMessage(`Signaling disconnected. Reconnecting in ${Math.round(wsReconnectDelay / 1000)}s...`);
@@ -1955,32 +1976,58 @@ function connectSignaling() {
     }, wsReconnectDelay);
   };
 
-  ws.onerror = () => {};
+  currentWs.onerror = () => {};
 }
 
 // --- WebRTC with Insertable Streams & Binary Encrypted File Channel ---
-async function flushPendingIceCandidates() {
-  if (!pc || !pc.remoteDescription) return;
+function detachAndClosePc(targetPc) {
+  if (!targetPc) return;
+  try {
+    targetPc.onicecandidate = null;
+    targetPc.onconnectionstatechange = null;
+    targetPc.oniceconnectionstatechange = null;
+    targetPc.ontrack = null;
+    targetPc.ondatachannel = null;
+    targetPc.close();
+  } catch {}
+}
+
+function hasRemoteDesc(targetPc) {
+  return Boolean(
+    targetPc &&
+    targetPc.signalingState !== "closed" &&
+    targetPc.remoteDescription &&
+    targetPc.remoteDescription.type
+  );
+}
+
+async function flushPendingIceCandidates(targetPc = pc) {
+  if (!hasRemoteDesc(targetPc) || targetPc !== pc) return;
   const queued = pendingIceCandidates.splice(0, pendingIceCandidates.length);
   for (const cand of queued) {
+    if (targetPc !== pc || !hasRemoteDesc(targetPc)) return;
     try {
-      await pc.addIceCandidate(new RTCIceCandidate(cand));
-    } catch {}
+      await targetPc.addIceCandidate(new RTCIceCandidate(cand));
+    } catch (err) {
+      console.warn("Secure Comm: skipped queued ICE candidate:", targetPc.signalingState, err?.name, err?.message);
+    }
   }
 }
 
 function createPeerConnection(peerEmail) {
-  if (pc) pc.close();
+  if (pc) detachAndClosePc(pc);
+  pcEpoch++;
   pendingIceCandidates = [];
   activePeerEmail = peerEmail;
-  pc = new RTCPeerConnection({ ...STUN_CONFIG, encodedInsertableStreams: true });
+  const localPc = new RTCPeerConnection({ ...STUN_CONFIG, encodedInsertableStreams: true });
+  pc = localPc;
 
-  pc.onicecandidate = (e) => {
-    if (e.candidate) {
-      sendSignal({ type: "ice", to: peerEmail, from: currentUser.email, candidate: e.candidate });
-    }
+  localPc.onicecandidate = (e) => {
+    if (pc !== localPc || !e.candidate) return;
+    sendSignal({ type: "ice", to: peerEmail, from: currentUser.email, candidate: e.candidate });
   };
   const handlePeerDropState = async (state) => {
+    if (pc !== localPc) return;
     if (state === "connected" || state === "completed") {
       if (p2pDisconnectTimer) {
         clearTimeout(p2pDisconnectTimer);
@@ -1992,7 +2039,7 @@ function createPeerConnection(peerEmail) {
       if (!p2pDisconnectTimer) {
         p2pDisconnectTimer = setTimeout(async () => {
           p2pDisconnectTimer = null;
-          if (pc && (pc.connectionState === "disconnected" || pc.iceConnectionState === "disconnected")) {
+          if (pc === localPc && (localPc.connectionState === "disconnected" || localPc.iceConnectionState === "disconnected")) {
             await terminateAllConnections(false);
             addSystemMessage("Peer disconnected. Secure connection torn down.");
             showToast("Peer disconnected — secure session ended.");
@@ -2005,13 +2052,14 @@ function createPeerConnection(peerEmail) {
     }
   };
 
-  pc.onconnectionstatechange = () => {
-    if (pc) handlePeerDropState(pc.connectionState);
+  localPc.onconnectionstatechange = () => {
+    if (pc === localPc) handlePeerDropState(localPc.connectionState);
   };
-  pc.oniceconnectionstatechange = () => {
-    if (pc) handlePeerDropState(pc.iceConnectionState);
+  localPc.oniceconnectionstatechange = () => {
+    if (pc === localPc) handlePeerDropState(localPc.iceConnectionState);
   };
-  pc.ontrack = (e) => {
+  localPc.ontrack = (e) => {
+    if (pc !== localPc) return;
     CryptoLayer.attachReceiverTransform(e.receiver);
     $("videoStage").classList.remove("hidden");
     $("remoteVideo").srcObject = e.streams[0];
@@ -2021,7 +2069,11 @@ function createPeerConnection(peerEmail) {
       upgradeActiveSessionMode("Video Call");
     }
   };
-  pc.ondatachannel = (e) => setupDataChannel(e.channel);
+  localPc.ondatachannel = (e) => {
+    if (pc !== localPc) return;
+    setupDataChannel(e.channel);
+  };
+  return localPc;
 }
 
 function setupDataChannel(dc, modeLabel = "Chat") {
@@ -2151,13 +2203,20 @@ function requestPqcConnection() {
 }
 
 async function openPqcTextOffer(peerEmail) {
-  createPeerConnection(peerEmail);
-  setupDataChannel(pc.createDataChannel("chat"), "Chat");
+  const localPc = createPeerConnection(peerEmail);
+  setupDataChannel(localPc.createDataChannel("chat"), "Chat");
 
-  const pqcInit = await CryptoLayer.createHandshakeInit();
-  const offer = await pc.createOffer();
-  await pc.setLocalDescription(offer);
-  sendSignal({ type: "offer", to: peerEmail, from: currentUser.email, offer, mode: "text", pqcInit });
+  try {
+    const pqcInit = await CryptoLayer.createHandshakeInit();
+    if (pc !== localPc || localPc.signalingState === "closed") return;
+    const offer = await localPc.createOffer();
+    if (pc !== localPc || localPc.signalingState !== "stable") return;
+    await localPc.setLocalDescription(offer);
+    sendSignal({ type: "offer", to: peerEmail, from: currentUser.email, offer, mode: "text", pqcInit });
+  } catch (err) {
+    console.warn("Secure Comm: openPqcTextOffer failed:", localPc.signalingState, err?.name, err?.message);
+    addSystemMessage(`Connection offer failed: ${err?.name || "Error"}`);
+  }
 }
 
 async function requestAudioCall() {
@@ -2175,9 +2234,10 @@ async function requestAudioCall() {
 }
 
 async function startAudioOffer(peerEmail) {
-  createPeerConnection(peerEmail);
-  setupDataChannel(pc.createDataChannel("chat"), "Audio Call");
+  const localPc = createPeerConnection(peerEmail);
+  setupDataChannel(localPc.createDataChannel("chat"), "Audio Call");
   await startHistorySession(peerEmail, "Audio Call");
+  if (pc !== localPc || localPc.signalingState === "closed") return;
 
   $("videoStage").classList.remove("hidden");
   $("audioOnlyPlaceholder").classList.remove("hidden");
@@ -2189,18 +2249,26 @@ async function startAudioOffer(peerEmail) {
   if (hardwareState.hasMic && permState.micAllowed) {
     try {
       localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      if (pc !== localPc || localPc.signalingState === "closed") return;
       localStream.getTracks().forEach(t => {
-        const sender = pc.addTrack(t, localStream);
+        const sender = localPc.addTrack(t, localStream);
         CryptoLayer.attachSenderTransform(sender);
       });
     } catch {
       addSystemMessage("Mic unavailable — joining audio receive-only.");
     }
   }
-  const pqcInit = await CryptoLayer.createHandshakeInit();
-  const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true });
-  await pc.setLocalDescription(offer);
-  sendSignal({ type: "offer", to: peerEmail, from: currentUser.email, offer, mode: "audio", pqcInit });
+  try {
+    const pqcInit = await CryptoLayer.createHandshakeInit();
+    if (pc !== localPc || localPc.signalingState === "closed") return;
+    const offer = await localPc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true });
+    if (pc !== localPc || localPc.signalingState !== "stable") return;
+    await localPc.setLocalDescription(offer);
+    sendSignal({ type: "offer", to: peerEmail, from: currentUser.email, offer, mode: "audio", pqcInit });
+  } catch (err) {
+    console.warn("Secure Comm: startAudioOffer failed:", localPc.signalingState, err?.name, err?.message);
+    addSystemMessage(`Audio call offer failed: ${err?.name || "Error"}`);
+  }
 }
 
 async function enableVideoTrack(renegotiate) {
@@ -2221,15 +2289,18 @@ async function enableVideoTrack(renegotiate) {
     $("localVideo").classList.remove("hidden");
     $("audioOnlyPlaceholder").classList.add("hidden");
     $("remoteVideo").classList.remove("hidden");
-    const sender = pc.addTrack(videoTrack, localStream);
+    const localPc = pc;
+    if (!localPc || localPc.signalingState === "closed") return;
+    const sender = localPc.addTrack(videoTrack, localStream);
     CryptoLayer.attachSenderTransform(sender);
     videoEnabled = true;
     $("camBtn").textContent = "Video On";
     await upgradeActiveSessionMode("Video Call");
 
-    if (renegotiate) {
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
+    if (renegotiate && pc === localPc && localPc.signalingState === "stable") {
+      const offer = await localPc.createOffer();
+      if (pc !== localPc || localPc.signalingState !== "stable") return;
+      await localPc.setLocalDescription(offer);
       sendSignal({ type: "offer", to: activePeerEmail, from: currentUser.email, offer, mode: "video-upgrade" });
     }
   } catch {
@@ -2345,58 +2416,101 @@ async function handleSignal(msg) {
     }
   } else if (msg.type === "offer") {
     $("peerEmailInput").value = msg.from;
+    const isVideoUpgrade = msg.mode === "video-upgrade";
+    let localPc = pc;
 
+    if (isVideoUpgrade) {
+      if (!localPc || localPc.signalingState === "closed") {
+        addSystemMessage("Ignored video upgrade (no active peer connection).");
+        return;
+      }
+      if (localPc.signalingState !== "stable") {
+        console.warn("Secure Comm: video-upgrade offer arrived in state:", localPc.signalingState);
+        return;
+      }
+    } else {
+      localPc = createPeerConnection(msg.from);
+    }
+
+    const offerEpoch = pcEpoch;
     let pqcResp = null;
     if (msg.pqcInit) {
       try {
         pqcResp = await CryptoLayer.respondHandshake(msg.pqcInit);
-        updatePqcIndicator(true);
       } catch (err) {
         addSystemMessage("Encryption handshake failed: " + err.message);
         return;
+      }
+      if (pc !== localPc || pcEpoch !== offerEpoch || localPc.signalingState === "closed") return;
+    }
+
+    if (!isVideoUpgrade && msg.mode === "audio") {
+      await startHistorySession(msg.from, "Audio Call");
+      if (pc !== localPc || pcEpoch !== offerEpoch || localPc.signalingState === "closed") return;
+      $("videoStage").classList.remove("hidden");
+      $("audioOnlyPlaceholder").classList.remove("hidden");
+      if (hardwareState.hasMic && permState.micAllowed) {
+        try {
+          localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+          if (pc !== localPc || pcEpoch !== offerEpoch || localPc.signalingState === "closed") return;
+          localStream.getTracks().forEach(t => {
+            const sender = localPc.addTrack(t, localStream);
+            CryptoLayer.attachSenderTransform(sender);
+          });
+        } catch {}
       }
     }
 
-    if (msg.mode !== "video-upgrade") {
-      createPeerConnection(msg.from);
-      if (msg.mode === "audio") {
-        await startHistorySession(msg.from, "Audio Call");
-        $("videoStage").classList.remove("hidden");
-        $("audioOnlyPlaceholder").classList.remove("hidden");
-        if (hardwareState.hasMic && permState.micAllowed) {
-          try {
-            localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-            localStream.getTracks().forEach(t => {
-              const sender = pc.addTrack(t, localStream);
-              CryptoLayer.attachSenderTransform(sender);
-            });
-          } catch {}
-        }
-      }
+    try {
+      await localPc.setRemoteDescription(new RTCSessionDescription(msg.offer));
+      if (pc !== localPc || pcEpoch !== offerEpoch || localPc.signalingState === "closed") return;
+      if (pqcResp) updatePqcIndicator(true);
+      await flushPendingIceCandidates(localPc);
+      if (pc !== localPc || pcEpoch !== offerEpoch || localPc.signalingState !== "have-remote-offer") return;
+      const answer = await localPc.createAnswer();
+      if (pc !== localPc || pcEpoch !== offerEpoch || localPc.signalingState !== "have-remote-offer") return;
+      await localPc.setLocalDescription(answer);
+      sendSignal({ type: "answer", to: msg.from, from: currentUser.email, answer, pqcResp });
+    } catch (err) {
+      console.warn("Secure Comm: offer handling failed:", localPc.signalingState, err?.name, err?.message);
+      addSystemMessage(`Offer failed (${localPc.signalingState}): ${err?.name || "Error"}`);
     }
-    await pc.setRemoteDescription(new RTCSessionDescription(msg.offer));
-    await flushPendingIceCandidates();
-    const answer = await pc.createAnswer();
-    await pc.setLocalDescription(answer);
-    sendSignal({ type: "answer", to: msg.from, from: currentUser.email, answer, pqcResp });
-  } else if (msg.type === "answer" && pc) {
+  } else if (msg.type === "answer") {
+    const localPc = pc;
+    if (!localPc || localPc.signalingState === "closed") return;
+    if (localPc.signalingState !== "have-local-offer") {
+      console.warn("Secure Comm: ignoring answer in state:", localPc.signalingState);
+      return;
+    }
+    const answerEpoch = pcEpoch;
     if (msg.pqcResp) {
       try {
         await CryptoLayer.finalizeHandshake(msg.pqcResp);
-        updatePqcIndicator(true);
       } catch (err) {
         addSystemMessage("Encryption handshake failed: " + err.message);
         return;
       }
+      if (pc !== localPc || pcEpoch !== answerEpoch || localPc.signalingState !== "have-local-offer") return;
     }
-    await pc.setRemoteDescription(new RTCSessionDescription(msg.answer));
-    await flushPendingIceCandidates();
+    try {
+      await localPc.setRemoteDescription(new RTCSessionDescription(msg.answer));
+      if (pc !== localPc || pcEpoch !== answerEpoch || localPc.signalingState === "closed") return;
+      if (msg.pqcResp) updatePqcIndicator(true);
+      await flushPendingIceCandidates(localPc);
+    } catch (err) {
+      console.warn("Secure Comm: answer handling failed:", localPc.signalingState, err?.name, err?.message);
+      addSystemMessage(`Answer failed (${localPc.signalingState}): ${err?.name || "Error"}`);
+    }
   } else if (msg.type === "ice") {
-    if (pc && pc.remoteDescription) {
+    if (!msg.candidate || !msg.candidate.candidate) return;
+    const localPc = pc;
+    if (hasRemoteDesc(localPc)) {
       try {
-        await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
-      } catch {}
-    } else if (msg.candidate) {
+        await localPc.addIceCandidate(new RTCIceCandidate(msg.candidate));
+      } catch (err) {
+        console.warn("Secure Comm: skipped ICE candidate:", localPc.signalingState, err?.name, err?.message);
+      }
+    } else {
       pendingIceCandidates.push(msg.candidate);
     }
   }

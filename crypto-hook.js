@@ -182,8 +182,15 @@ export const CryptoLayer = {
   },
 
   attachSenderTransform(sender) {
-    if (!sender.createEncodedStreams) return;
-    const { readable, writable } = sender.createEncodedStreams();
+    if (!sender || !sender.createEncodedStreams) return;
+    let streams;
+    try {
+      streams = sender.createEncodedStreams();
+    } catch (err) {
+      console.warn("Secure Comm: attachSenderTransform skipped:", err?.name, err?.message);
+      return;
+    }
+    const { readable, writable } = streams;
     const transform = new TransformStream({
       async transform(frame, controller) {
         if (!sessionAesKey) return; // Never send plaintext frames
@@ -206,8 +213,15 @@ export const CryptoLayer = {
   },
 
   attachReceiverTransform(receiver) {
-    if (!receiver.createEncodedStreams) return;
-    const { readable, writable } = receiver.createEncodedStreams();
+    if (!receiver || !receiver.createEncodedStreams) return;
+    let streams;
+    try {
+      streams = receiver.createEncodedStreams();
+    } catch (err) {
+      console.warn("Secure Comm: attachReceiverTransform skipped:", err?.name, err?.message);
+      return;
+    }
+    const { readable, writable } = streams;
     const transform = new TransformStream({
       async transform(frame, controller) {
         if (!sessionAesKey || frame.data.byteLength <= 28) return;

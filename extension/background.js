@@ -1,19 +1,23 @@
+import { DRIVE_VAULT_FOLDER_NAME, DRIVE_SCOPE } from "./config.js";
+
 chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
 
 let standaloneWindowId = null;
 
-// Track standalone window moves/resizes and persist bounds
+// Track standalone window moves/resizes and persist bounds (encrypted via message or ignored when standalone handles it)
 if (chrome.windows && chrome.windows.onBoundsChanged) {
   chrome.windows.onBoundsChanged.addListener((win) => {
     if (win.id === standaloneWindowId && win.state === "normal") {
-      chrome.storage.local.set({
-        standaloneBounds: {
+      // Forward bounds to extension pages for encrypted persistence (avoid storing plaintext in chrome.storage.local)
+      chrome.runtime.sendMessage({
+        type: "SAVE_STANDALONE_BOUNDS",
+        bounds: {
           width: Math.max(340, win.width || 440),
           height: Math.max(480, win.height || 740),
           left: win.left,
           top: win.top
         }
-      });
+      }).catch(() => {});
     }
   });
 }
@@ -35,8 +39,7 @@ function bringStandaloneToFront(winId) {
   setTimeout(focusOnce, 420);
 }
 
-async function openStandaloneWindow(autoLogin) {
-  // If already open, restore and focus it instead of opening a duplicate
+async function openStandaloneWindow(autoLogin, bounds) {
   if (standaloneWindowId !== null) {
     try {
       const existing = await chrome.windows.get(standaloneWindowId);
@@ -45,6 +48,7 @@ async function openStandaloneWindow(autoLogin) {
           focused: true,
           state: existing.state === "minimized" ? "normal" : existing.state
         });
+        bringStandaloneToFront(standaloneWindowId);
         return { ok: true, windowId: standaloneWindowId, reused: true };
       }
     } catch {
@@ -52,29 +56,27 @@ async function openStandaloneWindow(autoLogin) {
     }
   }
 
-  const { standaloneBounds } = await chrome.storage.local.get(["standaloneBounds"]);
   const createOpts = {
     url: chrome.runtime.getURL(`sidepanel.html?mode=window${autoLogin ? "&autoLogin=1" : ""}`),
     type: "popup",
-    width: Math.max(360, standaloneBounds?.width || 440),
-    height: Math.max(500, standaloneBounds?.height || 740),
+    width: Math.max(360, bounds?.width || 440),
+    height: Math.max(500, bounds?.height || 740),
     focused: true
   };
   if (
-    typeof standaloneBounds?.left === "number" &&
-    typeof standaloneBounds?.top === "number" &&
-    standaloneBounds.left >= -2000 &&
-    standaloneBounds.top >= -2000
+    typeof bounds?.left === "number" &&
+    typeof bounds?.top === "number" &&
+    bounds.left >= -2000 &&
+    bounds.top >= -2000
   ) {
-    createOpts.left = standaloneBounds.left;
-    createOpts.top = standaloneBounds.top;
+    createOpts.left = bounds.left;
+    createOpts.top = bounds.top;
   }
 
   let win;
   try {
     win = await chrome.windows.create(createOpts);
   } catch {
-    // Fallback without saved coordinates in case monitor layout changed
     delete createOpts.left;
     delete createOpts.top;
     win = await chrome.windows.create(createOpts);
@@ -84,9 +86,160 @@ async function openStandaloneWindow(autoLogin) {
   return { ok: true, windowId: win.id, reused: false };
 }
 
+// --- Google Drive OAuth2 Token Helper ---
+function getDriveToken(interactive = false) {
+  return new Promise((resolve, reject) => {
+    chrome.identity.getAuthToken({ interactive, scopes: [DRIVE_SCOPE] }, (token) => {
+      if (chrome.runtime.lastError || !token) {
+        reject(new Error(chrome.runtime.lastError?.message || "Google Drive authorization required."));
+        return;
+      }
+      resolve(token);
+    });
+  });
+}
+
+function removeCachedToken(token) {
+  return new Promise((resolve) => {
+    chrome.identity.removeCachedAuthToken({ token }, () => resolve());
+  });
+}
+
+async function driveFetch(url, options = {}, interactive = false, retried = false) {
+  const token = await getDriveToken(interactive);
+  const headers = { ...(options.headers || {}), Authorization: `Bearer ${token}` };
+  const res = await fetch(url, { ...options, headers });
+  if (res.status === 401 && !retried) {
+    await removeCachedToken(token);
+    return driveFetch(url, options, interactive, true);
+  }
+  return res;
+}
+
+async function ensureDriveVaultFolder(interactive = false) {
+  const q = encodeURIComponent(
+    `name = '${DRIVE_VAULT_FOLDER_NAME.replaceAll("'", "\\'")}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
+  );
+  const listRes = await driveFetch(
+    `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)&pageSize=10`,
+    {},
+    interactive
+  );
+  if (!listRes.ok) {
+    const errBody = await listRes.json().catch(() => ({}));
+    throw new Error(errBody?.error?.message || `Drive folder query HTTP ${listRes.status}`);
+  }
+  const listData = await listRes.json();
+  if (listData.files && listData.files.length > 0) {
+    return listData.files[0].id;
+  }
+
+  const createRes = await driveFetch(
+    "https://www.googleapis.com/drive/v3/files?fields=id,name",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: DRIVE_VAULT_FOLDER_NAME,
+        mimeType: "application/vnd.google-apps.folder"
+      })
+    },
+    interactive
+  );
+  if (!createRes.ok) {
+    const errBody = await createRes.json().catch(() => ({}));
+    throw new Error(errBody?.error?.message || `Drive folder create HTTP ${createRes.status}`);
+  }
+  const folder = await createRes.json();
+  return folder.id;
+}
+
+async function driveListVaultFiles(folderId, interactive = false) {
+  const q = encodeURIComponent(`'${folderId}' in parents and trashed = false`);
+  const allFiles = [];
+  let pageToken = null;
+  do {
+    const pageParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : "";
+    const res = await driveFetch(
+      `https://www.googleapis.com/drive/v3/files?q=${q}&fields=nextPageToken,files(id,name,mimeType,size,modifiedTime,createdTime)&orderBy=modifiedTime%20desc&pageSize=100${pageParam}`,
+      {},
+      interactive
+    );
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody?.error?.message || `Drive list HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    if (Array.isArray(data.files)) allFiles.push(...data.files);
+    pageToken = data.nextPageToken || null;
+  } while (pageToken);
+  return allFiles;
+}
+
+async function driveUploadEncryptedFile({ folderId, fileId, name, mimeType, content, interactive }) {
+  const boundary = "sc_boundary_" + crypto.randomUUID().replace(/-/g, "");
+  const metadata = fileId
+    ? { name }
+    : { name, parents: [folderId], mimeType: mimeType || "application/octet-stream" };
+
+  const body =
+    `--${boundary}\r\n` +
+    `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+    `${JSON.stringify(metadata)}\r\n` +
+    `--${boundary}\r\n` +
+    `Content-Type: ${mimeType || "application/octet-stream"}\r\n\r\n` +
+    `${content}\r\n` +
+    `--${boundary}--`;
+
+  const url = fileId
+    ? `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(fileId)}?uploadType=multipart&fields=id,name,size,modifiedTime`
+    : `https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,size,modifiedTime`;
+
+  const res = await driveFetch(
+    url,
+    {
+      method: fileId ? "PATCH" : "POST",
+      headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
+      body
+    },
+    interactive
+  );
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(errBody?.error?.message || `Drive upload HTTP ${res.status}`);
+  }
+  return await res.json();
+}
+
+async function driveDownloadFile(fileId, interactive = false) {
+  const res = await driveFetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
+    {},
+    interactive
+  );
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(errBody?.error?.message || `Drive download HTTP ${res.status}`);
+  }
+  return await res.text();
+}
+
+async function driveDeleteFile(fileId, interactive = false) {
+  const res = await driveFetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}`,
+    { method: "DELETE" },
+    interactive
+  );
+  if (!res.ok && res.status !== 404) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(errBody?.error?.message || `Drive delete HTTP ${res.status}`);
+  }
+  return true;
+}
+
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === "OPEN_STANDALONE_WINDOW") {
-    openStandaloneWindow(Boolean(msg.autoLogin))
+    openStandaloneWindow(Boolean(msg.autoLogin), msg.bounds || null)
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;
@@ -163,7 +316,6 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             nextPageToken = data.nextPageToken || null;
           } while (nextPageToken);
 
-          // Deduplicate by email and sort alphabetically
           const map = new Map();
           for (const c of contacts) {
             if (!map.has(c.email) || (!map.get(c.email).name && c.name)) {
@@ -179,6 +331,64 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         }
       }
     );
+    return true;
+  }
+
+  // --- Google Drive Encrypted Vault Handlers ---
+  if (msg.type === "DRIVE_CHECK_AUTH") {
+    getDriveToken(Boolean(msg.interactive))
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (msg.type === "DRIVE_ENSURE_FOLDER") {
+    ensureDriveVaultFolder(Boolean(msg.interactive))
+      .then((folderId) => sendResponse({ ok: true, folderId }))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (msg.type === "DRIVE_LIST_FILES") {
+    (async () => {
+      const folderId = msg.folderId || (await ensureDriveVaultFolder(Boolean(msg.interactive)));
+      const files = await driveListVaultFiles(folderId, Boolean(msg.interactive));
+      return { ok: true, folderId, files };
+    })()
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (msg.type === "DRIVE_UPLOAD_FILE") {
+    (async () => {
+      const folderId = msg.folderId || (await ensureDriveVaultFolder(Boolean(msg.interactive)));
+      const file = await driveUploadEncryptedFile({
+        folderId,
+        fileId: msg.fileId || null,
+        name: msg.name,
+        mimeType: msg.mimeType || "application/octet-stream",
+        content: msg.content,
+        interactive: Boolean(msg.interactive)
+      });
+      return { ok: true, folderId, file };
+    })()
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (msg.type === "DRIVE_DOWNLOAD_FILE") {
+    driveDownloadFile(msg.fileId, Boolean(msg.interactive))
+      .then((content) => sendResponse({ ok: true, content }))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (msg.type === "DRIVE_DELETE_FILE") {
+    driveDeleteFile(msg.fileId, Boolean(msg.interactive))
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;
   }
 
