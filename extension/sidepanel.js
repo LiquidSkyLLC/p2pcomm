@@ -68,6 +68,7 @@ const P2P_TIMEOUT_MS = 15000;
 
 let currentUser = null, activePeerEmail = null;
 let pendingEmailOtp = null; // { email, code, expiresAt, remoteVerified }
+let nonGmailAccountHistory = []; // [{ email, authMethod, methodType, lastLogin }]
 let selectedContactChipEmail = null;
 let pendingIceCandidates = [];
 let signalQueue = Promise.resolve();
@@ -193,6 +194,9 @@ const storageReadyPromise = (async () => {
   if (ic) importedContacts = ic;
   const prm = await Vault.getLocal("pendingRelayMessages", null);
   if (Array.isArray(prm)) pendingRelayMessages = prm;
+  const ngHist = await Vault.getLocal("nonGmailAccountHistory", null);
+  if (Array.isArray(ngHist)) nonGmailAccountHistory = ngHist;
+  renderNonGmailHistory();
   const savedDndUntil = await Vault.getLocal("dndUntil", 0);
   if (typeof savedDndUntil === "number" && savedDndUntil > Date.now()) {
     enableDndUntil(savedDndUntil, true);
@@ -2400,6 +2404,7 @@ function refreshPermModalUI() {
 }
 
 $("permBtn").addEventListener("click", async () => {
+  $("menuBar").classList.add("hidden");
   await detectHardware();
   $("permModal").classList.remove("hidden");
 });
@@ -2699,6 +2704,10 @@ $("logoutBtn").addEventListener("click", async () => {
   }
   $("emailOtpVerifyBox").classList.add("hidden");
   $("emailOtpInput").value = "";
+  $("borderAccountInfo").classList.add("hidden");
+  $("userEmail").textContent = "Not signed in";
+  document.title = "Secure Comm";
+  renderNonGmailHistory();
   $("appSection").classList.add("hidden");
   $("authSection").classList.remove("hidden");
   $("chatLog").innerHTML = "";
@@ -2723,6 +2732,9 @@ async function enterApp() {
   $("authSection").classList.add("hidden");
   $("appSection").classList.remove("hidden");
   $("userEmail").textContent = currentUser.email;
+  $("userEmail").title = currentUser.email;
+  $("borderAccountInfo").classList.remove("hidden");
+  document.title = `Secure Comm — ${currentUser.email}`;
   updatePqcIndicator(false);
 
   await detectHardware();
@@ -3570,7 +3582,7 @@ async function requestAudioCall() {
   }
   const hasActiveP2p = Boolean(isPeerConnected(peerEmail));
   if (activePeerEmail && activePeerEmail.toLowerCase() !== peerEmail.toLowerCase() && isPeerConnected(activePeerEmail)) {
-    showToast(`Already connected to ${getDisplayName(activePeerEmail)}. Click End first.`);
+    showToast(`Already connected to ${getDisplayName(activePeerEmail)}. Click Disconnect first.`);
     return;
   }
   if (!hasActiveP2p && (!ws || ws.readyState !== WebSocket.OPEN)) {
@@ -3585,6 +3597,11 @@ async function requestAudioCall() {
   if (!hardwareState.hasMic) {
     addSystemMessage("Audio call unavailable: no microphone detected on this machine.");
     showToast("No microphone detected on this machine.");
+    return;
+  }
+  const micPermOk = await isMediaPermissionEnabled("audio");
+  if (!micPermOk) {
+    openMediaPermPrompt("audio", () => requestAudioCall());
     return;
   }
 
@@ -4164,7 +4181,7 @@ $("muteBtn").addEventListener("click", () => {
   $("muteBtn").textContent = isMuted ? "Unmute" : "Mute";
 });
 
-$("camBtn").addEventListener("click", async () => {
+async function requestVideoUpgrade() {
   if (!activePeerEmail || !pc || !inCall) return;
   if (videoEnabled || videoRequestPending) return;
   await detectHardware();
@@ -4173,20 +4190,31 @@ $("camBtn").addEventListener("click", async () => {
     showToast("No camera detected on this machine.");
     return;
   }
+  const camPermOk = await isMediaPermissionEnabled("video");
+  if (!camPermOk) {
+    openMediaPermPrompt("video", () => requestVideoUpgrade());
+    return;
+  }
   videoRequestPending = true;
   syncCallButtonsUI();
   await sendCallControl({ type: "video-request", to: activePeerEmail, from: currentUser.email });
   addSystemMessage(`Requested video with ${getDisplayName(activePeerEmail)}...`);
-});
+}
+
+$("camBtn").addEventListener("click", requestVideoUpgrade);
 
 async function handleEndCallOnly() {
   // Ends ONLY the audio/video call — secure connection stays live for text, files, or re-initiating calls!
   await endActiveCallMedia(true);
 }
 
-async function handleDisconnect() {
-  await terminateAllConnections(true);
-  addSystemMessage("Connection ended.");
+function handleDisconnect() {
+  const endCallOnlyBtn = $("endCallOnlyFromModalBtn");
+  if (endCallOnlyBtn) {
+    if (inCall) endCallOnlyBtn.classList.remove("hidden");
+    else endCallOnlyBtn.classList.add("hidden");
+  }
+  $("disconnectConfirmModal").classList.remove("hidden");
 }
 
 $("hangupBtn").addEventListener("click", handleEndCallOnly);
@@ -5526,13 +5554,98 @@ function getValidatedNonGmailEmail() {
   return email;
 }
 
-async function completeNonGmail2faLogin(email, methodLabel) {
+async function saveNonGmailAccountToHistory(email, authMethod, methodType) {
+  const lower = String(email || "").trim().toLowerCase();
+  if (!lower) return;
+  nonGmailAccountHistory = nonGmailAccountHistory.filter(
+    (item) => String(item.email || "").toLowerCase() !== lower
+  );
+  nonGmailAccountHistory.unshift({
+    email: lower,
+    authMethod,
+    methodType,
+    lastLogin: new Date().toISOString()
+  });
+  nonGmailAccountHistory = nonGmailAccountHistory.slice(0, 10);
+  await Vault.setLocal("nonGmailAccountHistory", nonGmailAccountHistory);
+  renderNonGmailHistory();
+}
+
+function getMethodIcon(methodType) {
+  if (methodType === "platform") return "🔐";
+  if (methodType === "cross-platform") return "📱";
+  return "✉";
+}
+
+function renderNonGmailHistory() {
+  const section = $("nonGmailHistorySection");
+  const list = $("nonGmailHistoryList");
+  if (!section || !list) return;
+  list.innerHTML = "";
+
+  if (!Array.isArray(nonGmailAccountHistory) || nonGmailAccountHistory.length === 0) {
+    section.classList.add("hidden");
+    return;
+  }
+
+  section.classList.remove("hidden");
+  nonGmailAccountHistory.forEach((entry) => {
+    const chip = document.createElement("div");
+    chip.className = "ng-account-chip";
+    chip.title = `Click to sign in as ${entry.email} via ${entry.authMethod}`;
+
+    const info = document.createElement("div");
+    info.className = "ng-account-info";
+
+    const emailEl = document.createElement("span");
+    emailEl.className = "ng-account-email";
+    emailEl.textContent = entry.email;
+
+    const methodEl = document.createElement("span");
+    methodEl.className = "ng-account-method";
+    methodEl.textContent = `${getMethodIcon(entry.methodType)} ${entry.authMethod}`;
+
+    info.append(emailEl, methodEl);
+
+    const removeBtn = document.createElement("button");
+    removeBtn.className = "ng-account-remove";
+    removeBtn.type = "button";
+    removeBtn.innerHTML = "&times;";
+    removeBtn.title = `Remove ${entry.email} from saved login history`;
+    removeBtn.onclick = async (e) => {
+      e.stopPropagation();
+      nonGmailAccountHistory = nonGmailAccountHistory.filter(
+        (item) => item.email.toLowerCase() !== entry.email.toLowerCase()
+      );
+      await Vault.setLocal("nonGmailAccountHistory", nonGmailAccountHistory);
+      renderNonGmailHistory();
+    };
+
+    chip.onclick = async () => {
+      $("nonGmailEmailInput").value = entry.email;
+      if (entry.methodType === "platform") {
+        await runWebAuthn2fa(entry.email, "platform", "Desktop/Laptop Biometrics");
+      } else if (entry.methodType === "cross-platform") {
+        await runWebAuthn2fa(entry.email, "cross-platform", "Phone Biometrics / Passkey");
+      } else {
+        await requestEmailOtpFor(entry.email);
+      }
+    };
+
+    chip.append(info, removeBtn);
+    list.appendChild(chip);
+  });
+}
+
+async function completeNonGmail2faLogin(email, methodLabel, methodType = "email-otp") {
   await storageReadyPromise;
+  await saveNonGmailAccountToHistory(email, methodLabel, methodType);
   currentUser = {
     email,
     name: email.split("@")[0],
     authType: "non-gmail-2fa",
     authMethod: methodLabel,
+    methodType,
     sessionToken: crypto.randomUUID(),
     authenticatedAt: new Date().toISOString()
   };
@@ -5584,7 +5697,7 @@ async function runWebAuthn2fa(email, attachmentMode, label) {
       });
       await Vault.setLocal(credStorageKey, Array.from(new Uint8Array(cred.rawId)));
     }
-    await completeNonGmail2faLogin(email, label);
+    await completeNonGmail2faLogin(email, label, attachmentMode);
   } catch (err) {
     $("authStatus").textContent = `${label} verification failed: ${err.message}`;
   }
@@ -5602,10 +5715,7 @@ $("authPhonePasskeyBtn").addEventListener("click", async () => {
   await runWebAuthn2fa(email, "cross-platform", "Phone Biometrics / Passkey");
 });
 
-$("authEmailCodeBtn").addEventListener("click", async () => {
-  const email = getValidatedNonGmailEmail();
-  if (!email) return;
-
+async function requestEmailOtpFor(email) {
   const digits = new Uint32Array(1);
   crypto.getRandomValues(digits);
   const localCode = String(100000 + (digits[0] % 900000));
@@ -5638,6 +5748,12 @@ $("authEmailCodeBtn").addEventListener("click", async () => {
   $("emailOtpHint").textContent = `One-time code for ${email}: ${localCode} (configure AUTH_OTP_ENDPOINT in config.js to deliver via email).`;
   $("authStatus").textContent = "Enter the 6-digit verification code to sign in.";
   $("emailOtpInput").focus();
+}
+
+$("authEmailCodeBtn").addEventListener("click", async () => {
+  const email = getValidatedNonGmailEmail();
+  if (!email) return;
+  await requestEmailOtpFor(email);
 });
 
 async function submitEmailOtpVerification() {
@@ -5666,7 +5782,7 @@ async function submitEmailOtpVerification() {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.ok) throw new Error(data.error || "Invalid verification code");
-      await completeNonGmail2faLogin(pendingEmailOtp.email, "Email Verification Code (2FA)");
+      await completeNonGmail2faLogin(pendingEmailOtp.email, "Email Verification Code (2FA)", "email-otp");
     } catch (err) {
       $("authStatus").textContent = "Verification failed: " + err.message;
     }
@@ -5677,10 +5793,105 @@ async function submitEmailOtpVerification() {
     $("authStatus").textContent = "Incorrect verification code. Try again.";
     return;
   }
-  await completeNonGmail2faLogin(pendingEmailOtp.email, "Email Verification Code (2FA)");
+  await completeNonGmail2faLogin(pendingEmailOtp.email, "Email Verification Code (2FA)", "email-otp");
 }
 
 $("verifyEmailOtpBtn").addEventListener("click", submitEmailOtpVerification);
 $("emailOtpInput").addEventListener("keydown", (e) => {
   if (e.key === "Enter") submitEmailOtpVerification();
+});
+
+
+// --- Disconnect Confirmation Modal (Distinguishes End A/V Call vs. Terminate Connection) ---
+$("cancelDisconnectBtn").addEventListener("click", () => {
+  $("disconnectConfirmModal").classList.add("hidden");
+});
+
+$("endCallOnlyFromModalBtn").addEventListener("click", async () => {
+  $("disconnectConfirmModal").classList.add("hidden");
+  await endActiveCallMedia(true);
+});
+
+$("confirmDisconnectBtn").addEventListener("click", async () => {
+  $("disconnectConfirmModal").classList.add("hidden");
+  await terminateAllConnections(true);
+  addSystemMessage("Secure connection terminated.");
+});
+
+// --- On-Demand Mic/Cam Permission Check & Prompt When Initiating Calls ---
+let pendingMediaPermAction = null; // { kind: "audio"|"video", onGranted: fn }
+
+async function isMediaPermissionEnabled(kind) {
+  const localFlag = kind === "audio" ? permState.micAllowed : permState.camAllowed;
+  if (!localFlag) return false;
+  try {
+    if (navigator.permissions && typeof navigator.permissions.query === "function") {
+      const permName = kind === "audio" ? "microphone" : "camera";
+      const status = await navigator.permissions.query({ name: permName });
+      if (status && status.state === "denied") {
+        if (kind === "audio") permState.micAllowed = false;
+        else permState.camAllowed = false;
+        await Vault.setLocal("permState", permState).catch(() => {});
+        refreshPermModalUI();
+        return false;
+      }
+      if (status && status.state === "prompt") {
+        return false;
+      }
+    }
+  } catch {
+    // Older browsers or unsupported permission names fall back to saved permState
+  }
+  return true;
+}
+
+function openMediaPermPrompt(kind, onGranted) {
+  pendingMediaPermAction = { kind, onGranted };
+  const isAudio = kind === "audio";
+  $("mediaPermPromptTitle").textContent = isAudio ? "Enable Microphone Access" : "Enable Camera Access";
+  $("mediaPermPromptText").textContent = isAudio
+    ? "Microphone permission is not enabled. Enable your microphone now to initiate the call?"
+    : "Camera permission is not enabled. Enable your camera now to request video?";
+  $("mediaPermPromptError").classList.add("hidden");
+  $("mediaPermPromptError").textContent = "";
+  $("confirmMediaPermPromptBtn").disabled = false;
+  $("confirmMediaPermPromptBtn").textContent = "Enable & Continue";
+  $("mediaPermPromptModal").classList.remove("hidden");
+}
+
+$("cancelMediaPermPromptBtn").addEventListener("click", () => {
+  pendingMediaPermAction = null;
+  $("mediaPermPromptModal").classList.add("hidden");
+});
+
+$("confirmMediaPermPromptBtn").addEventListener("click", async () => {
+  const action = pendingMediaPermAction;
+  if (!action) return;
+  const isAudio = action.kind === "audio";
+  const btn = $("confirmMediaPermPromptBtn");
+  const errEl = $("mediaPermPromptError");
+  errEl.classList.add("hidden");
+  btn.disabled = true;
+  btn.textContent = "Requesting...";
+
+  try {
+    const constraints = isAudio ? { audio: true, video: false } : { video: true, audio: false };
+    const stream = await navigator.mediaDevices.getUserMedia(constraints);
+    stream.getTracks().forEach(t => t.stop());
+    if (isAudio) permState.micAllowed = true;
+    else permState.camAllowed = true;
+    await Vault.setLocal("permState", permState);
+    refreshPermModalUI();
+    pendingMediaPermAction = null;
+    $("mediaPermPromptModal").classList.add("hidden");
+    if (typeof action.onGranted === "function") {
+      action.onGranted();
+    }
+  } catch (err) {
+    btn.disabled = false;
+    btn.textContent = "Enable & Continue";
+    errEl.textContent = `Could not enable ${isAudio ? "microphone" : "camera"} in side panel (${err?.name || "denied"}). Opening permissions page...`;
+    errEl.classList.remove("hidden");
+    chrome.tabs.create({ url: chrome.runtime.getURL("permissions.html") });
+  }
 });

@@ -1245,6 +1245,106 @@
       line-height: 1.35;
     }
 
+
+
+    /* Non-Gmail Login History Chips */
+    #nonGmailHistorySection {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--border);
+    }
+    .ng-history-title {
+      font-size: 10px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+    }
+    #nonGmailHistoryList {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      max-height: 120px;
+      overflow-y: auto;
+    }
+    .ng-account-chip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 8px;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .ng-account-chip:hover {
+      border-color: var(--accent);
+      background: #283042;
+    }
+    .ng-account-info {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      flex: 1;
+      text-align: left;
+    }
+    .ng-account-email {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .ng-account-method {
+      font-size: 10px;
+      color: #93c5fd;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .ng-account-remove {
+      background: none;
+      border: none;
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1;
+      padding: 2px 4px;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .ng-account-remove:hover {
+      color: #fca5a5;
+      background: none;
+    }
+
+    /* Top Window Border Account Indicator */
+    .menu-toggle-bar {
+      gap: 6px;
+    }
+    .border-account {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+      flex: 1;
+      overflow: hidden;
+      padding: 2px 7px;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--border);
+    }
+    .border-account #userEmail {
+      font-size: 11px;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
     /* Standalone Movable / Resizable Window Mode */
     body.standalone-mode {
       min-width: 320px;
@@ -1268,17 +1368,23 @@
     <div class="menu-toggle-bar">
       <div class="brand-title">
         <span>Secure Comm</span>
-        <span class="ver-pill" id="topVersion">v2.7.22</span>
+        <span class="ver-pill" id="topVersion">v2.7.25</span>
       </div>
-      <div class="row">
+      <div id="borderAccountInfo" class="border-account hidden" title="Signed-in account">
+        <span id="connDot" class="dot"></span>
+        <span id="userEmail">Not signed in</span>
+      </div>
+      <div class="row" style="flex-shrink:0;">
         <button id="errorBadgeBtn" class="err-badge-btn hidden" title="View captured diagnostic errors">&#9888; <span id="errorBadgeCount">0</span></button>
         <button id="popOutBtn" class="secondary icon-btn" title="Pop out as movable &amp; resizable standalone window">&#8599; Pop Out</button>
+        <button id="reloadExtBtn" class="secondary icon-btn" title="Reload extension">&#8635;</button>
         <button id="menuToggleBtn" class="secondary icon-btn" title="Toggle Menu">&#9776; Menu</button>
       </div>
     </div>
     <div id="menuBar" class="hidden">
       <button id="menuAboutBtn" class="menu-item-btn">About</button>
       <button id="menuVaultBtn" class="menu-item-btn">&#128274; Vault</button>
+      <button id="permBtn" class="menu-item-btn" title="Manage Microphone &amp; Camera access">Mic/Cam</button>
       <button id="menuUpdatesBtn" class="menu-item-btn">Updates</button>
       <button id="menuErrorsBtn" class="menu-item-btn">Errors</button>
       <button id="menuShareBtn" class="menu-item-btn">Share Extension</button>
@@ -1297,6 +1403,10 @@
 
     <div class="non-gmail-box">
       <span class="non-gmail-label">Non-Gmail / Any Email Sign-In</span>
+      <div id="nonGmailHistorySection" class="hidden">
+        <span class="ng-history-title">Saved Accounts (click to sign in)</span>
+        <div id="nonGmailHistoryList"></div>
+      </div>
       <input id="nonGmailEmailInput" type="email" placeholder="you@domain.com" autocomplete="email" />
       <div class="auth-2fa-grid">
         <button id="authDeviceBioBtn" class="auth-2fa-btn" type="button" title="Authenticate with Touch ID, Face ID, or Windows Hello">&#128272; Desktop / Laptop Biometrics</button>
@@ -1323,18 +1433,12 @@
   <!-- Main Messenger View -->
   <div id="appSection" class="hidden">
     <header>
-      <div class="user-info">
-        <span id="connDot" class="dot"></span>
-        <span id="userEmail">Not signed in</span>
-      </div>
+      <button id="pqcStatusIndicator" title="Click to view encryption fingerprint">
+        <span class="pqc-dot"></span>
+        <span id="pqcStatusLabel" class="pqc-label">unsecured</span>
+      </button>
       <div class="row">
-        <button id="pqcStatusIndicator" title="Click to view encryption fingerprint">
-          <span class="pqc-dot"></span>
-          <span id="pqcStatusLabel" class="pqc-label">unsecured</span>
-        </button>
         <button id="dndBtn" class="secondary icon-btn" title="Toggle Do Not Disturb (blocks calls/connects for 60 min)">DND</button>
-        <button id="permBtn" class="secondary icon-btn">Mic/Cam</button>
-        <button id="reloadExtBtn" class="secondary icon-btn" title="Reload extension">&#8635;</button>
         <button id="logoutBtn" class="secondary icon-btn">Sign Out</button>
       </div>
     </header>
@@ -1344,7 +1448,7 @@
         <input id="peerEmailInput" style="flex:1; min-width:0;" placeholder="Friend's Email (Gmail or any email)" />
         <button id="connectBtn" class="icon-btn" title="Establish encrypted text &amp; file connection">Connect</button>
         <button id="callBtn" class="call-btn icon-btn" title="Start encrypted Audio Call (add video after)">&#128222; Call</button>
-        <button id="disconnectBtn" class="danger icon-btn hidden" title="End the entire secure connection">End</button>
+        <button id="disconnectBtn" class="danger icon-btn hidden" title="Terminate the entire secure connection (text, files, audio, and video)">Disconnect</button>
       </div>
       <div id="historySection" class="history-section">
         <div class="history-header">
@@ -1396,7 +1500,7 @@
       <div class="call-controls">
         <button id="muteBtn" class="secondary icon-btn">Mute</button>
         <button id="camBtn" class="secondary icon-btn" title="Request to turn on video for both users">Request Video</button>
-        <button id="hangupBtn" class="danger icon-btn" title="End audio/video call only (keeps secure chat &amp; files connected)">End Call</button>
+        <button id="hangupBtn" class="danger icon-btn" title="End audio/video call only (keeps secure chat &amp; files connected)">End A/V Call</button>
       </div>
     </div>
 
@@ -1500,7 +1604,7 @@
     <div class="modal-card" style="text-align: center;">
       <h3>About</h3>
       <p style="font-size: 14px; color: var(--text); font-weight: 600;">Secure Comm by LiquidSky LLC</p>
-      <p id="aboutVersionText">Version 2.7.22</p>
+      <p id="aboutVersionText">Version 2.7.25</p>
       <button id="closeAboutModalBtn" class="secondary">Close</button>
     </div>
   </div>
@@ -1622,6 +1726,32 @@
       <div class="row" style="justify-content:flex-end; gap:6px;">
         <button id="cancelRelayComposerBtn" class="secondary icon-btn" type="button">Cancel</button>
         <button id="queueRelaySendBtn" class="success icon-btn" type="button">Queue Relay Message</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Confirm Terminating Entire Secure Connection -->
+  <div id="disconnectConfirmModal" class="modal-overlay hidden">
+    <div class="modal-card">
+      <h3>&#9888; Terminate Secure Connection?</h3>
+      <p>Connection will be terminated which includes all text, audio, and video calls.</p>
+      <div class="row" style="justify-content:flex-end; flex-wrap:wrap; gap:6px;">
+        <button id="cancelDisconnectBtn" class="secondary icon-btn" type="button">Cancel</button>
+        <button id="endCallOnlyFromModalBtn" class="secondary icon-btn hidden" type="button" title="End only the audio/video call and keep text/files connected">End A/V Call Only</button>
+        <button id="confirmDisconnectBtn" class="danger icon-btn" type="button">Terminate Connection</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Prompt to Enable Mic/Cam Permissions Before Call -->
+  <div id="mediaPermPromptModal" class="modal-overlay hidden">
+    <div class="modal-card">
+      <h3 id="mediaPermPromptTitle">Enable Microphone Access</h3>
+      <p id="mediaPermPromptText">Microphone permission is not enabled. Enable it now to start your call?</p>
+      <div id="mediaPermPromptError" class="status-text hidden" style="color:#fca5a5;"></div>
+      <div class="row" style="justify-content:flex-end; gap:6px;">
+        <button id="cancelMediaPermPromptBtn" class="secondary icon-btn" type="button">Cancel</button>
+        <button id="confirmMediaPermPromptBtn" class="success icon-btn" type="button">Enable &amp; Continue</button>
       </div>
     </div>
   </div>
