@@ -547,6 +547,22 @@
     }
     .composer input { flex: 1; }
     .status-text { font-size: 12px; color: var(--muted); }
+
+    /* Standalone Movable / Resizable Window Mode */
+    body.standalone-mode {
+      min-width: 320px;
+      min-height: 460px;
+    }
+    body.standalone-mode #remoteVideo {
+      max-height: 45vh;
+    }
+    body.standalone-mode #localVideo {
+      width: 112px;
+      height: 84px;
+    }
+    body.standalone-mode .modal-card {
+      max-width: min(440px, 92vw);
+    }
   </style>
 </head>
 <body>
@@ -555,9 +571,12 @@
     <div class="menu-toggle-bar">
       <div class="brand-title">
         <span>Secure Comm</span>
-        <span class="ver-pill" id="topVersion">v2.6.2</span>
+        <span class="ver-pill" id="topVersion">v2.7.1</span>
       </div>
-      <button id="menuToggleBtn" class="secondary icon-btn" title="Toggle Menu">&#9776; Menu</button>
+      <div class="row">
+        <button id="popOutBtn" class="secondary icon-btn" title="Pop out as movable &amp; resizable standalone window">&#8599; Pop Out</button>
+        <button id="menuToggleBtn" class="secondary icon-btn" title="Toggle Menu">&#9776; Menu</button>
+      </div>
     </div>
     <div id="menuBar" class="hidden">
       <button id="menuAboutBtn" class="menu-item-btn">About</button>
@@ -575,7 +594,7 @@
     <button id="bioUnlockBtn" class="secondary">Unlock with Biometrics</button>
     <details class="adv">
       <summary>Server Settings (Auto-configured)</summary>
-      <input id="serverUrl" placeholder="ws://10.0.1.200:8080" />
+      <input id="serverUrl" placeholder="wss://secure-comm-signaling-674340361768.us-west1.run.app" />
     </details>
     <div id="authStatus" class="status-text"></div>
   </div>
@@ -691,7 +710,7 @@
     <div class="modal-card" style="text-align: center;">
       <h3>About</h3>
       <p style="font-size: 14px; color: var(--text); font-weight: 600;">Secure Comm by LiquidSky LLC</p>
-      <p id="aboutVersionText">Version 2.6.2</p>
+      <p id="aboutVersionText">Version 2.7.1</p>
       <button id="closeAboutModalBtn" class="secondary">Close</button>
     </div>
   </div>

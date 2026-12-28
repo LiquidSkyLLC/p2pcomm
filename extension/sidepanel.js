@@ -7,6 +7,9 @@ import {
 } from "./config.js";
 
 let ws = null, pc = null, dataChannel = null, localStream = null;
+let intentionalWsClose = false;
+let wsReconnectTimer = null;
+let wsReconnectDelay = 1500;
 let currentUser = null, activePeerEmail = null;
 let isMuted = false, videoEnabled = false;
 let pendingConsent = null;
@@ -30,11 +33,74 @@ $("topVersion").textContent = `v${EXTENSION_VERSION}`;
 $("aboutVersionText").textContent = `Version ${EXTENSION_VERSION}`;
 $("serverUrl").value = DEFAULT_SIGNALING_URL;
 
+const urlParams = new URLSearchParams(window.location.search);
+const isStandaloneWindow = urlParams.get("mode") === "window";
+const shouldAutoLogin = urlParams.get("autoLogin") === "1";
+
+if (isStandaloneWindow) {
+  document.body.classList.add("standalone-mode");
+  document.title = "Secure Comm";
+  $("popOutBtn").innerHTML = "&#8601; Dock";
+  $("popOutBtn").title = "Dock back into Chrome Side Panel";
+}
+
+async function handlePopOutOrDock() {
+  if (!isStandaloneWindow) {
+    // Pop out from Side Panel into a standalone movable/resizable window
+    const wasLoggedIn = Boolean(currentUser);
+    await terminateAllConnections(true);
+    closeSignalingSocket();
+    chrome.runtime.sendMessage({ type: "OPEN_STANDALONE_WINDOW", autoLogin: wasLoggedIn }, (res) => {
+      if (res?.ok) {
+        window.close();
+      } else {
+        showToast("Could not pop out window: " + (res?.error || "Unknown error"));
+      }
+    });
+  } else {
+    // Dock back to Chrome Side Panel
+    const wasLoggedIn = Boolean(currentUser);
+    if (wasLoggedIn) {
+      await chrome.storage.local.set({ autoResumeOnce: true });
+    }
+    await terminateAllConnections(true);
+    closeSignalingSocket();
+    try {
+      const normalWin = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
+      if (normalWin && chrome.sidePanel && chrome.sidePanel.open) {
+        await chrome.sidePanel.open({ windowId: normalWin.id });
+      }
+    } catch {
+      // If no normal browser window is open, user can reopen from toolbar
+    }
+    window.close();
+  }
+}
+
+$("popOutBtn").addEventListener("click", handlePopOutOrDock);
+
+// Auto-resume session when switching between Side Panel and Standalone Window
+chrome.storage.local.get(["savedUser", "autoResumeOnce"], async (res) => {
+  if ((shouldAutoLogin || res.autoResumeOnce) && res.savedUser) {
+    if (res.autoResumeOnce) {
+      await chrome.storage.local.remove("autoResumeOnce");
+    }
+    currentUser = res.savedUser;
+    enterApp();
+  }
+});
+
+
 chrome.storage.local.get(["savedServerUrl", "permState", "nicknames", "callHistory", "importedContacts"], (res) => {
-  if (res.savedServerUrl && res.savedServerUrl !== "ws://localhost:8080") {
+  const isLegacyLocal =
+    !res.savedServerUrl ||
+    res.savedServerUrl === "ws://localhost:8080" ||
+    res.savedServerUrl === "ws://10.0.1.200:8080";
+  if (!isLegacyLocal) {
     $("serverUrl").value = res.savedServerUrl;
   } else {
     $("serverUrl").value = DEFAULT_SIGNALING_URL;
+    chrome.storage.local.set({ savedServerUrl: DEFAULT_SIGNALING_URL });
   }
   if (res.permState) permState = res.permState;
   if (res.nicknames) nicknames = res.nicknames;
@@ -650,10 +716,7 @@ $("bioUnlockBtn").addEventListener("click", async () => {
 
 $("logoutBtn").addEventListener("click", async () => {
   await terminateAllConnections(true);
-  if (ws) {
-    ws.close();
-    ws = null;
-  }
+  closeSignalingSocket();
   activePeerEmail = null;
   $("appSection").classList.add("hidden");
   $("authSection").classList.remove("hidden");
@@ -683,19 +746,53 @@ async function enterApp() {
   if (stored.importedContacts) importedContacts = stored.importedContacts;
   renderHistoryChips();
 
-  ws = new WebSocket($("serverUrl").value.trim());
+  connectSignaling();
+}
+
+function closeSignalingSocket() {
+  intentionalWsClose = true;
+  if (wsReconnectTimer) {
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+  }
+  if (ws) {
+    try { ws.close(); } catch {}
+    ws = null;
+  }
+}
+
+function connectSignaling() {
+  if (!currentUser) return;
+  if (wsReconnectTimer) {
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+  }
+  intentionalWsClose = false;
+  const url = $("serverUrl").value.trim() || DEFAULT_SIGNALING_URL;
+  ws = new WebSocket(url);
+
   ws.onopen = () => {
+    wsReconnectDelay = 1500;
     $("connDot").classList.add("online");
     sendSignal({ type: "register", email: currentUser.email });
     addSystemMessage(`Connected to signaling server (v${EXTENSION_VERSION}).`);
   };
+
   ws.onmessage = async (event) => handleSignal(JSON.parse(event.data));
+
   ws.onclose = async () => {
     $("connDot").classList.remove("online");
-    await terminateAllConnections(false);
-    addSystemMessage("Disconnected from signaling server.");
+    if (intentionalWsClose || !currentUser) return;
+    addSystemMessage(`Signaling disconnected. Reconnecting in ${Math.round(wsReconnectDelay / 1000)}s...`);
+    wsReconnectTimer = setTimeout(() => {
+      wsReconnectDelay = Math.min(wsReconnectDelay * 2, 15000);
+      connectSignaling();
+    }, wsReconnectDelay);
   };
-  ws.onerror = () => addSystemMessage("Could not reach signaling server.");
+
+  ws.onerror = () => {
+    // onclose will handle automatic reconnection
+  };
 }
 
 // --- WebRTC with Insertable Streams ---

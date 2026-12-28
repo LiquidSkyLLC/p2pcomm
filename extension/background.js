@@ -1,6 +1,71 @@
 chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
 
+let standaloneWindowId = null;
+
+// Track standalone window moves/resizes and persist bounds
+if (chrome.windows && chrome.windows.onBoundsChanged) {
+  chrome.windows.onBoundsChanged.addListener((win) => {
+    if (win.id === standaloneWindowId && win.state === "normal") {
+      chrome.storage.local.set({
+        standaloneBounds: {
+          width: Math.max(340, win.width || 440),
+          height: Math.max(480, win.height || 740),
+          left: win.left,
+          top: win.top
+        }
+      });
+    }
+  });
+}
+
+if (chrome.windows && chrome.windows.onRemoved) {
+  chrome.windows.onRemoved.addListener((windowId) => {
+    if (windowId === standaloneWindowId) {
+      standaloneWindowId = null;
+    }
+  });
+}
+
+async function openStandaloneWindow(autoLogin) {
+  // If already open, focus it instead of opening a duplicate
+  if (standaloneWindowId !== null) {
+    try {
+      const existing = await chrome.windows.get(standaloneWindowId);
+      if (existing) {
+        await chrome.windows.update(standaloneWindowId, { focused: true });
+        return { ok: true, windowId: standaloneWindowId, reused: true };
+      }
+    } catch {
+      standaloneWindowId = null;
+    }
+  }
+
+  const { standaloneBounds } = await chrome.storage.local.get(["standaloneBounds"]);
+  const createOpts = {
+    url: chrome.runtime.getURL(`sidepanel.html?mode=window${autoLogin ? "&autoLogin=1" : ""}`),
+    type: "popup",
+    width: Math.max(340, standaloneBounds?.width || 440),
+    height: Math.max(480, standaloneBounds?.height || 740),
+    focused: true
+  };
+  if (typeof standaloneBounds?.left === "number" && typeof standaloneBounds?.top === "number") {
+    createOpts.left = standaloneBounds.left;
+    createOpts.top = standaloneBounds.top;
+  }
+
+  const win = await chrome.windows.create(createOpts);
+  standaloneWindowId = win.id;
+  return { ok: true, windowId: win.id, reused: false };
+}
+
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg.type === "OPEN_STANDALONE_WINDOW") {
+    openStandaloneWindow(Boolean(msg.autoLogin))
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
   if (msg.type === "GOOGLE_LOGIN") {
     chrome.identity.getAuthToken({ interactive: true }, async (token) => {
       if (chrome.runtime.lastError || !token) {
