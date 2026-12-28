@@ -32,6 +32,27 @@ let wsReconnectDelay = 1500;
 let wsKeepaliveTimer = null;
 let wsConsecutiveDrops = 0;
 const WS_KEEPALIVE_INTERVAL_MS = 25000;
+const PRESENCE_TIMEOUT_MS = 2500;
+const RELAY_POLL_INTERVAL_MS = 60000; // Check every 1 minute if offline peer is connected
+const RELAY_MAX_VOICE_SEC = 120;
+const pendingPresenceProbes = new Map(); // probeId -> { peerEmail, resolve, timer }
+let pendingRelayMessages = []; // Encrypted-at-rest array of outgoing pending relay messages
+const outgoingRelayKeyPairs = new Map(); // relayId -> CryptoKeyPair (ephemeral ECDH-P384)
+const incomingRelayKeys = new Map();     // relayId -> { aesKey, meta }
+let relayPollTimer = null;
+let relayComposerTargetEmail = null;
+let relayComposerMode = "text";
+let relayMediaRecorder = null;
+let relayRecChunks = [];
+let relayRecTimerId = null;
+let relayRecStartTs = 0;
+let relayRecordedAudioB64 = null;
+let relayRecordedAudioMime = "audio/webm";
+let relayRecordedDurationSec = 0;
+const DND_DURATION_MS = 60 * 60 * 1000; // 60 minutes
+let dndUntil = 0;
+let dndAutoDisableTimer = null;
+const onlineContacts = new Map(); // emailLower -> { online: true, dnd: boolean, ts: number }
 let p2pHeartbeatTimer = null;
 let p2pDisconnectTimer = null;
 let lastPeerActivityTs = 0;
@@ -162,6 +183,14 @@ const storageReadyPromise = (async () => {
   if (ch) callHistory = ch;
   const ic = await Vault.getLocal("importedContacts", null);
   if (ic) importedContacts = ic;
+  const prm = await Vault.getLocal("pendingRelayMessages", null);
+  if (Array.isArray(prm)) pendingRelayMessages = prm;
+  const savedDndUntil = await Vault.getLocal("dndUntil", 0);
+  if (typeof savedDndUntil === "number" && savedDndUntil > Date.now()) {
+    enableDndUntil(savedDndUntil, true);
+  } else {
+    updateDndUI();
+  }
 
   await ErrorLogger.attachPersistence({
     load: (k, fb) => Vault.getLocal(k, fb),
@@ -694,20 +723,40 @@ function renderHistoryChips() {
     const chip = document.createElement("span");
     const connected = isPeerConnected(email);
     const selected = selectedContactChipEmail && selectedContactChipEmail.toLowerCase() === email.toLowerCase();
-    chip.className = connected ? "chip connected" : selected ? "chip selected" : "chip";
+    const presence = onlineContacts.get(email.toLowerCase());
+    const isOnline = Boolean(presence && presence.online && Date.now() - presence.ts < 150000);
+    const isPeerDnd = Boolean(isOnline && presence.dnd);
+
+    if (connected) {
+      chip.className = "chip connected";
+    } else if (selected) {
+      chip.className = isOnline ? "chip selected online" : "chip selected";
+    } else if (isOnline) {
+      chip.className = isPeerDnd ? "chip online dnd-peer" : "chip online";
+    } else {
+      chip.className = "chip";
+    }
 
     if (connected) {
       const dot = document.createElement("span");
       dot.className = "chip-dot";
       chip.appendChild(dot);
+    } else if (isOnline) {
+      const dot = document.createElement("span");
+      dot.className = isPeerDnd ? "chip-dot dnd-dot" : "chip-dot online-dot";
+      chip.appendChild(dot);
     }
 
     const nameSpan = document.createElement("span");
     nameSpan.className = "chip-name";
-    nameSpan.textContent = getDisplayName(email);
+    nameSpan.textContent = isPeerDnd ? `${getDisplayName(email)} (DND)` : getDisplayName(email);
     nameSpan.title = connected
       ? `Connected to ${email}`
-      : `${email} — Click to select (then press Connect or Call)`;
+      : isPeerDnd
+      ? `${email} — Online (Do Not Disturb)`
+      : isOnline
+      ? `${email} — Online (click to select, then Connect or Call)`
+      : `${email} — Offline (click to select)`;
     nameSpan.onclick = () => {
       selectedContactChipEmail = email;
       $("peerEmailInput").value = email;
@@ -2665,6 +2714,7 @@ function startWsKeepalive(targetWs) {
 function closeSignalingSocket() {
   intentionalWsClose = true;
   stopWsKeepalive();
+  stopRelayPoller();
   if (wsReconnectTimer) {
     clearTimeout(wsReconnectTimer);
     wsReconnectTimer = null;
@@ -2710,6 +2760,11 @@ function connectSignaling() {
     $("connDot").classList.add("online");
     sendSignal({ type: "register", email: currentUser.email });
     startWsKeepalive(currentWs);
+    startRelayPoller();
+    setTimeout(() => {
+      softPingAllContacts();
+      pollPendingRelays();
+    }, 1000);
     addSystemMessage(`Connected to signaling server (v${EXTENSION_VERSION}).`);
   };
 
@@ -3410,10 +3465,19 @@ async function requestPqcConnection() {
   if (pc && (pc.connectionState === "failed" || pc.connectionState === "closed" || pc.signalingState === "closed" || (dataChannel && dataChannel.readyState === "closed"))) {
     await terminateAllConnections(false, true);
   }
+  addSystemMessage(`Checking if ${getDisplayName(peerEmail)} is online...`);
+  const online = await checkPeerOnline(peerEmail);
+  if (!online) {
+    addSystemMessage(`${getDisplayName(peerEmail)} is not connected right now.`);
+    showToast(`${getDisplayName(peerEmail)} is not connected — leave a Relay message.`);
+    openRelayComposerModal(peerEmail);
+    return;
+  }
   activePeerEmail = peerEmail;
   const sent = sendSignal({ type: "connect-request", to: peerEmail, from: currentUser.email });
   if (sent) {
-    addSystemMessage(`Requesting Secure PQC connection with ${getDisplayName(peerEmail)}...`);
+    addSystemMessage(`${getDisplayName(peerEmail)} is connected — waiting for them to accept...`);
+    showToast(`${getDisplayName(peerEmail)} is online — waiting to accept.`);
   } else {
     addSystemMessage("Could not send connection request — signaling disconnected.");
   }
@@ -3463,14 +3527,36 @@ async function requestAudioCall() {
     return;
   }
 
-  activePeerEmail = peerEmail;
-  await sendCallControl({
-    type: "call-request",
-    to: peerEmail,
-    from: currentUser.email,
-    hasActiveP2p
-  });
-  addSystemMessage(`Calling ${getDisplayName(peerEmail)} (audio only, waiting for approval)...`);
+  if (hasActiveP2p) {
+    activePeerEmail = peerEmail;
+    addSystemMessage(`${getDisplayName(peerEmail)} is connected — waiting for them to accept the call...`);
+    showToast(`${getDisplayName(peerEmail)} is connected — waiting to accept call.`);
+    await sendCallControl({
+      type: "call-request",
+      to: peerEmail,
+      from: currentUser.email,
+      hasActiveP2p: true
+    });
+    return;
+  }
+
+  addSystemMessage(`Checking if ${getDisplayName(peerEmail)} is online...`);
+  const online = await checkPeerOnline(peerEmail);
+  if (online) {
+    activePeerEmail = peerEmail;
+    addSystemMessage(`${getDisplayName(peerEmail)} is connected — waiting for them to accept the call...`);
+    showToast(`${getDisplayName(peerEmail)} is connected — waiting to accept call.`);
+    await sendCallControl({
+      type: "call-request",
+      to: peerEmail,
+      from: currentUser.email,
+      hasActiveP2p: false
+    });
+  } else {
+    addSystemMessage(`${getDisplayName(peerEmail)} is not connected right now.`);
+    showToast(`${getDisplayName(peerEmail)} is not connected — leave a Text or Voice Relay message.`);
+    openRelayComposerModal(peerEmail);
+  }
 }
 
 async function startAudioOffer(peerEmail, peerNeedsAudioNegotiation = true) {
@@ -3581,12 +3667,20 @@ function showConsentPrompt(type, from, extra = {}) {
     $("consentText").textContent = `${label} wants to start an Audio Call.`;
   } else if (type === "video") {
     $("consentText").textContent = `${label} wants to turn on Video for both users.`;
+  } else if (type === "relay") {
+    const kindLabel = extra.relayKind === "voice"
+      ? `Voice Relay (${formatDuration(extra.durationSec || 0)})`
+      : "Text Relay";
+    const tsLabel = extra.createdAt ? formatDateTime(new Date(extra.createdAt)) : "";
+    $("consentText").textContent =
+      `[${extra.relayId}] ${kindLabel} from ${label}${tsLabel ? ` (created ${tsLabel})` : ""}. Accept this Relay message?`;
   }
   $("consentBanner").classList.remove("hidden");
 }
 
 $("consentAllowBtn").addEventListener("click", async () => {
   if (!pendingConsent) return;
+  const pendingConsentSaved = pendingConsent;
   const { type, from, hasActiveP2p } = pendingConsent;
   pendingConsent = null;
   $("consentBanner").classList.add("hidden");
@@ -3688,14 +3782,28 @@ $("consentAllowBtn").addEventListener("click", async () => {
       peerHasCam: Boolean(track),
       needsVideoNegotiation
     });
+  } else if (type === "relay") {
+    await acceptIncomingRelayOffer(pendingConsentSaved);
   }
 });
 
 $("consentDenyBtn").addEventListener("click", () => {
   if (!pendingConsent) return;
-  const { type, from } = pendingConsent;
+  const denied = pendingConsent;
+  const { type, from } = denied;
   pendingConsent = null;
   $("consentBanner").classList.add("hidden");
+  if (type === "relay") {
+    sendSignal({
+      type: "relay-response",
+      to: from,
+      from: currentUser.email,
+      relayId: denied.relayId,
+      accepted: false
+    });
+    addSystemMessage(`Declined Relay message [${denied.relayId}] from ${getDisplayName(from)}.`);
+    return;
+  }
   const respType =
     type === "connect" ? "connect-response" : type === "audio" ? "call-response" : "video-response";
   if (type === "connect") {
@@ -3706,22 +3814,74 @@ $("consentDenyBtn").addEventListener("click", () => {
 });
 
 async function handleSignal(msg) {
-  if (msg.type === "hangup") {
+  if (msg.type === "presence-ping") {
+    sendSignal({
+      type: "presence-pong",
+      to: msg.from,
+      from: currentUser.email,
+      probeId: msg.probeId || null,
+      dnd: isDndActive()
+    });
+    return;
+  } else if (msg.type === "presence-pong") {
+    handlePresencePong(msg);
+    return;
+  } else if (msg.type === "relay-offer") {
+    handleIncomingRelayOffer(msg);
+    return;
+  } else if (msg.type === "relay-response") {
+    await handleIncomingRelayResponse(msg);
+    return;
+  } else if (msg.type === "relay-payload") {
+    await handleIncomingRelayPayload(msg);
+    return;
+  } else if (msg.type === "relay-delivered") {
+    await handleIncomingRelayDelivered(msg);
+    return;
+  } else if (msg.type === "hangup") {
     await terminateAllConnections(false, true);
     addSystemMessage(`${getDisplayName(msg.from)} ended the connection.`);
   } else if (msg.type === "call-end") {
     // Ends Audio/Video call ONLY — keeps pc, dataChannel, crypto, chat, and files LIVE!
     await endActiveCallMedia(false);
   } else if (msg.type === "connect-request") {
+    if (isDndActive()) {
+      sendSignal({
+        type: "connect-response",
+        to: msg.from,
+        from: currentUser.email,
+        accepted: false,
+        dnd: true,
+        reason: "User is currently in Do Not Disturb (DND) mode."
+      });
+      addSystemMessage(`Blocked connection request from ${getDisplayName(msg.from)} (DND active).`);
+      return;
+    }
     showConsentPrompt("connect", msg.from);
   } else if (msg.type === "connect-response") {
     if (msg.accepted) {
       addSystemMessage(`${getDisplayName(msg.from)} approved the Secure PQC connection.`);
       await openPqcTextOffer(msg.from);
+    } else if (msg.dnd) {
+      addSystemMessage(`${getDisplayName(msg.from)} is currently in Do Not Disturb (DND) mode.`);
+      showToast(`${getDisplayName(msg.from)} is in DND mode — you can queue a Voicemail or Text Relay.`, 4000);
+      openRelayComposerModal(msg.from, { dnd: true });
     } else {
       addSystemMessage(`${getDisplayName(msg.from)} denied the connection request.`);
     }
   } else if (msg.type === "call-request") {
+    if (isDndActive()) {
+      await sendCallControl({
+        type: "call-response",
+        to: msg.from,
+        from: currentUser.email,
+        accepted: false,
+        dnd: true,
+        reason: "User is currently in Do Not Disturb (DND) mode."
+      });
+      addSystemMessage(`Blocked incoming call from ${getDisplayName(msg.from)} (DND active).`);
+      return;
+    }
     if (inCall) {
       await sendCallControl({
         type: "call-response",
@@ -3737,6 +3897,10 @@ async function handleSignal(msg) {
     if (msg.accepted) {
       addSystemMessage(`${getDisplayName(msg.from)} accepted the audio call.`);
       await startAudioOffer(msg.from, msg.needsAudioNegotiation !== false);
+    } else if (msg.dnd) {
+      addSystemMessage(`${getDisplayName(msg.from)} is currently in Do Not Disturb (DND) mode.`);
+      showToast(`${getDisplayName(msg.from)} is in DND mode — queue a Voicemail or Text Relay until DND is off.`, 4500);
+      openRelayComposerModal(msg.from, { dnd: true });
     } else if (msg.reason) {
       addSystemMessage(`${getDisplayName(msg.from)}: ${msg.reason}`);
       showToast(`${getDisplayName(msg.from)}: ${msg.reason}`);
@@ -4380,5 +4544,708 @@ $("confirmOpenFileBtn").addEventListener("click", () => {
   if (target) {
     // Runs synchronously inside click gesture so chrome.downloads.open() is permitted
     invokeChromeDownloadsOpen(target.downloadId, target.fileName);
+  }
+});
+
+
+// --- Presence Check & Encrypted Voice/Text Message Relay Engine ---
+function formatDuration(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(m).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+}
+
+function generateRelayId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(4));
+  const hex = Array.from(bytes).map(b => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+  return `RLY-${hex}`;
+}
+
+async function persistPendingRelays() {
+  await Vault.setLocal("pendingRelayMessages", pendingRelayMessages);
+}
+
+function checkPeerPresence(peerEmail) {
+  return new Promise((resolve) => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      resolve({ online: false, dnd: false });
+      return;
+    }
+    const probeId = crypto.randomUUID();
+    const timer = setTimeout(() => {
+      pendingPresenceProbes.delete(probeId);
+      resolve({ online: false, dnd: false });
+    }, PRESENCE_TIMEOUT_MS);
+
+    pendingPresenceProbes.set(probeId, {
+      peerEmail: peerEmail.toLowerCase(),
+      resolve,
+      timer
+    });
+
+    const ok = sendSignal({
+      type: "presence-ping",
+      to: peerEmail,
+      from: currentUser.email,
+      probeId
+    });
+    if (!ok) {
+      clearTimeout(timer);
+      pendingPresenceProbes.delete(probeId);
+      resolve({ online: false, dnd: false });
+    }
+  });
+}
+
+async function checkPeerOnline(peerEmail) {
+  const res = await checkPeerPresence(peerEmail);
+  return res.online;
+}
+
+function handlePresencePong(msg) {
+  const senderLower = String(msg.from || "").toLowerCase();
+  const peerDnd = Boolean(msg.dnd);
+  if (senderLower) {
+    onlineContacts.set(senderLower, { online: true, dnd: peerDnd, ts: Date.now() });
+    renderHistoryChips();
+  }
+
+  const probeId = msg.probeId;
+  if (probeId && pendingPresenceProbes.has(probeId)) {
+    const entry = pendingPresenceProbes.get(probeId);
+    clearTimeout(entry.timer);
+    pendingPresenceProbes.delete(probeId);
+    entry.resolve({ online: true, dnd: peerDnd });
+    return;
+  }
+  for (const [id, entry] of pendingPresenceProbes.entries()) {
+    if (entry.peerEmail === senderLower) {
+      clearTimeout(entry.timer);
+      pendingPresenceProbes.delete(id);
+      entry.resolve({ online: true, dnd: peerDnd });
+    }
+  }
+}
+
+function getAllKnownContactEmails() {
+  const seen = new Set();
+  callHistory.forEach(h => { if (h?.email) seen.add(h.email.toLowerCase()); });
+  importedContacts.forEach(e => { if (e) seen.add(e.toLowerCase()); });
+  Object.keys(nicknames).forEach(e => { if (e) seen.add(e.toLowerCase()); });
+  if (currentUser?.email) seen.delete(currentUser.email.toLowerCase());
+  return Array.from(seen);
+}
+
+function softPingAllContacts() {
+  if (!currentUser || !ws || ws.readyState !== WebSocket.OPEN) return;
+  const emails = getAllKnownContactEmails();
+  // Prune stale online flags older than 2.5 minutes
+  const now = Date.now();
+  for (const [email, info] of onlineContacts.entries()) {
+    if (now - info.ts > 150000) onlineContacts.delete(email);
+  }
+  emails.forEach((email) => {
+    sendSignal({
+      type: "presence-ping",
+      to: email,
+      from: currentUser.email,
+      probeId: null
+    });
+  });
+  renderHistoryChips();
+}
+
+async function deriveRelayAesKey(privateKey, peerRawPubB64, relayId) {
+  const peerPub = await crypto.subtle.importKey(
+    "raw",
+    fromB64(peerRawPubB64),
+    { name: "ECDH", namedCurve: "P-384" },
+    false,
+    []
+  );
+  const bits = await crypto.subtle.deriveBits({ name: "ECDH", public: peerPub }, privateKey, 384);
+  const hash = await crypto.subtle.digest("SHA-256", new Uint8Array(bits));
+  return crypto.subtle.importKey("raw", hash, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+}
+
+function renderRelayCard({ relayId, kind, from, fromName, to, createdAt, text, audioB64, audioMime, durationSec, isMe, statusText, statusClass = "" }) {
+  const safeId = typeof CSS !== "undefined" && typeof CSS.escape === "function"
+    ? CSS.escape(relayId)
+    : String(relayId).replace(/"/g, '\"');
+  let wrap = document.querySelector(`.msg-wrap[data-relay-id="${safeId}"]`);
+  if (!wrap) {
+    wrap = document.createElement("div");
+    wrap.className = `msg-wrap ${isMe ? "me" : "peer"}`;
+    wrap.dataset.relayId = relayId;
+    $("chatLog").appendChild(wrap);
+  }
+  wrap.innerHTML = "";
+
+  const card = document.createElement("div");
+  card.className = "relay-card";
+
+  const header = document.createElement("div");
+  header.className = "relay-card-header";
+  const badge = document.createElement("span");
+  badge.textContent = kind === "voice" ? "🎙️ VOICE RELAY" : "📨 TEXT RELAY";
+  const idPill = document.createElement("span");
+  idPill.className = "relay-id-pill";
+  idPill.textContent = relayId;
+  header.append(badge, idPill);
+
+  const meta = document.createElement("div");
+  meta.className = "relay-meta";
+  const whoLabel = isMe
+    ? `To: ${getDisplayName(to)}`
+    : `From: ${fromName || getDisplayName(from)} (${from})`;
+  const tsLabel = createdAt ? formatDateTime(new Date(createdAt)) : "";
+  meta.textContent = `${whoLabel} • Created: ${tsLabel}`;
+
+  card.append(header, meta);
+
+  if (kind === "voice" && audioB64) {
+    const audio = document.createElement("audio");
+    audio.className = "relay-audio-player";
+    audio.controls = true;
+    audio.src = `data:${audioMime || "audio/webm"};base64,${audioB64}`;
+    card.appendChild(audio);
+  } else if (kind === "text" && text) {
+    const body = document.createElement("div");
+    body.className = "relay-body-text";
+    body.textContent = text;
+    card.appendChild(body);
+  }
+
+  const statusEl = document.createElement("div");
+  statusEl.className = `relay-status ${statusClass}`.trim();
+  statusEl.textContent = statusText || "";
+  card.appendChild(statusEl);
+
+  wrap.appendChild(card);
+  $("chatLog").scrollTop = $("chatLog").scrollHeight;
+  return { wrap, statusEl };
+}
+
+function updateRelayCardStatus(relayId, text, statusClass = "") {
+  const safeId = typeof CSS !== "undefined" && typeof CSS.escape === "function"
+    ? CSS.escape(relayId)
+    : String(relayId).replace(/"/g, '\"');
+  const wrap = document.querySelector(`.msg-wrap[data-relay-id="${safeId}"]`);
+  if (!wrap) return;
+  const el = wrap.querySelector(".relay-status");
+  if (el) {
+    el.className = `relay-status ${statusClass}`.trim();
+    el.textContent = text;
+  }
+}
+
+function stopRelayPoller() {
+  if (relayPollTimer) {
+    clearInterval(relayPollTimer);
+    relayPollTimer = null;
+  }
+}
+
+function startRelayPoller() {
+  stopRelayPoller();
+  relayPollTimer = setInterval(() => {
+    softPingAllContacts();
+    pollPendingRelays();
+  }, RELAY_POLL_INTERVAL_MS);
+}
+
+async function pollPendingRelays() {
+  if (!currentUser || !ws || ws.readyState !== WebSocket.OPEN) return;
+  if (pendingRelayMessages.length === 0) return;
+
+  const recipients = Array.from(new Set(pendingRelayMessages.map(r => r.to.toLowerCase())));
+  for (const recipient of recipients) {
+    const msgForPeer = pendingRelayMessages.find(
+      r => r.to.toLowerCase() === recipient && !r.offerInFlight
+    );
+    if (!msgForPeer) continue;
+
+    const presence = await checkPeerPresence(recipient);
+    if (!presence.online) continue;
+    if (presence.dnd) {
+      updateRelayCardStatus(msgForPeer.relayId, `${getDisplayName(msgForPeer.to)} is in DND — waiting until DND is turned off...`);
+      continue;
+    }
+
+    // Peer is online — send encrypted Relay Offer!
+    msgForPeer.offerInFlight = true;
+    try {
+      const kp = await crypto.subtle.generateKey(
+        { name: "ECDH", namedCurve: "P-384" },
+        true,
+        ["deriveBits"]
+      );
+      outgoingRelayKeyPairs.set(msgForPeer.relayId, kp);
+      const rawPub = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
+
+      sendSignal({
+        type: "relay-offer",
+        to: msgForPeer.to,
+        from: currentUser.email,
+        fromName: currentUser.name || currentUser.email,
+        relayId: msgForPeer.relayId,
+        relayKind: msgForPeer.kind,
+        createdAt: msgForPeer.createdAt,
+        durationSec: msgForPeer.durationSec || 0,
+        relayEcdhPub: toB64(rawPub)
+      });
+      updateRelayCardStatus(msgForPeer.relayId, `${getDisplayName(msgForPeer.to)} is online — waiting for them to accept Relay...`);
+      addSystemMessage(`Relay [${msgForPeer.relayId}] offered to ${getDisplayName(msgForPeer.to)}.`);
+
+      // Reset offerInFlight after 45s if peer doesn't respond so next 1-min poll can retry
+      setTimeout(() => {
+        if (msgForPeer) msgForPeer.offerInFlight = false;
+      }, 45000);
+    } catch (err) {
+      msgForPeer.offerInFlight = false;
+      ErrorLogger.capture("RELAY", `Failed to offer relay ${msgForPeer.relayId}`, err);
+    }
+  }
+}
+
+function handleIncomingRelayOffer(msg) {
+  if (!msg.relayId || !msg.from || !msg.relayEcdhPub) return;
+  if (isDndActive()) {
+    sendSignal({
+      type: "relay-response",
+      to: msg.from,
+      from: currentUser.email,
+      relayId: msg.relayId,
+      accepted: false,
+      dnd: true
+    });
+    return;
+  }
+  showConsentPrompt("relay", msg.from, {
+    relayId: msg.relayId,
+    relayKind: msg.relayKind || "text",
+    createdAt: msg.createdAt,
+    fromName: msg.fromName || getDisplayName(msg.from),
+    durationSec: msg.durationSec || 0,
+    relayEcdhPub: msg.relayEcdhPub
+  });
+  showToast(`Incoming ${msg.relayKind === "voice" ? "Voice" : "Text"} Relay [${msg.relayId}] from ${getDisplayName(msg.from)}`, 4000);
+}
+
+async function acceptIncomingRelayOffer(offer) {
+  try {
+    const kp = await crypto.subtle.generateKey(
+      { name: "ECDH", namedCurve: "P-384" },
+      true,
+      ["deriveBits"]
+    );
+    const aesKey = await deriveRelayAesKey(kp.privateKey, offer.relayEcdhPub, offer.relayId);
+    const rawPub = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
+    incomingRelayKeys.set(offer.relayId, { aesKey, meta: offer });
+
+    sendSignal({
+      type: "relay-response",
+      to: offer.from,
+      from: currentUser.email,
+      relayId: offer.relayId,
+      accepted: true,
+      relayEcdhPub: toB64(rawPub)
+    });
+    addSystemMessage(`Accepted Relay [${offer.relayId}] from ${getDisplayName(offer.from)} — receiving encrypted payload...`);
+  } catch (err) {
+    ErrorLogger.capture("RELAY", `Failed to accept relay ${offer.relayId}`, err);
+    addSystemMessage(`Relay accept error: ${err.message}`);
+  }
+}
+
+async function handleIncomingRelayResponse(msg) {
+  const idx = pendingRelayMessages.findIndex(r => r.relayId === msg.relayId);
+  if (idx < 0) return;
+  const item = pendingRelayMessages[idx];
+
+  if (!msg.accepted) {
+    if (msg.dnd) {
+      item.offerInFlight = false;
+      outgoingRelayKeyPairs.delete(msg.relayId);
+      updateRelayCardStatus(msg.relayId, `${getDisplayName(item.to)} is in DND — queued until DND is turned off.`);
+      return;
+    }
+    pendingRelayMessages.splice(idx, 1);
+    outgoingRelayKeyPairs.delete(msg.relayId);
+    await persistPendingRelays();
+    const deniedMsg = "User is not accepting Relay messages at the moment";
+    updateRelayCardStatus(msg.relayId, deniedMsg, "denied");
+    addSystemMessage(`[${msg.relayId}] ${deniedMsg}`);
+    showToast(deniedMsg, 4000);
+    return;
+  }
+
+  // Accepted — encrypt and send payload!
+  try {
+    const kp = outgoingRelayKeyPairs.get(msg.relayId);
+    if (!kp || !msg.relayEcdhPub) throw new Error("Missing ephemeral relay keypair.");
+    const aesKey = await deriveRelayAesKey(kp.privateKey, msg.relayEcdhPub, msg.relayId);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const plain = encUtf8.encode(JSON.stringify({
+      kind: item.kind,
+      text: item.text || "",
+      audioB64: item.audioB64 || null,
+      audioMime: item.audioMime || "audio/webm",
+      durationSec: item.durationSec || 0
+    }));
+    const ct = new Uint8Array(
+      await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv, additionalData: encUtf8.encode(`SC-RELAY-${msg.relayId}`) },
+        aesKey,
+        plain
+      )
+    );
+
+    sendSignal({
+      type: "relay-payload",
+      to: item.to,
+      from: currentUser.email,
+      relayId: msg.relayId,
+      iv: toB64(iv),
+      ct: toB64(ct)
+    });
+    updateRelayCardStatus(msg.relayId, "Encrypted Relay sent — awaiting delivery confirmation...");
+  } catch (err) {
+    item.offerInFlight = false;
+    ErrorLogger.capture("RELAY", `Failed to encrypt/send relay payload ${msg.relayId}`, err);
+    updateRelayCardStatus(msg.relayId, `Relay send failed: ${err.message}`, "denied");
+  }
+}
+
+async function handleIncomingRelayPayload(msg) {
+  const entry = incomingRelayKeys.get(msg.relayId);
+  if (!entry) return;
+  incomingRelayKeys.delete(msg.relayId);
+  const { aesKey, meta } = entry;
+
+  try {
+    const plain = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: fromB64(msg.iv), additionalData: encUtf8.encode(`SC-RELAY-${msg.relayId}`) },
+      aesKey,
+      fromB64(msg.ct)
+    );
+    const body = JSON.parse(decUtf8.decode(plain));
+
+    renderRelayCard({
+      relayId: meta.relayId,
+      kind: body.kind || meta.relayKind,
+      from: meta.from,
+      fromName: meta.fromName,
+      to: currentUser.email,
+      createdAt: meta.createdAt,
+      text: body.text,
+      audioB64: body.audioB64,
+      audioMime: body.audioMime,
+      durationSec: body.durationSec,
+      isMe: false,
+      statusText: "Received & Archived ✓",
+      statusClass: "delivered"
+    });
+
+    // Automatically archive into the user's encrypted Google Drive Session Vault
+    const now = new Date();
+    const archiveRecord = {
+      sessionId: meta.relayId,
+      ownerEmail: currentUser.email,
+      peerEmail: meta.from.toLowerCase(),
+      peerName: meta.fromName || getDisplayName(meta.from),
+      mode: body.kind === "voice" ? "Voice Relay" : "Text Relay",
+      cryptoSuite: "ECDH-P384 + AES-256-GCM (Relay)",
+      fingerprint: meta.relayId,
+      startIso: meta.createdAt || now.toISOString(),
+      startTime: formatDateTime(new Date(meta.createdAt || now.toISOString())),
+      endIso: now.toISOString(),
+      endTime: formatDateTime(now),
+      messages: [
+        {
+          id: meta.relayId,
+          sender: meta.fromName || meta.from,
+          isMe: false,
+          text: body.kind === "voice"
+            ? `[Voice Relay ${formatDuration(body.durationSec || 0)}]`
+            : body.text,
+          ts: formatDateTime(new Date(meta.createdAt || now.toISOString()))
+        }
+      ],
+      files: body.kind === "voice"
+        ? [{ direction: "voice-relay", summary: `Voicemail (${formatDuration(body.durationSec || 0)})`, ts: formatDateTime(now) }]
+        : [],
+      events: [{ ts: formatDateTime(now), text: `Encrypted Relay [${meta.relayId}] accepted & archived` }]
+    };
+    Vault.saveSessionEncrypted(currentUser.email, archiveRecord).catch(() => {});
+
+    sendSignal({
+      type: "relay-delivered",
+      to: meta.from,
+      from: currentUser.email,
+      relayId: meta.relayId
+    });
+    addSystemMessage(`Relay [${meta.relayId}] received from ${getDisplayName(meta.from)} and archived.`);
+  } catch (err) {
+    ErrorLogger.capture("RELAY", `Failed to decrypt relay ${msg.relayId}`, err);
+    addSystemMessage(`Failed to decrypt Relay [${msg.relayId}].`);
+  }
+}
+
+async function handleIncomingRelayDelivered(msg) {
+  const idx = pendingRelayMessages.findIndex(r => r.relayId === msg.relayId);
+  if (idx >= 0) {
+    pendingRelayMessages.splice(idx, 1);
+    await persistPendingRelays();
+  }
+  outgoingRelayKeyPairs.delete(msg.relayId);
+  updateRelayCardStatus(msg.relayId, "Accepted, delivered & archived ✓", "delivered");
+  addSystemMessage(`Relay [${msg.relayId}] delivered to ${getDisplayName(msg.from)}.`);
+  showToast(`Relay [${msg.relayId}] delivered!`);
+}
+
+// --- Relay Composer Modal UI ---
+function stopRelayVoiceRecording() {
+  if (relayRecTimerId) {
+    clearInterval(relayRecTimerId);
+    relayRecTimerId = null;
+  }
+  if (relayMediaRecorder && relayMediaRecorder.state !== "inactive") {
+    try { relayMediaRecorder.stop(); } catch {}
+  }
+  $("relayRecordBtn").classList.remove("hidden");
+  $("relayStopRecBtn").classList.add("hidden");
+}
+
+function setRelayComposerTab(mode) {
+  relayComposerMode = mode;
+  if (mode === "text") {
+    $("relayTabTextBtn").classList.add("active");
+    $("relayTabVoiceBtn").classList.remove("active");
+    $("relayTextPane").classList.remove("hidden");
+    $("relayVoicePane").classList.add("hidden");
+    stopRelayVoiceRecording();
+  } else {
+    $("relayTabVoiceBtn").classList.add("active");
+    $("relayTabTextBtn").classList.remove("active");
+    $("relayVoicePane").classList.remove("hidden");
+    $("relayTextPane").classList.add("hidden");
+  }
+  $("relayComposerError").classList.add("hidden");
+}
+
+function openRelayComposerModal(peerEmail, opts = {}) {
+  relayComposerTargetEmail = peerEmail;
+  relayRecordedAudioB64 = null;
+  relayRecordedDurationSec = 0;
+  $("relayTextInput").value = "";
+  $("relayRecTimer").textContent = "00:00";
+  $("relayVoicePreview").classList.add("hidden");
+  $("relayVoicePreview").src = "";
+  $("relayComposerError").classList.add("hidden");
+  $("relayComposerSubtitle").textContent = opts.dnd
+    ? `${getDisplayName(peerEmail)} is currently in Do Not Disturb (DND) mode. Queue a Voicemail or Text message — it will wait and deliver once DND is turned off and they accept.`
+    : `${getDisplayName(peerEmail)} is not connected right now. Create a Text or Voice message (voicemail) — Secure Comm will check every 1 minute and deliver it once they log in and accept.`;
+  setRelayComposerTab("text");
+  $("relayComposerModal").classList.remove("hidden");
+  setTimeout(() => $("relayTextInput").focus(), 40);
+}
+
+function closeRelayComposerModal() {
+  stopRelayVoiceRecording();
+  relayComposerTargetEmail = null;
+  $("relayComposerModal").classList.add("hidden");
+}
+
+$("relayTabTextBtn").addEventListener("click", () => setRelayComposerTab("text"));
+$("relayTabVoiceBtn").addEventListener("click", () => setRelayComposerTab("voice"));
+$("cancelRelayComposerBtn").addEventListener("click", closeRelayComposerModal);
+
+$("relayRecordBtn").addEventListener("click", async () => {
+  $("relayComposerError").classList.add("hidden");
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    const mime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+      ? "audio/webm;codecs=opus"
+      : "audio/webm";
+    relayRecordedAudioMime = mime;
+    relayRecChunks = [];
+    relayRecordedAudioB64 = null;
+    $("relayVoicePreview").classList.add("hidden");
+
+    const recorder = new MediaRecorder(stream, { mimeType: mime });
+    relayMediaRecorder = recorder;
+    recorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) relayRecChunks.push(ev.data);
+    };
+    recorder.onstop = async () => {
+      stream.getTracks().forEach(t => t.stop());
+      const blob = new Blob(relayRecChunks, { type: relayRecordedAudioMime });
+      const buf = new Uint8Array(await blob.arrayBuffer());
+      relayRecordedAudioB64 = toB64(buf);
+      $("relayVoicePreview").src = `data:${relayRecordedAudioMime};base64,${relayRecordedAudioB64}`;
+      $("relayVoicePreview").classList.remove("hidden");
+    };
+
+    relayRecStartTs = Date.now();
+    $("relayRecTimer").textContent = "00:00";
+    $("relayRecordBtn").classList.add("hidden");
+    $("relayStopRecBtn").classList.remove("hidden");
+    recorder.start();
+
+    relayRecTimerId = setInterval(() => {
+      const elapsed = Math.floor((Date.now() - relayRecStartTs) / 1000);
+      relayRecordedDurationSec = elapsed;
+      $("relayRecTimer").textContent = formatDuration(elapsed);
+      if (elapsed >= RELAY_MAX_VOICE_SEC) {
+        stopRelayVoiceRecording();
+      }
+    }, 250);
+  } catch (err) {
+    $("relayComposerError").textContent = "Microphone access failed: " + err.message;
+    $("relayComposerError").classList.remove("hidden");
+  }
+});
+
+$("relayStopRecBtn").addEventListener("click", stopRelayVoiceRecording);
+
+$("queueRelaySendBtn").addEventListener("click", async () => {
+  const errEl = $("relayComposerError");
+  errEl.classList.add("hidden");
+  if (!relayComposerTargetEmail) return;
+
+  if (relayComposerMode === "text") {
+    const text = $("relayTextInput").value.trim();
+    if (!text) {
+      errEl.textContent = "Enter a message before queueing.";
+      errEl.classList.remove("hidden");
+      return;
+    }
+    const relayId = generateRelayId();
+    const createdAt = new Date().toISOString();
+    const item = {
+      relayId,
+      to: relayComposerTargetEmail,
+      from: currentUser.email,
+      fromName: currentUser.name || currentUser.email,
+      kind: "text",
+      text,
+      createdAt,
+      offerInFlight: false
+    };
+    pendingRelayMessages.push(item);
+    await persistPendingRelays();
+    renderRelayCard({
+      ...item,
+      isMe: true,
+      statusText: `Pending — checking every 1 min for ${getDisplayName(item.to)}...`
+    });
+    startRelayPoller();
+    addSystemMessage(`Text Relay [${relayId}] queued for ${getDisplayName(item.to)} (checking every 1 min).`);
+    closeRelayComposerModal();
+    showToast(`Relay [${relayId}] queued!`);
+  } else {
+    if (relayMediaRecorder && relayMediaRecorder.state === "recording") {
+      errEl.textContent = "Click Stop before queueing your voice message.";
+      errEl.classList.remove("hidden");
+      return;
+    }
+    if (!relayRecordedAudioB64) {
+      errEl.textContent = "Record a voice message first.";
+      errEl.classList.remove("hidden");
+      return;
+    }
+    const relayId = generateRelayId();
+    const createdAt = new Date().toISOString();
+    const item = {
+      relayId,
+      to: relayComposerTargetEmail,
+      from: currentUser.email,
+      fromName: currentUser.name || currentUser.email,
+      kind: "voice",
+      audioB64: relayRecordedAudioB64,
+      audioMime: relayRecordedAudioMime,
+      durationSec: relayRecordedDurationSec || 1,
+      createdAt,
+      offerInFlight: false
+    };
+    pendingRelayMessages.push(item);
+    await persistPendingRelays();
+    renderRelayCard({
+      ...item,
+      isMe: true,
+      statusText: `Pending — checking every 1 min for ${getDisplayName(item.to)}...`
+    });
+    startRelayPoller();
+    addSystemMessage(`Voice Relay [${relayId}] queued for ${getDisplayName(item.to)} (checking every 1 min).`);
+    closeRelayComposerModal();
+    showToast(`Voice Relay [${relayId}] queued!`);
+  }
+});
+
+
+// --- Do Not Disturb (DND) Mode (On/Off + 60-Minute Auto-Disable) ---
+function isDndActive() {
+  return dndUntil > Date.now();
+}
+
+function updateDndUI() {
+  const btn = $("dndBtn");
+  if (!btn) return;
+  if (isDndActive()) {
+    const minsLeft = Math.max(1, Math.ceil((dndUntil - Date.now()) / 60000));
+    btn.classList.add("dnd-active");
+    btn.textContent = `DND (${minsLeft}m)`;
+    btn.title = `Do Not Disturb ON — auto-disables in ${minsLeft} min. Click to turn off.`;
+  } else {
+    btn.classList.remove("dnd-active");
+    btn.textContent = "DND";
+    btn.title = "Turn on Do Not Disturb (blocks calls & connects for 60 min)";
+  }
+}
+
+function disableDnd(silent = false) {
+  dndUntil = 0;
+  if (dndAutoDisableTimer) {
+    clearInterval(dndAutoDisableTimer);
+    dndAutoDisableTimer = null;
+  }
+  Vault.removeLocal("dndUntil").catch(() => {});
+  updateDndUI();
+  if (!silent) {
+    addSystemMessage("Do Not Disturb disabled. You can now receive calls and connections.");
+    showToast("Do Not Disturb turned off.");
+  }
+}
+
+function enableDndUntil(untilTs, silent = false) {
+  dndUntil = untilTs;
+  if (dndAutoDisableTimer) {
+    clearInterval(dndAutoDisableTimer);
+    dndAutoDisableTimer = null;
+  }
+  Vault.setLocal("dndUntil", dndUntil).catch(() => {});
+  updateDndUI();
+
+  dndAutoDisableTimer = setInterval(() => {
+    if (!isDndActive()) {
+      disableDnd(false);
+    } else {
+      updateDndUI();
+    }
+  }, 15000);
+
+  if (!silent) {
+    addSystemMessage("Do Not Disturb enabled. Incoming calls & connections are blocked; unless turned off, DND will automatically disable in 60 minutes.");
+    showToast("DND ON — auto-disables in 60 min unless turned off.", 4500);
+  }
+}
+
+$("dndBtn").addEventListener("click", () => {
+  if (isDndActive()) {
+    disableDnd(false);
+  } else {
+    enableDndUntil(Date.now() + DND_DURATION_MS, false);
   }
 });

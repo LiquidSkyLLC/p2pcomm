@@ -969,6 +969,172 @@
       border-radius: 4px;
     }
 
+
+    /* Voice/Text Message Relay Cards (Distinct Amber/Gold Theme) */
+    .relay-card {
+      background: rgba(245, 158, 11, 0.13);
+      border: 1px solid rgba(245, 158, 11, 0.65);
+      border-left: 4px solid #f59e0b;
+      border-radius: 10px;
+      padding: 9px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      min-width: 220px;
+      max-width: 295px;
+    }
+    .relay-card-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      font-size: 10px;
+      font-weight: 700;
+      color: #fcd34d;
+    }
+    .relay-id-pill {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 9px;
+      background: rgba(245, 158, 11, 0.2);
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      color: #fde68a;
+      padding: 1px 5px;
+      border-radius: 8px;
+    }
+    .relay-meta {
+      font-size: 10px;
+      color: #e5e7eb;
+      opacity: 0.85;
+      line-height: 1.3;
+    }
+    .relay-body-text {
+      font-size: 13px;
+      color: #fffbeb;
+      line-height: 1.4;
+      white-space: pre-wrap;
+      word-break: break-word;
+      background: rgba(15, 17, 23, 0.55);
+      padding: 7px 9px;
+      border-radius: 7px;
+      border: 1px solid rgba(245, 158, 11, 0.25);
+    }
+    .relay-audio-player {
+      width: 100%;
+      height: 34px;
+      outline: none;
+    }
+    .relay-status {
+      font-size: 10px;
+      color: #fde68a;
+    }
+    .relay-status.denied {
+      color: #fca5a5;
+      font-weight: 600;
+    }
+    .relay-status.delivered {
+      color: #86efac;
+      font-weight: 600;
+    }
+    .relay-tabs {
+      display: flex;
+      gap: 6px;
+    }
+    .relay-tab-btn {
+      flex: 1;
+      padding: 7px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      border-radius: 7px;
+      background: var(--surface-2);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      cursor: pointer;
+    }
+    .relay-tab-btn.active {
+      background: rgba(245, 158, 11, 0.22);
+      color: #fde68a;
+      border-color: #f59e0b;
+    }
+    #relayTextInput {
+      width: 100%;
+      min-height: 82px;
+      max-height: 180px;
+      resize: vertical;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 13px;
+      outline: none;
+    }
+    #relayTextInput:focus { border-color: #f59e0b; }
+    .relay-voice-box {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      align-items: center;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+    }
+    .relay-rec-timer {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 16px;
+      font-weight: 700;
+      color: #fde68a;
+    }
+
+
+    /* Illuminated Online Contact Chip (Distinct Cyan/Aqua) */
+    .chip.online {
+      background: rgba(6, 182, 212, 0.16);
+      border-color: #06b6d4;
+      color: #a5f3fc;
+      box-shadow: 0 0 8px rgba(6, 182, 212, 0.28);
+    }
+    .chip.online .chip-name {
+      font-weight: 600;
+      color: #cffafe;
+    }
+    .chip-dot.online-dot {
+      background: #22d3ee;
+      box-shadow: 0 0 6px rgba(34, 211, 238, 0.95);
+    }
+    .chip.online.dnd-peer {
+      background: rgba(245, 158, 11, 0.14);
+      border-color: #f59e0b;
+      color: #fde68a;
+      box-shadow: 0 0 6px rgba(245, 158, 11, 0.22);
+    }
+    .chip-dot.dnd-dot {
+      background: #f59e0b;
+      box-shadow: 0 0 6px rgba(245, 158, 11, 0.95);
+    }
+
+    /* Do Not Disturb (DND) Toggle Button with Flashing Indicator */
+    #dndBtn.dnd-active {
+      background: rgba(239, 68, 68, 0.25);
+      border-color: #ef4444;
+      color: #fecaca;
+      font-weight: 700;
+      animation: dndFlash 1.2s infinite ease-in-out;
+    }
+    @keyframes dndFlash {
+      0%, 100% {
+        background: rgba(239, 68, 68, 0.35);
+        box-shadow: 0 0 10px rgba(239, 68, 68, 0.85);
+        color: #ffffff;
+      }
+      50% {
+        background: rgba(239, 68, 68, 0.12);
+        box-shadow: 0 0 2px rgba(239, 68, 68, 0.25);
+        color: #fca5a5;
+      }
+    }
+
     /* Standalone Movable / Resizable Window Mode */
     body.standalone-mode {
       min-width: 320px;
@@ -992,7 +1158,7 @@
     <div class="menu-toggle-bar">
       <div class="brand-title">
         <span>Secure Comm</span>
-        <span class="ver-pill" id="topVersion">v2.7.14</span>
+        <span class="ver-pill" id="topVersion">v2.7.16</span>
       </div>
       <div class="row">
         <button id="errorBadgeBtn" class="err-badge-btn hidden" title="View captured diagnostic errors">&#9888; <span id="errorBadgeCount">0</span></button>
@@ -1035,6 +1201,7 @@
           <span class="pqc-dot"></span>
           <span id="pqcStatusLabel" class="pqc-label">unsecured</span>
         </button>
+        <button id="dndBtn" class="secondary icon-btn" title="Toggle Do Not Disturb (blocks calls/connects for 60 min)">DND</button>
         <button id="permBtn" class="secondary icon-btn">Mic/Cam</button>
         <button id="reloadExtBtn" class="secondary icon-btn" title="Reload extension">&#8635;</button>
         <button id="logoutBtn" class="secondary icon-btn">Sign Out</button>
@@ -1202,7 +1369,7 @@
     <div class="modal-card" style="text-align: center;">
       <h3>About</h3>
       <p style="font-size: 14px; color: var(--text); font-weight: 600;">Secure Comm by LiquidSky LLC</p>
-      <p id="aboutVersionText">Version 2.7.14</p>
+      <p id="aboutVersionText">Version 2.7.16</p>
       <button id="closeAboutModalBtn" class="secondary">Close</button>
     </div>
   </div>
@@ -1295,6 +1462,35 @@
       <div class="row" style="justify-content:flex-end; gap:6px;">
         <button id="cancelOpenFileBtn" class="secondary icon-btn">Cancel</button>
         <button id="confirmOpenFileBtn" class="danger icon-btn">Open Anyway</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Offline Voice / Text Relay Composer Modal -->
+  <div id="relayComposerModal" class="modal-overlay hidden">
+    <div class="modal-card">
+      <h3>&#128232; Leave Encrypted Relay Message</h3>
+      <p id="relayComposerSubtitle">This user is not connected right now. Leave a text or voice message (voicemail) that will sit pending and check every 1 minute until they log in.</p>
+      <div class="relay-tabs">
+        <button id="relayTabTextBtn" class="relay-tab-btn active" type="button">&#9993; Text Message</button>
+        <button id="relayTabVoiceBtn" class="relay-tab-btn" type="button">&#127908; Voice (Voicemail)</button>
+      </div>
+      <div id="relayTextPane">
+        <textarea id="relayTextInput" placeholder="Type your encrypted relay message..."></textarea>
+      </div>
+      <div id="relayVoicePane" class="relay-voice-box hidden">
+        <div id="relayRecTimer" class="relay-rec-timer">00:00</div>
+        <div class="row" style="gap:8px;">
+          <button id="relayRecordBtn" class="danger icon-btn" type="button">&#9679; Record</button>
+          <button id="relayStopRecBtn" class="secondary icon-btn hidden" type="button">&#9632; Stop</button>
+        </div>
+        <audio id="relayVoicePreview" class="relay-audio-player hidden" controls></audio>
+        <div id="relayVoiceHint" class="log-sub">Max 2 minutes • End-to-end encrypted</div>
+      </div>
+      <div id="relayComposerError" class="status-text hidden" style="color:#fca5a5;"></div>
+      <div class="row" style="justify-content:flex-end; gap:6px;">
+        <button id="cancelRelayComposerBtn" class="secondary icon-btn" type="button">Cancel</button>
+        <button id="queueRelaySendBtn" class="success icon-btn" type="button">Queue Relay Message</button>
       </div>
     </div>
   </div>
