@@ -1,6 +1,6 @@
-// Pre-configured settings for Secure Comm v2.7.19
+// Pre-configured settings for Secure Comm v2.7.20
 export const DEFAULT_SIGNALING_URL = "wss://secure-comm-signaling-674340361768.us-west1.run.app";
-export const EXTENSION_VERSION = "2.7.19";
+export const EXTENSION_VERSION = "2.7.20";
 
 // GitHub repository used for "Share Extension", "Updates", and optional Error Reports (supports Pre-releases)
 export const GITHUB_REPO_OWNER = "LiquidSkyLLC";
