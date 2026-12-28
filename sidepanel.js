@@ -2770,9 +2770,10 @@ function connectSignaling() {
     startSoftPingPoller();
     startRelayPoller();
     setTimeout(() => {
+      broadcastPresenceStatus();
       softPingAllContacts();
       pollPendingRelays();
-    }, 800);
+    }, 400);
     addSystemMessage(`Connected to signaling server (v${EXTENSION_VERSION}).`);
   };
 
@@ -4631,13 +4632,26 @@ function handlePresencePong(msg) {
     clearTimeout(entry.timer);
     pendingPresenceProbes.delete(probeId);
     entry.resolve({ online: true, dnd: peerDnd });
-    return;
+  } else {
+    for (const [id, entry] of pendingPresenceProbes.entries()) {
+      if (entry.peerEmail === senderLower) {
+        clearTimeout(entry.timer);
+        pendingPresenceProbes.delete(id);
+        entry.resolve({ online: true, dnd: peerDnd });
+      }
+    }
   }
-  for (const [id, entry] of pendingPresenceProbes.entries()) {
-    if (entry.peerEmail === senderLower) {
-      clearTimeout(entry.timer);
-      pendingPresenceProbes.delete(id);
-      entry.resolve({ online: true, dnd: peerDnd });
+
+  // Instant Relay delivery on status change: if peer is online and DND is off, send pending relay immediately!
+  if (senderLower && pendingRelayMessages.length > 0) {
+    if (!peerDnd) {
+      offerPendingRelayForRecipient(senderLower).catch(() => {});
+    } else {
+      pendingRelayMessages
+        .filter(r => r.to.toLowerCase() === senderLower)
+        .forEach(r => {
+          updateRelayCardStatus(r.relayId, `${getDisplayName(r.to)} is in DND — waiting until DND is turned off...`);
+        });
     }
   }
 }
@@ -4663,6 +4677,21 @@ function startSoftPingPoller() {
   softPingTimer = setInterval(() => {
     softPingAllContacts();
   }, SOFT_PING_INTERVAL_MS);
+}
+
+function broadcastPresenceStatus() {
+  if (!currentUser || !ws || ws.readyState !== WebSocket.OPEN) return;
+  const emails = getAllKnownContactEmails();
+  const dnd = isDndActive();
+  emails.forEach((email) => {
+    sendSignal({
+      type: "presence-pong",
+      to: email,
+      from: currentUser.email,
+      probeId: null,
+      dnd
+    });
+  });
 }
 
 function broadcastPresenceOffline() {
@@ -4793,6 +4822,48 @@ function startRelayPoller() {
   }, RELAY_POLL_INTERVAL_MS);
 }
 
+async function offerPendingRelayForRecipient(recipientEmail) {
+  if (!currentUser || !ws || ws.readyState !== WebSocket.OPEN) return;
+  const targetLower = String(recipientEmail || "").toLowerCase();
+  const msgForPeer = pendingRelayMessages.find(
+    r => r.to.toLowerCase() === targetLower && !r.offerInFlight
+  );
+  if (!msgForPeer) return;
+
+  msgForPeer.offerInFlight = true;
+  try {
+    const kp = await crypto.subtle.generateKey(
+      { name: "ECDH", namedCurve: "P-384" },
+      true,
+      ["deriveBits"]
+    );
+    outgoingRelayKeyPairs.set(msgForPeer.relayId, kp);
+    const rawPub = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
+
+    sendSignal({
+      type: "relay-offer",
+      to: msgForPeer.to,
+      from: currentUser.email,
+      fromName: currentUser.name || currentUser.email,
+      relayId: msgForPeer.relayId,
+      relayKind: msgForPeer.kind,
+      createdAt: msgForPeer.createdAt,
+      durationSec: msgForPeer.durationSec || 0,
+      relayEcdhPub: toB64(rawPub)
+    });
+    updateRelayCardStatus(msgForPeer.relayId, `${getDisplayName(msgForPeer.to)} is online — waiting for them to accept Relay...`);
+    addSystemMessage(`Relay [${msgForPeer.relayId}] offered to ${getDisplayName(msgForPeer.to)}.`);
+
+    // Reset offerInFlight after 45s if peer doesn't respond so next poll can retry
+    setTimeout(() => {
+      if (msgForPeer) msgForPeer.offerInFlight = false;
+    }, 45000);
+  } catch (err) {
+    msgForPeer.offerInFlight = false;
+    ErrorLogger.capture("RELAY", `Failed to offer relay ${msgForPeer.relayId}`, err);
+  }
+}
+
 async function pollPendingRelays() {
   if (!currentUser || !ws || ws.readyState !== WebSocket.OPEN) return;
   if (pendingRelayMessages.length === 0) return;
@@ -4811,39 +4882,7 @@ async function pollPendingRelays() {
       continue;
     }
 
-    // Peer is online — send encrypted Relay Offer!
-    msgForPeer.offerInFlight = true;
-    try {
-      const kp = await crypto.subtle.generateKey(
-        { name: "ECDH", namedCurve: "P-384" },
-        true,
-        ["deriveBits"]
-      );
-      outgoingRelayKeyPairs.set(msgForPeer.relayId, kp);
-      const rawPub = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
-
-      sendSignal({
-        type: "relay-offer",
-        to: msgForPeer.to,
-        from: currentUser.email,
-        fromName: currentUser.name || currentUser.email,
-        relayId: msgForPeer.relayId,
-        relayKind: msgForPeer.kind,
-        createdAt: msgForPeer.createdAt,
-        durationSec: msgForPeer.durationSec || 0,
-        relayEcdhPub: toB64(rawPub)
-      });
-      updateRelayCardStatus(msgForPeer.relayId, `${getDisplayName(msgForPeer.to)} is online — waiting for them to accept Relay...`);
-      addSystemMessage(`Relay [${msgForPeer.relayId}] offered to ${getDisplayName(msgForPeer.to)}.`);
-
-      // Reset offerInFlight after 45s if peer doesn't respond so next 1-min poll can retry
-      setTimeout(() => {
-        if (msgForPeer) msgForPeer.offerInFlight = false;
-      }, 45000);
-    } catch (err) {
-      msgForPeer.offerInFlight = false;
-      ErrorLogger.capture("RELAY", `Failed to offer relay ${msgForPeer.relayId}`, err);
-    }
+    await offerPendingRelayForRecipient(recipient);
   }
 }
 
@@ -5251,6 +5290,7 @@ function disableDnd(silent = false) {
   }
   Vault.removeLocal("dndUntil").catch(() => {});
   updateDndUI();
+  broadcastPresenceStatus();
   if (!silent) {
     addSystemMessage("Do Not Disturb disabled. You can now receive calls and connections.");
     showToast("Do Not Disturb turned off.");
@@ -5265,6 +5305,7 @@ function enableDndUntil(untilTs, silent = false) {
   }
   Vault.setLocal("dndUntil", dndUntil).catch(() => {});
   updateDndUI();
+  broadcastPresenceStatus();
 
   dndAutoDisableTimer = setInterval(() => {
     if (!isDndActive()) {
