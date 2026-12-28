@@ -1,18 +1,27 @@
 import { CryptoLayer, CryptoEncoding } from "./crypto-hook.js";
 import { Vault } from "./vault.js";
+import { ErrorLogger } from "./error-logger.js";
 import {
   DEFAULT_SIGNALING_URL,
   EXTENSION_VERSION,
   GITHUB_DOWNLOAD_URL,
-  GITHUB_RELEASES_API
+  GITHUB_RELEASES_API,
+  GITHUB_ISSUES_NEW_URL,
+  DEVELOPER_REPORT_EMAIL,
+  DEVELOPER_REPORT_ENDPOINT
 } from "./config.js";
+
+ErrorLogger.init();
 
 const { toB64, fromB64 } = CryptoEncoding;
 const encUtf8 = new TextEncoder();
 const decUtf8 = new TextDecoder();
 
-const FILE_CHUNK_SIZE = 32768; // 32 KB raw per AES-GCM encrypted DataChannel frame
+const FILE_CHUNK_SIZE = 16384; // 16 KB raw (~16.3 KB encrypted) — safe under typical SCTP maxMessageSize limits
 const FILE_HASH_MAX_BYTES = 50 * 1024 * 1024; // SHA-256 pre-hash up to 50 MB (all chunks remain AES-GCM authenticated)
+const DOWNLOAD_OPEN_MAX_BYTES = 250 * 1024 * 1024; // Use chrome.downloads Save-As up to 250 MB so double-click opens via OS default app
+const DOWNLOAD_COMPLETE_TIMEOUT_MS = 10 * 60 * 1000; // 10 min safety timeout for OS Save-As dialog
+const RISKY_OPEN_EXTENSIONS = /\.(exe|msi|bat|cmd|com|ps1|vbs|vbe|js|jse|wsf|wsh|hta|scr|pif|sh|bash|zsh|command|app|dmg|pkg|jar|py|rb|pl|lnk|url|reg)$/i;
 const DC_HIGH_WATER = 512 * 1024;
 const DC_LOW_WATER = 256 * 1024;
 
@@ -30,7 +39,10 @@ let currentUser = null, activePeerEmail = null;
 let selectedContactChipEmail = null;
 let pendingIceCandidates = [];
 let signalQueue = Promise.resolve();
+let dcMessageQueue = Promise.resolve();
 let pcEpoch = 0;
+let dcEpoch = 0;
+let errorBannerDismissedThisSession = false;
 let isMuted = false, videoEnabled = false;
 let pendingConsent = null;
 let typingTimer = null, remoteTypingTimer = null;
@@ -50,6 +62,8 @@ let activeDriveFileId = null;
 const outgoingBatches = new Map(); // batchId -> { files: Map<fileId, File>, cancelled, cardEl }
 const incomingBatches = new Map(); // batchId -> { sender, files: Map<fileId, state>, dirHandle, cardEl }
 let activeOutgoingSending = false;
+let saveDialogQueue = Promise.resolve();
+let pendingOpenConfirm = null; // { downloadId, fileName }
 
 // Vault modal state
 let unlockedSessions = [];
@@ -94,6 +108,8 @@ if (isStandaloneWindow) {
 chrome.runtime.onMessage.addListener((msg) => {
   if (msg.type === "SAVE_STANDALONE_BOUNDS" && msg.bounds) {
     Vault.setLocal("standaloneBounds", msg.bounds).catch(() => {});
+  } else if (msg.type === "BG_ERROR_LOG" && msg.entry) {
+    ErrorLogger.ingestRemote(msg.entry);
   }
 });
 
@@ -126,6 +142,16 @@ const storageReadyPromise = (async () => {
   if (ch) callHistory = ch;
   const ic = await Vault.getLocal("importedContacts", null);
   if (ic) importedContacts = ic;
+
+  await ErrorLogger.attachPersistence({
+    load: (k, fb) => Vault.getLocal(k, fb),
+    save: (k, v) => Vault.setLocal(k, v)
+  });
+  chrome.runtime.sendMessage({ type: "GET_BG_ERRORS" }, (res) => {
+    if (res?.ok && Array.isArray(res.errors)) {
+      res.errors.forEach(entry => ErrorLogger.ingestRemote(entry));
+    }
+  });
 
   // Auto-resume session when switching between Side Panel and Standalone Window
   const savedUser = await Vault.getLocal("savedUser", null);
@@ -403,8 +429,16 @@ function getDisplayName(email) {
 }
 
 function sendSignal(payload) {
-  if (ws && ws.readyState === WebSocket.OPEN) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    ErrorLogger.warn("SIGNAL", `Cannot send '${payload?.type || "unknown"}': WebSocket not open (state=${ws ? ws.readyState : "null"})`);
+    return false;
+  }
+  try {
     ws.send(JSON.stringify(payload));
+    return true;
+  } catch (err) {
+    ErrorLogger.capture("SIGNAL", `WebSocket send failed (${payload?.type || "unknown"})`, err);
+    return false;
   }
 }
 
@@ -1198,6 +1232,7 @@ function createFileCard({ batchId, sender, files, isMe, totalSize }) {
 
   const list = document.createElement("div");
   list.className = "file-card-list";
+  const rowEls = new Map();
   files.forEach(f => {
     const row = document.createElement("div");
     row.className = "file-item-row";
@@ -1205,11 +1240,17 @@ function createFileCard({ batchId, sender, files, isMe, totalSize }) {
     nameEl.className = "file-item-name";
     nameEl.textContent = f.name;
     nameEl.title = `${f.name} (${f.type || "binary"})`;
+    const metaEl = document.createElement("span");
+    metaEl.className = "file-item-meta";
     const szEl = document.createElement("span");
     szEl.className = "file-item-size";
     szEl.textContent = formatBytes(f.size);
-    row.append(nameEl, szEl);
+    metaEl.appendChild(szEl);
+    row.append(nameEl, metaEl);
     list.appendChild(row);
+    if (f.fileId) {
+      rowEls.set(f.fileId, { row, nameEl, metaEl, szEl });
+    }
   });
 
   const track = document.createElement("div");
@@ -1230,7 +1271,7 @@ function createFileCard({ batchId, sender, files, isMe, totalSize }) {
   $("chatLog").appendChild(wrap);
   $("chatLog").scrollTop = $("chatLog").scrollHeight;
 
-  return { wrap, track, fill, statusEl, actionsEl };
+  return { wrap, track, fill, statusEl, actionsEl, rowEls };
 }
 
 async function sendEncryptedControl(obj) {
@@ -1320,7 +1361,21 @@ async function handleSelectedFilesToSend(fileList) {
 async function sendAcceptedOutgoingBatch(batchId) {
   const batch = outgoingBatches.get(batchId);
   if (!batch || batch.cancelled) return;
+  const localDc = dataChannel;
+  const localPc = pc;
   const { ui, files, totalSize } = batch;
+  if (!localDc || localDc.readyState !== "open" || !CryptoLayer.isReady()) {
+    const msg = "Encrypted DataChannel is not open.";
+    ErrorLogger.capture("FILE", msg, `dc=${localDc?.readyState}, crypto=${CryptoLayer.isReady()}`);
+    ui.actionsEl.innerHTML = "";
+    ui.statusEl.textContent = "Transfer failed: " + msg;
+    return;
+  }
+
+  // Dynamically respect negotiated SCTP maxMessageSize (leave 512B margin for header + AES-GCM tag/IV)
+  const negotiatedMax = localPc?.sctp?.maxMessageSize || 65536;
+  const chunkSize = Math.min(FILE_CHUNK_SIZE, Math.max(1024, Math.floor(negotiatedMax - 512)));
+
   ui.track.classList.remove("hidden");
   ui.statusEl.textContent = "Sending encrypted...";
 
@@ -1331,16 +1386,16 @@ async function sendAcceptedOutgoingBatch(batchId) {
     for (const [fileId, entry] of files.entries()) {
       if (batch.cancelled) break;
       const { file, name, sha256 } = entry;
-      const totalChunks = file.size === 0 ? 0 : Math.ceil(file.size / FILE_CHUNK_SIZE);
+      const totalChunks = file.size === 0 ? 0 : Math.ceil(file.size / chunkSize);
 
       for (let index = 0; index < totalChunks; index++) {
         if (batch.cancelled) break;
-        if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) {
-          throw new Error("Connection closed during encrypted transfer.");
+        if (dataChannel !== localDc || localDc.readyState !== "open" || !CryptoLayer.isReady()) {
+          throw new Error(`Connection closed during transfer (sent ${sentBytes}/${totalSize} bytes, dc=${localDc.readyState}).`);
         }
-        await waitForBufferDrain(dataChannel);
-        const start = index * FILE_CHUNK_SIZE;
-        const end = Math.min(start + FILE_CHUNK_SIZE, file.size);
+        await waitForBufferDrain(localDc);
+        const start = index * chunkSize;
+        const end = Math.min(start + chunkSize, file.size);
         const chunkBytes = new Uint8Array(await file.slice(start, end).arrayBuffer());
 
         const headerBytes = encUtf8.encode(JSON.stringify({ kind: "file-chunk", batchId, fileId, index, total: totalChunks }));
@@ -1350,7 +1405,15 @@ async function sendAcceptedOutgoingBatch(batchId) {
         plainEnv.set(chunkBytes, 4 + headerBytes.length);
 
         const encryptedFrame = await CryptoLayer.encryptBytes(plainEnv, "SC-FILE-CHUNK-V1");
-        dataChannel.send(encryptedFrame);
+        if (dataChannel !== localDc || localDc.readyState !== "open") {
+          throw new Error("DataChannel closed before encrypted chunk could be sent.");
+        }
+        // Send an exact standalone ArrayBuffer slice to avoid any TypedArray view-offset issues
+        const exactBuf = encryptedFrame.buffer.slice(
+          encryptedFrame.byteOffset,
+          encryptedFrame.byteOffset + encryptedFrame.byteLength
+        );
+        localDc.send(exactBuf);
         lastPeerActivityTs = Date.now();
 
         sentBytes += chunkBytes.length;
@@ -1360,7 +1423,14 @@ async function sendAcceptedOutgoingBatch(batchId) {
       }
 
       if (!batch.cancelled) {
-        await sendEncryptedControl({ kind: "file-complete", batchId, fileId, sha256 });
+        await sendEncryptedControl({
+          kind: "file-complete",
+          batchId,
+          fileId,
+          sha256,
+          expectedChunks: totalChunks,
+          totalBytes: file.size
+        });
       }
     }
 
@@ -1374,11 +1444,221 @@ async function sendAcceptedOutgoingBatch(batchId) {
       });
     }
   } catch (err) {
+    ErrorLogger.capture("FILE", `Outgoing file transfer failed (${batchId})`, {
+      error: err?.message || String(err),
+      stack: err?.stack,
+      sentBytes,
+      totalSize,
+      chunkSize,
+      negotiatedMax,
+      dcState: localDc?.readyState,
+      pcState: localPc?.connectionState
+    });
     ui.actionsEl.innerHTML = "";
     ui.statusEl.textContent = "Transfer failed: " + err.message;
   } finally {
     activeOutgoingSending = false;
   }
+}
+
+function invokeChromeDownloadsOpen(downloadId, fileName) {
+  if (!chrome.downloads || typeof chrome.downloads.open !== "function") {
+    ErrorLogger.warn("FILE", "chrome.downloads.open unavailable — extension reload or downloads.open permission needed.");
+    showToast("Reload Secure Comm on chrome://extensions to enable opening files.");
+    return;
+  }
+  try {
+    // Must be called synchronously inside the user gesture (dblclick / click)
+    chrome.downloads.open(downloadId);
+    // Check immediately for synchronous runtime errors (e.g. missing permission)
+    if (chrome.runtime.lastError) {
+      const msg = chrome.runtime.lastError.message || "Could not open file.";
+      ErrorLogger.warn("FILE", `chrome.downloads.open failed for ${fileName}: ${msg}`);
+      showToast(`Could not open ${fileName}: ${msg}`);
+      return;
+    }
+    // Async verification in case the file was moved/deleted since saving
+    if (typeof chrome.downloads.search === "function") {
+      chrome.downloads.search({ id: downloadId }, (items) => {
+        if (chrome.runtime.lastError) return;
+        const item = Array.isArray(items) ? items[0] : null;
+        if (!item) {
+          showToast(`"${fileName}" is no longer in Chrome's Downloads history.`);
+        } else if (item.exists === false) {
+          showToast(`"${fileName}" was moved or deleted from its saved location.`);
+        } else if (item.state !== "complete") {
+          showToast(`"${fileName}" has not finished saving yet (${item.state}).`);
+        }
+      });
+    }
+  } catch (err) {
+    ErrorLogger.capture("FILE", `Failed to open saved file ${fileName}`, err);
+    showToast(`Could not open ${fileName}: ${err?.message || "Permission error"}`);
+  }
+}
+
+function openSavedFileWithSystemApp(downloadId, fileName) {
+  if (RISKY_OPEN_EXTENSIONS.test(fileName)) {
+    pendingOpenConfirm = { downloadId, fileName };
+    $("openFileConfirmText").textContent =
+      `"${fileName}" is a script or executable file type that can run code on your computer. Only open it if you trust the sender and expected this file.`;
+    $("openFileConfirmModal").classList.remove("hidden");
+    return;
+  }
+  invokeChromeDownloadsOpen(downloadId, fileName);
+}
+
+function markFileRowOpenable(batch, st, downloadId) {
+  const rowInfo = batch.ui.rowEls?.get(st.fileId);
+  if (!rowInfo) return;
+  const { row, nameEl, metaEl } = rowInfo;
+  const displayName = st.saveName || st.name;
+
+  row.classList.remove("saved-fs");
+  row.classList.add("saved-openable");
+  row.title = `Saved — double-click to open "${displayName}" with your default system app`;
+
+  if (!metaEl.querySelector(".file-open-hint")) {
+    const hint = document.createElement("span");
+    hint.className = "file-open-hint";
+    hint.textContent = "Open";
+    hint.title = "Double-click row to open with default system app";
+    metaEl.appendChild(hint);
+  }
+
+  if (!metaEl.querySelector(".file-folder-btn") && chrome.downloads && typeof chrome.downloads.show === "function") {
+    const folderBtn = document.createElement("button");
+    folderBtn.className = "file-folder-btn";
+    folderBtn.innerHTML = "&#128193;";
+    folderBtn.title = "Show in folder";
+    folderBtn.onclick = (e) => {
+      e.stopPropagation();
+      chrome.downloads.show(downloadId);
+    };
+    folderBtn.ondblclick = (e) => e.stopPropagation();
+    metaEl.appendChild(folderBtn);
+  }
+
+  nameEl.title = `Double-click to open "${displayName}"`;
+  row.ondblclick = (e) => {
+    e.preventDefault();
+    openSavedFileWithSystemApp(downloadId, displayName);
+  };
+}
+
+function markFileRowSavedFs(batch, st) {
+  const rowInfo = batch.ui.rowEls?.get(st.fileId);
+  if (!rowInfo) return;
+  const { row, metaEl } = rowInfo;
+  const displayName = st.saveName || st.name;
+
+  row.classList.add("saved-fs");
+  row.title = `Saved to chosen folder — open "${displayName}" from Finder / File Explorer (large files streamed directly to disk cannot be launched by Chrome extensions).`;
+  if (!metaEl.querySelector(".file-open-hint")) {
+    const badge = document.createElement("span");
+    badge.className = "file-open-hint";
+    badge.textContent = "Saved";
+    metaEl.appendChild(badge);
+  }
+  row.ondblclick = () => {
+    showToast(`"${displayName}" was streamed directly to disk (>250 MB). Open it from the folder you chose.`, 4200);
+  };
+}
+
+function saveBlobWithChromeDownloads(blob, filename) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
+    let settled = false;
+    let dlId = null;
+    let timeoutId = null;
+
+    const cleanup = () => {
+      if (timeoutId) clearTimeout(timeoutId);
+      if (chrome.downloads?.onChanged) {
+        chrome.downloads.onChanged.removeListener(onChanged);
+      }
+      // Small grace period before revoking URL after completion/interruption
+      setTimeout(() => URL.revokeObjectURL(url), 3000);
+    };
+
+    const finishOk = (id) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(id);
+    };
+
+    const finishErr = (msg) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error(msg));
+    };
+
+    const onChanged = (delta) => {
+      if (dlId === null || delta.id !== dlId) return;
+      if (delta.state?.current === "complete") {
+        finishOk(dlId);
+      } else if (delta.state?.current === "interrupted") {
+        const reason = delta.error?.current || "Save cancelled or interrupted";
+        finishErr(reason === "USER_CANCELED" ? "Save cancelled." : reason);
+      }
+    };
+
+    if (chrome.downloads?.onChanged) {
+      chrome.downloads.onChanged.addListener(onChanged);
+    }
+
+    timeoutId = setTimeout(() => {
+      finishErr("Save dialog timed out.");
+    }, DOWNLOAD_COMPLETE_TIMEOUT_MS);
+
+    try {
+      chrome.downloads.download({ url, filename, saveAs: true }, (id) => {
+        if (chrome.runtime.lastError || typeof id !== "number") {
+          finishErr(chrome.runtime.lastError?.message || "Save cancelled.");
+          return;
+        }
+        dlId = id;
+        // Handle ultra-fast saves that finished before callback returned
+        if (typeof chrome.downloads.search === "function") {
+          chrome.downloads.search({ id }, (items) => {
+            const item = Array.isArray(items) ? items[0] : null;
+            if (!item) return;
+            if (item.state === "complete") finishOk(id);
+            else if (item.state === "interrupted") finishErr(item.error || "Save cancelled.");
+          });
+        }
+      });
+    } catch (err) {
+      finishErr(err?.message || "Failed to start Save-As dialog.");
+    }
+  });
+}
+
+function updateIncomingBatchCompletionUI(batchId, batch) {
+  const states = Array.from(batch.files.values());
+  const pending = states.some(f => !f.saved && !f.saveFailed);
+  if (pending) return;
+
+  const savedCount = states.filter(f => f.saved).length;
+  const failedCount = states.filter(f => f.saveFailed).length;
+  const anyOpenable = states.some(f => f.saved && typeof f.downloadId === "number");
+
+  batch.ui.fill.style.width = "100%";
+  if (failedCount === 0) {
+    batch.ui.statusEl.textContent = anyOpenable
+      ? `Saved securely — double-click ${savedCount === 1 ? "file" : "a file"} to open ✓`
+      : `Saved securely (${savedCount} file${savedCount === 1 ? "" : "s"}) ✓`;
+    recordTranscriptFile({
+      direction: "received",
+      summary: states.map(f => `${f.name} (${formatBytes(f.size)})`).join(", ")
+    });
+    showToast(anyOpenable ? "Saved! Double-click the file to open it." : "Encrypted file(s) saved!");
+  } else {
+    batch.ui.statusEl.textContent = `Completed: ${savedCount} saved, ${failedCount} failed/cancelled`;
+  }
+  incomingBatches.delete(batchId);
 }
 
 async function handleIncomingFileOffer(msg) {
@@ -1401,9 +1681,13 @@ async function handleIncomingFileOffer(msg) {
       receivedBytes: 0,
       expectedIndex: 0,
       writable: null,
-      chunks: [], // Used only if fallback download mode
+      chunks: [],
       mode: "pending",
-      saved: false
+      saved: false,
+      saveFailed: false,
+      handedToSave: false,
+      downloadId: null,
+      failedError: null
     });
   });
 
@@ -1417,68 +1701,81 @@ async function handleIncomingFileOffer(msg) {
 
   acceptBtn.onclick = async () => {
     acceptBtn.disabled = true;
-    try {
-      // Prompt user on their machine where to save file(s) INSIDE the click gesture
-      if (safeFiles.length === 1 && typeof window.showSaveFilePicker === "function") {
-        const f = safeFiles[0];
-        const handle = await window.showSaveFilePicker({ suggestedName: f.name });
-        const writable = await handle.createWritable();
-        const st = fileStates.get(f.fileId);
-        st.writable = writable;
-        st.mode = "fs";
-      } else if (safeFiles.length > 1 && typeof window.showDirectoryPicker === "function") {
-        const dirHandle = await window.showDirectoryPicker({ mode: "readwrite" });
-        const usedNames = new Set();
-        for (const f of safeFiles) {
-          let targetName = f.name;
-          if (usedNames.has(targetName.toLowerCase())) {
-            const dot = targetName.lastIndexOf(".");
-            const stem = dot > 0 ? targetName.slice(0, dot) : targetName;
-            const ext = dot > 0 ? targetName.slice(dot) : "";
-            let n = 1;
-            while (usedNames.has(`${stem} (${n})${ext}`.toLowerCase())) n++;
-            targetName = `${stem} (${n})${ext}`;
-          }
-          usedNames.add(targetName.toLowerCase());
-          const fh = await dirHandle.getFileHandle(targetName, { create: true });
+    const hasDownloadsApi = Boolean(chrome.downloads && typeof chrome.downloads.download === "function");
+    const needsDiskStream = safeFiles.some(f => f.size > DOWNLOAD_OPEN_MAX_BYTES) || !hasDownloadsApi;
+
+    if (!needsDiskStream) {
+      // Save via chrome.downloads Save-As prompt so EVERY saved file gets a downloadId
+      // and can be double-clicked right from chat to open in the default system program.
+      for (const f of safeFiles) {
+        fileStates.get(f.fileId).mode = "download";
+      }
+    } else {
+      try {
+        if (safeFiles.length === 1 && typeof window.showSaveFilePicker === "function") {
+          const f = safeFiles[0];
+          const handle = await window.showSaveFilePicker({ suggestedName: f.name });
+          const writable = await handle.createWritable();
           const st = fileStates.get(f.fileId);
-          st.saveName = targetName;
-          st.writable = await fh.createWritable();
+          st.writable = writable;
           st.mode = "fs";
+        } else if (safeFiles.length > 1 && typeof window.showDirectoryPicker === "function") {
+          const dirHandle = await window.showDirectoryPicker({ mode: "readwrite" });
+          const usedNames = new Set();
+          for (const f of safeFiles) {
+            let targetName = f.name;
+            if (usedNames.has(targetName.toLowerCase())) {
+              const dot = targetName.lastIndexOf(".");
+              const stem = dot > 0 ? targetName.slice(0, dot) : targetName;
+              const ext = dot > 0 ? targetName.slice(dot) : "";
+              let n = 1;
+              while (usedNames.has(`${stem} (${n})${ext}`.toLowerCase())) n++;
+              targetName = `${stem} (${n})${ext}`;
+            }
+            usedNames.add(targetName.toLowerCase());
+            const fh = await dirHandle.getFileHandle(targetName, { create: true });
+            const st = fileStates.get(f.fileId);
+            st.saveName = targetName;
+            st.writable = await fh.createWritable();
+            st.mode = "fs";
+          }
+        } else {
+          for (const f of safeFiles) {
+            fileStates.get(f.fileId).mode = "download";
+          }
         }
-      } else {
-        // Fallback: collect decrypted chunks into Blob, then trigger OS Save-As prompt via chrome.downloads
+      } catch (err) {
+        acceptBtn.disabled = false;
+        if (err && err.name === "AbortError") {
+          showToast("Save dialog cancelled — file transfer not accepted.");
+          return;
+        }
+        ErrorLogger.warn("FILE", `File System picker failed (${err?.name}): falling back to Save-As download`, err);
+        showToast("Using browser Save-As prompt for received file(s).");
         for (const f of safeFiles) {
           const st = fileStates.get(f.fileId);
+          if (st.writable) {
+            try { await st.writable.abort(); } catch {}
+            st.writable = null;
+          }
           st.mode = "download";
         }
-      }
-    } catch (err) {
-      acceptBtn.disabled = false;
-      if (err && err.name === "AbortError") {
-        showToast("Save dialog cancelled — file transfer not accepted.");
-        return;
-      }
-      // Restricted folder or unsupported API: gracefully fall back to chrome.downloads saveAs prompt
-      showToast("Using browser Save-As prompt for received file(s).");
-      for (const f of safeFiles) {
-        const st = fileStates.get(f.fileId);
-        if (st.writable) {
-          try { await st.writable.abort(); } catch {}
-          st.writable = null;
-        }
-        st.mode = "download";
       }
     }
 
     ui.actionsEl.innerHTML = "";
     ui.track.classList.remove("hidden");
     ui.statusEl.textContent = "Accepted — waiting for encrypted chunks...";
-    await sendEncryptedControl({
-      kind: "file-accept",
-      batchId,
-      acceptedFileIds: safeFiles.map(f => f.fileId)
-    });
+    try {
+      await sendEncryptedControl({
+        kind: "file-accept",
+        batchId,
+        acceptedFileIds: safeFiles.map(f => f.fileId)
+      });
+    } catch (err) {
+      ErrorLogger.capture("FILE", "Failed to send file-accept control message", err);
+      ui.statusEl.textContent = "Accept failed: " + err.message;
+    }
   };
 
   declineBtn.onclick = async () => {
@@ -1507,32 +1804,68 @@ async function handleIncomingBinaryFrame(arrayBuffer) {
   let plainEnv;
   try {
     plainEnv = await CryptoLayer.decryptBytes(arrayBuffer, "SC-FILE-CHUNK-V1");
-  } catch {
-    return; // Drop tampered/unauthenticated binary frames
+  } catch (err) {
+    ErrorLogger.capture("CRYPTO", "Failed to decrypt incoming file chunk", {
+      error: err?.message || String(err),
+      byteLength: arrayBuffer?.byteLength
+    });
+    return;
   }
-  if (plainEnv.length < 4) return;
+  if (plainEnv.length < 4) {
+    ErrorLogger.warn("FILE", `Malformed decrypted file frame (len=${plainEnv.length})`);
+    return;
+  }
   lastPeerActivityTs = Date.now();
 
   const headerLen = new DataView(plainEnv.buffer, plainEnv.byteOffset, 4).getUint32(0, false);
-  if (plainEnv.length < 4 + headerLen) return;
+  if (plainEnv.length < 4 + headerLen) {
+    ErrorLogger.warn("FILE", `Truncated file chunk header (headerLen=${headerLen}, envLen=${plainEnv.length})`);
+    return;
+  }
   let header;
   try {
     header = JSON.parse(decUtf8.decode(plainEnv.slice(4, 4 + headerLen)));
-  } catch {
+  } catch (err) {
+    ErrorLogger.capture("FILE", "Invalid JSON in file chunk header", err);
     return;
   }
   if (header.kind !== "file-chunk") return;
 
   const batch = incomingBatches.get(header.batchId);
-  if (!batch) return;
+  if (!batch) {
+    ErrorLogger.warn("FILE", `Received chunk for unknown/closed batch ${header.batchId}`);
+    return;
+  }
   const st = batch.files.get(header.fileId);
-  if (!st || st.mode === "pending") return; // Never accept unapproved file chunks
-  if (typeof header.index === "number" && header.index !== st.expectedIndex) return;
+  if (!st || st.mode === "pending") {
+    ErrorLogger.warn("FILE", `Received chunk for unaccepted file ${header.fileId} (mode=${st?.mode})`);
+    return;
+  }
+  if (st.failedError) return;
+
+  if (typeof header.index === "number" && header.index !== st.expectedIndex) {
+    st.failedError = `Out-of-order chunk (expected #${st.expectedIndex}, got #${header.index})`;
+    ErrorLogger.capture("FILE", st.failedError, { file: st.name, batchId: header.batchId });
+    return;
+  }
   st.expectedIndex++;
 
   const chunkBytes = plainEnv.slice(4 + headerLen);
   if (st.mode === "fs" && st.writable) {
-    await st.writable.write(chunkBytes);
+    try {
+      await st.writable.write(chunkBytes);
+    } catch (err) {
+      ErrorLogger.warn("FILE", `Direct disk write failed on ${st.name} (chunk #${header.index}); ${st.receivedBytes === 0 ? "switching to Save-As download fallback" : "aborting"}`, err);
+      try { await st.writable.abort(); } catch {}
+      st.writable = null;
+      if (st.receivedBytes === 0) {
+        st.mode = "download";
+        st.chunks.push(chunkBytes);
+      } else {
+        st.failedError = `Disk write failed: ${err?.message || String(err)}`;
+        return;
+      }
+    }
   } else {
     st.chunks.push(chunkBytes);
   }
@@ -1545,51 +1878,94 @@ async function handleIncomingBinaryFrame(arrayBuffer) {
 }
 
 async function handleIncomingFileComplete(msg) {
-  const { batchId, fileId, sha256 } = msg;
+  const { batchId, fileId, sha256, expectedChunks } = msg;
   const batch = incomingBatches.get(batchId);
   if (!batch) return;
   const st = batch.files.get(fileId);
   if (!st) return;
 
   try {
-    if (st.receivedBytes !== st.size) {
-      throw new Error(`Incomplete transfer (${st.receivedBytes} of ${st.size} bytes received).`);
+    if (st.failedError) {
+      throw new Error(st.failedError);
     }
+    if (st.receivedBytes !== st.size) {
+      throw new Error(
+        `Incomplete transfer (${st.receivedBytes} of ${st.size} bytes, ${st.expectedIndex}/${expectedChunks ?? "?"} chunks received).`
+      );
+    }
+
     if (st.mode === "fs" && st.writable) {
       await st.writable.close();
       st.writable = null;
       st.saved = true;
-    } else {
-      const blob = new Blob(st.chunks, { type: st.type || "application/octet-stream" });
-      if (sha256 && blob.size <= FILE_HASH_MAX_BYTES) {
-        const actualHash = await computeSha256Hex(await blob.arrayBuffer());
-        if (actualHash !== sha256) {
-          throw new Error("SHA-256 integrity mismatch — file rejected.");
-        }
-      }
-      const url = URL.createObjectURL(blob);
-      if (chrome.downloads && chrome.downloads.download) {
-        await new Promise((resolve, reject) => {
-          chrome.downloads.download({ url, filename: st.name, saveAs: true }, (dlId) => {
-            if (chrome.runtime.lastError || !dlId) {
-              reject(new Error(chrome.runtime.lastError?.message || "Save cancelled."));
-            } else {
-              resolve(dlId);
-            }
-          });
-        });
-      } else {
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = st.name;
-        a.click();
-      }
-      setTimeout(() => URL.revokeObjectURL(url), 15000);
-      st.chunks = [];
-      st.saved = true;
+      markFileRowSavedFs(batch, st);
+      await sendEncryptedControl({ kind: "file-saved", batchId, fileId, ok: true }).catch(() => {});
+      updateIncomingBatchCompletionUI(batchId, batch);
+      return;
     }
-    await sendEncryptedControl({ kind: "file-saved", batchId, fileId, ok: true });
+
+    // Buffer into Blob, verify SHA-256 BEFORE presenting OS Save-As dialog
+    const blob = new Blob(st.chunks, { type: st.type || "application/octet-stream" });
+    st.chunks = [];
+    if (sha256 && blob.size <= FILE_HASH_MAX_BYTES) {
+      const actualHash = await computeSha256Hex(await blob.arrayBuffer());
+      if (actualHash !== sha256) {
+        throw new Error("SHA-256 integrity mismatch — file rejected.");
+      }
+    }
+
+    st.handedToSave = true;
+    const saveName = st.saveName || st.name;
+    batch.ui.statusEl.textContent = `Choose where to save ${saveName}...`;
+
+    // Queue OS Save-As dialogs separately from dcMessageQueue so P2P heartbeats & chat keep flowing!
+    saveDialogQueue = saveDialogQueue
+      .then(async () => {
+        try {
+          if (chrome.downloads && typeof chrome.downloads.download === "function") {
+            const dlId = await saveBlobWithChromeDownloads(blob, saveName);
+            st.downloadId = dlId;
+            st.saved = true;
+            markFileRowOpenable(batch, st, dlId);
+            await sendEncryptedControl({ kind: "file-saved", batchId, fileId, ok: true }).catch(() => {});
+          } else {
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = saveName;
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(url), 15000);
+            st.saved = true;
+            await sendEncryptedControl({ kind: "file-saved", batchId, fileId, ok: true }).catch(() => {});
+          }
+        } catch (saveErr) {
+          st.saveFailed = true;
+          ErrorLogger.capture("FILE", `Receiver save failed for ${saveName}: ${saveErr.message}`, {
+            batchId,
+            fileId,
+            receivedBytes: st.receivedBytes,
+            expectedSize: st.size,
+            mode: st.mode
+          });
+          batch.ui.statusEl.textContent = `Error saving ${saveName}: ${saveErr.message}`;
+          await sendEncryptedControl({ kind: "file-saved", batchId, fileId, ok: false, error: saveErr.message }).catch(() => {});
+        } finally {
+          updateIncomingBatchCompletionUI(batchId, batch);
+        }
+      })
+      .catch(() => {});
   } catch (err) {
+    st.saveFailed = true;
+    ErrorLogger.capture("FILE", `Receiver verification failed for ${st.name}: ${err.message}`, {
+      batchId,
+      fileId,
+      receivedBytes: st.receivedBytes,
+      expectedSize: st.size,
+      receivedChunks: st.expectedIndex,
+      expectedChunks,
+      mode: st.mode,
+      stack: err?.stack
+    });
     if (st.writable) {
       try { await st.writable.abort(); } catch {}
       st.writable = null;
@@ -1597,19 +1973,7 @@ async function handleIncomingFileComplete(msg) {
     st.chunks = [];
     batch.ui.statusEl.textContent = `Error saving ${st.name}: ${err.message}`;
     await sendEncryptedControl({ kind: "file-saved", batchId, fileId, ok: false, error: err.message }).catch(() => {});
-    return;
-  }
-
-  const allSaved = Array.from(batch.files.values()).every(f => f.saved);
-  if (allSaved) {
-    batch.ui.fill.style.width = "100%";
-    batch.ui.statusEl.textContent = `Saved securely (${batch.files.size} file${batch.files.size === 1 ? "" : "s"}) ✓`;
-    recordTranscriptFile({
-      direction: "received",
-      summary: Array.from(batch.files.values()).map(f => `${f.name} (${formatBytes(f.size)})`).join(", ")
-    });
-    incomingBatches.delete(batchId);
-    showToast("Encrypted file(s) saved!");
+    updateIncomingBatchCompletionUI(batchId, batch);
   }
 }
 
@@ -1618,16 +1982,23 @@ function clearPendingTransfers() {
     batch.cancelled = true;
   }
   outgoingBatches.clear();
-  for (const [, batch] of incomingBatches.entries()) {
+  for (const [batchId, batch] of incomingBatches.entries()) {
+    let anyHandedToSave = false;
     for (const [, st] of batch.files.entries()) {
+      if (st.handedToSave) {
+        anyHandedToSave = true;
+        continue;
+      }
       if (st.writable) {
         st.writable.abort().catch(() => {});
         st.writable = null;
       }
       st.chunks = [];
     }
+    if (!anyHandedToSave) {
+      incomingBatches.delete(batchId);
+    }
   }
-  incomingBatches.clear();
   activeOutgoingSending = false;
 }
 
@@ -1740,23 +2111,44 @@ function stopP2pWatchdog() {
   lastPeerActivityTs = 0;
 }
 
+function detachAndCloseDataChannel(targetDc) {
+  if (!targetDc) return;
+  try {
+    targetDc.onopen = null;
+    targetDc.onclose = null;
+    targetDc.onerror = null;
+    targetDc.onmessage = null;
+    if (targetDc.readyState !== "closed") {
+      targetDc.close();
+    }
+  } catch {}
+}
+
 function startP2pWatchdog() {
   stopP2pWatchdog();
+  const watchPc = pc;
+  const watchDc = dataChannel;
   lastPeerActivityTs = Date.now();
   p2pHeartbeatTimer = setInterval(async () => {
-    const dcOpen = dataChannel && dataChannel.readyState === "open";
-    const pcBroken = !pc || pc.connectionState === "failed" || pc.connectionState === "closed";
+    if (pc !== watchPc || dataChannel !== watchDc) {
+      stopP2pWatchdog();
+      return;
+    }
+    const dcOpen = watchDc && watchDc.readyState === "open";
+    const pcBroken = !watchPc || watchPc.connectionState === "failed" || watchPc.connectionState === "closed";
     if (!dcOpen || !CryptoLayer.isReady() || pcBroken) {
       stopP2pWatchdog();
+      ErrorLogger.warn("WEBRTC", `Watchdog teardown (dc=${watchDc?.readyState}, pc=${watchPc?.connectionState}, crypto=${CryptoLayer.isReady()})`);
       await terminateAllConnections(false);
       addSystemMessage("Secure connection lost. Torn down.");
       return;
     }
 
     // Do not falsely time out while saturating a slow uplink during active encrypted file transfer
-    const sendingLargeFile = activeOutgoingSending && dataChannel.bufferedAmount > 0 && pc.iceConnectionState === "connected";
+    const sendingLargeFile = activeOutgoingSending && watchDc.bufferedAmount > 0 && watchPc.iceConnectionState === "connected";
     if (!sendingLargeFile && Date.now() - lastPeerActivityTs > P2P_TIMEOUT_MS) {
       stopP2pWatchdog();
+      ErrorLogger.warn("WEBRTC", `Peer heartbeat timeout after ${Date.now() - lastPeerActivityTs}ms`);
       await terminateAllConnections(false);
       addSystemMessage("Peer unresponsive (heartbeat timeout). Connection torn down.");
       showToast("Peer disconnected — secure session ended.");
@@ -1765,9 +2157,13 @@ function startP2pWatchdog() {
 
     try {
       const pingPayload = JSON.stringify({ kind: "ping", ts: Date.now() });
-      dataChannel.send(await CryptoLayer.encryptText(pingPayload));
-    } catch {
+      const encrypted = await CryptoLayer.encryptText(pingPayload);
+      if (pc !== watchPc || dataChannel !== watchDc || watchDc.readyState !== "open") return;
+      watchDc.send(encrypted);
+    } catch (err) {
+      if (pc !== watchPc || dataChannel !== watchDc) return;
       stopP2pWatchdog();
+      ErrorLogger.capture("WEBRTC", "Heartbeat send failed on DataChannel", err);
       await terminateAllConnections(false);
       addSystemMessage("Secure channel send failed. Connection torn down.");
     }
@@ -1785,10 +2181,10 @@ async function terminateAllConnections(notifyPeer = true) {
     localStream.getTracks().forEach(t => t.stop());
     localStream = null;
   }
-  if (dataChannel) {
-    try { dataChannel.close(); } catch {}
-    dataChannel = null;
-  }
+  detachAndCloseDataChannel(dataChannel);
+  dataChannel = null;
+  dcEpoch++;
+  dcMessageQueue = Promise.resolve();
   detachAndClosePc(pc);
   pc = null;
   pcEpoch++;
@@ -1922,20 +2318,38 @@ function closeSignalingSocket() {
     wsReconnectTimer = null;
   }
   if (ws) {
-    try { ws.close(); } catch {}
+    const oldWs = ws;
     ws = null;
+    try {
+      oldWs.onopen = null;
+      oldWs.onmessage = null;
+      oldWs.onclose = null;
+      oldWs.onerror = null;
+      oldWs.close();
+    } catch {}
   }
 }
 
 function connectSignaling() {
   if (!currentUser) return;
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
   if (wsReconnectTimer) {
     clearTimeout(wsReconnectTimer);
     wsReconnectTimer = null;
   }
   intentionalWsClose = false;
   const url = $("serverUrl").value.trim() || DEFAULT_SIGNALING_URL;
-  ws = new WebSocket(url);
+  let currentWs;
+  try {
+    currentWs = new WebSocket(url);
+  } catch (err) {
+    ErrorLogger.capture("SIGNAL", `Failed to open WebSocket: ${url}`, err);
+    addSystemMessage(`Signaling error: ${err?.message || "Invalid URL"}`);
+    return;
+  }
+  ws = currentWs;
 
   currentWs.onopen = () => {
     if (ws !== currentWs) return;
@@ -1945,13 +2359,13 @@ function connectSignaling() {
     addSystemMessage(`Connected to signaling server (v${EXTENSION_VERSION}).`);
   };
 
-  const currentWs = ws;
   currentWs.onmessage = (event) => {
     if (ws !== currentWs) return;
     let msg;
     try {
       msg = JSON.parse(event.data);
-    } catch {
+    } catch (err) {
+      ErrorLogger.warn("SIGNAL", "Invalid JSON signaling message", err);
       return;
     }
     signalQueue = signalQueue
@@ -1960,15 +2374,19 @@ function connectSignaling() {
         return handleSignal(msg);
       })
       .catch((err) => {
-        console.warn("Secure Comm signal handler error:", msg?.type, err?.name, err?.message, err);
+        ErrorLogger.capture("SIGNAL", `Signal handler failed (${msg?.type || "unknown"})`, err);
         addSystemMessage(`Signal error (${msg?.type || "unknown"}): ${err?.name || "Error"}`);
       });
   };
 
-  currentWs.onclose = async () => {
+  currentWs.onclose = (event) => {
     if (ws !== currentWs) return;
     $("connDot").classList.remove("online");
+    ws = null;
     if (intentionalWsClose || !currentUser) return;
+    if (event && event.code && event.code !== 1000 && event.code !== 1001) {
+      ErrorLogger.warn("SIGNAL", `WebSocket closed unexpectedly (code=${event.code}, reason=${event.reason || "none"})`);
+    }
     addSystemMessage(`Signaling disconnected. Reconnecting in ${Math.round(wsReconnectDelay / 1000)}s...`);
     wsReconnectTimer = setTimeout(() => {
       wsReconnectDelay = Math.min(wsReconnectDelay * 2, 15000);
@@ -1976,7 +2394,10 @@ function connectSignaling() {
     }, wsReconnectDelay);
   };
 
-  currentWs.onerror = () => {};
+  currentWs.onerror = () => {
+    if (ws !== currentWs) return;
+    ErrorLogger.capture("SIGNAL", `WebSocket error on ${url}`, `readyState=${currentWs.readyState}`);
+  };
 }
 
 // --- WebRTC with Insertable Streams & Binary Encrypted File Channel ---
@@ -2077,11 +2498,21 @@ function createPeerConnection(peerEmail) {
 }
 
 function setupDataChannel(dc, modeLabel = "Chat") {
+  if (dataChannel && dataChannel !== dc) {
+    detachAndCloseDataChannel(dataChannel);
+  }
   dataChannel = dc;
-  dataChannel.binaryType = "arraybuffer";
-  dataChannel.bufferedAmountLowThreshold = DC_LOW_WATER;
+  const localDc = dc;
+  const myDcEpoch = ++dcEpoch;
+  dcMessageQueue = Promise.resolve();
 
-  dataChannel.onopen = async () => {
+  localDc.binaryType = "arraybuffer";
+  try {
+    localDc.bufferedAmountLowThreshold = DC_LOW_WATER;
+  } catch {}
+
+  localDc.onopen = async () => {
+    if (dataChannel !== localDc || dcEpoch !== myDcEpoch) return;
     addSystemMessage(`Secure PQC connection open with ${getDisplayName(activePeerEmail)}`);
     startP2pWatchdog();
     updateActiveConnectionBanner();
@@ -2091,115 +2522,171 @@ function setupDataChannel(dc, modeLabel = "Chat") {
     const input = $("msgInput");
     if (input) input.focus();
   };
-  dataChannel.onclose = async () => {
+
+  localDc.onclose = async () => {
+    if (dataChannel !== localDc || dcEpoch !== myDcEpoch) return;
     await terminateAllConnections(false);
     addSystemMessage("P2P connection closed.");
   };
-  dataChannel.onerror = async () => {
-    await terminateAllConnections(false);
-    addSystemMessage("P2P connection error. Torn down.");
+
+  localDc.onerror = async (ev) => {
+    if (dataChannel !== localDc || dcEpoch !== myDcEpoch) return;
+    const errObj = ev?.error || null;
+    ErrorLogger.capture("WEBRTC", `DataChannel error (state=${localDc.readyState})`, {
+      name: errObj?.name,
+      message: errObj?.message,
+      errorDetail: errObj?.errorDetail,
+      sctpCauseCode: errObj?.sctpCauseCode,
+      bufferedAmount: localDc.bufferedAmount
+    });
+    if (localDc.readyState === "closed" || localDc.readyState === "closing") {
+      await terminateAllConnections(false);
+      addSystemMessage("P2P connection error. Torn down.");
+    } else {
+      addSystemMessage(`DataChannel warning: ${errObj?.message || "transfer error"}`);
+    }
   };
-  dataChannel.onmessage = async (e) => {
-    if (!CryptoLayer.isReady()) return;
 
-    // Binary encrypted file chunk frame
-    if (e.data instanceof ArrayBuffer) {
-      await handleIncomingBinaryFrame(e.data);
-      return;
-    }
-    if (e.data instanceof Blob) {
-      await handleIncomingBinaryFrame(await e.data.arrayBuffer());
-      return;
-    }
+  localDc.onmessage = (e) => {
+    if (dataChannel !== localDc || dcEpoch !== myDcEpoch) return;
+    const rawData = e.data;
+    // Process all incoming control + binary frames strictly in arrival order so file-complete
+    // NEVER overtakes in-flight disk writes for preceding binary chunks.
+    dcMessageQueue = dcMessageQueue
+      .then(async () => {
+        if (dataChannel !== localDc || dcEpoch !== myDcEpoch) return;
+        if (!CryptoLayer.isReady()) return;
 
-    let data;
-    try {
-      const raw = await CryptoLayer.decryptText(e.data);
-      data = JSON.parse(raw);
-    } catch {
-      return;
-    }
-
-    lastPeerActivityTs = Date.now();
-
-    if (data.kind === "ping") {
-      try {
-        const pongPayload = JSON.stringify({ kind: "pong", ts: data.ts });
-        if (dataChannel && dataChannel.readyState === "open") {
-          dataChannel.send(await CryptoLayer.encryptText(pongPayload));
+        if (rawData instanceof ArrayBuffer) {
+          await handleIncomingBinaryFrame(rawData);
+          return;
         }
-      } catch {}
-      return;
-    }
-    if (data.kind === "pong") return;
+        if (ArrayBuffer.isView(rawData)) {
+          const buf = rawData.buffer.slice(rawData.byteOffset, rawData.byteOffset + rawData.byteLength);
+          await handleIncomingBinaryFrame(buf);
+          return;
+        }
+        if (rawData instanceof Blob) {
+          await handleIncomingBinaryFrame(await rawData.arrayBuffer());
+          return;
+        }
 
-    if (data.kind === "chat") {
-      $("typingIndicator").classList.add("hidden");
-      addChatMessage({ id: data.id, sender: data.sender, text: data.text, isMe: false });
-      recordTranscriptMessage({
-        id: data.id,
-        sender: getDisplayName(data.sender),
-        isMe: false,
-        text: data.text,
-        ts: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+        let data;
+        try {
+          const raw = await CryptoLayer.decryptText(rawData);
+          data = JSON.parse(raw);
+        } catch (err) {
+          ErrorLogger.capture("CRYPTO", "Failed to decrypt incoming DataChannel text message", err);
+          return;
+        }
+
+        lastPeerActivityTs = Date.now();
+
+        if (data.kind === "ping") {
+          try {
+            const pongPayload = JSON.stringify({ kind: "pong", ts: data.ts });
+            if (dataChannel === localDc && localDc.readyState === "open") {
+              localDc.send(await CryptoLayer.encryptText(pongPayload));
+            }
+          } catch {}
+          return;
+        }
+        if (data.kind === "pong") return;
+
+        if (data.kind === "chat") {
+          $("typingIndicator").classList.add("hidden");
+          addChatMessage({ id: data.id, sender: data.sender, text: data.text, isMe: false });
+          recordTranscriptMessage({
+            id: data.id,
+            sender: getDisplayName(data.sender),
+            isMe: false,
+            text: data.text,
+            ts: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+          });
+        } else if (data.kind === "typing") {
+          $("typingUser").textContent = `${getDisplayName(data.sender)} is typing`;
+          $("typingIndicator").classList.remove("hidden");
+          clearTimeout(remoteTypingTimer);
+          remoteTypingTimer = setTimeout(() => $("typingIndicator").classList.add("hidden"), 2500);
+        } else if (data.kind === "edit") {
+          applyMessageEdit(data.id, data.text);
+        } else if (data.kind === "recall") {
+          applyMessageRecall(data.id);
+        } else if (data.kind === "file-offer") {
+          await handleIncomingFileOffer(data);
+        } else if (data.kind === "file-accept") {
+          // IMPORTANT: do NOT await outgoing transfer inside dcMessageQueue,
+          // otherwise heartbeats, chat, and file-cancel would stall until transfer finishes!
+          sendAcceptedOutgoingBatch(data.batchId).catch((err) => {
+            ErrorLogger.capture("FILE", "Outgoing batch rejected", err);
+          });
+        } else if (data.kind === "file-decline") {
+          const b = outgoingBatches.get(data.batchId);
+          if (b) {
+            b.ui.actionsEl.innerHTML = "";
+            b.ui.statusEl.textContent = "Declined by peer";
+            outgoingBatches.delete(data.batchId);
+          }
+        } else if (data.kind === "file-cancel") {
+          const b = incomingBatches.get(data.batchId);
+          if (b) {
+            b.ui.actionsEl.innerHTML = "";
+            b.ui.statusEl.textContent = "Cancelled by sender";
+            for (const [, st] of b.files.entries()) {
+              if (st.writable) { try { await st.writable.abort(); } catch {} }
+              st.chunks = [];
+            }
+            incomingBatches.delete(data.batchId);
+          }
+        } else if (data.kind === "file-complete") {
+          await handleIncomingFileComplete(data);
+        } else if (data.kind === "file-saved") {
+          const b = outgoingBatches.get(data.batchId);
+          if (b) {
+            const entry = b.files.get(data.fileId);
+            if (entry) entry.savedConfirmed = Boolean(data.ok);
+            const allDone = Array.from(b.files.values()).every(f => f.savedConfirmed);
+            if (allDone) {
+              b.ui.statusEl.textContent = "Saved by peer ✓";
+              outgoingBatches.delete(data.batchId);
+            } else if (!data.ok) {
+              ErrorLogger.capture("FILE", `Peer reported save failure: ${data.error || "Unknown"}`, {
+                batchId: data.batchId,
+                fileId: data.fileId
+              });
+              b.ui.statusEl.textContent = `Peer save error: ${data.error || "Unknown"}`;
+            }
+          }
+        }
+      })
+      .catch((err) => {
+        ErrorLogger.capture("WEBRTC", "DataChannel message processing error", err);
       });
-    } else if (data.kind === "typing") {
-      $("typingUser").textContent = `${getDisplayName(data.sender)} is typing`;
-      $("typingIndicator").classList.remove("hidden");
-      clearTimeout(remoteTypingTimer);
-      remoteTypingTimer = setTimeout(() => $("typingIndicator").classList.add("hidden"), 2500);
-    } else if (data.kind === "edit") {
-      applyMessageEdit(data.id, data.text);
-    } else if (data.kind === "recall") {
-      applyMessageRecall(data.id);
-    } else if (data.kind === "file-offer") {
-      await handleIncomingFileOffer(data);
-    } else if (data.kind === "file-accept") {
-      await sendAcceptedOutgoingBatch(data.batchId);
-    } else if (data.kind === "file-decline") {
-      const b = outgoingBatches.get(data.batchId);
-      if (b) {
-        b.ui.actionsEl.innerHTML = "";
-        b.ui.statusEl.textContent = "Declined by peer";
-        outgoingBatches.delete(data.batchId);
-      }
-    } else if (data.kind === "file-cancel") {
-      const b = incomingBatches.get(data.batchId);
-      if (b) {
-        b.ui.actionsEl.innerHTML = "";
-        b.ui.statusEl.textContent = "Cancelled by sender";
-        for (const [, st] of b.files.entries()) {
-          if (st.writable) { try { await st.writable.abort(); } catch {} }
-          st.chunks = [];
-        }
-        incomingBatches.delete(data.batchId);
-      }
-    } else if (data.kind === "file-complete") {
-      await handleIncomingFileComplete(data);
-    } else if (data.kind === "file-saved") {
-      const b = outgoingBatches.get(data.batchId);
-      if (b) {
-        const entry = b.files.get(data.fileId);
-        if (entry) entry.savedConfirmed = Boolean(data.ok);
-        const allDone = Array.from(b.files.values()).every(f => f.savedConfirmed);
-        if (allDone) {
-          b.ui.statusEl.textContent = "Saved by peer ✓";
-          outgoingBatches.delete(data.batchId);
-        } else if (!data.ok) {
-          b.ui.statusEl.textContent = `Peer save error: ${data.error || "Unknown"}`;
-        }
-      }
-    }
   };
 }
 
 // --- Connection & Call Requests ---
-function requestPqcConnection() {
+async function requestPqcConnection() {
   const peerEmail = $("peerEmailInput").value.trim();
   if (!peerEmail) return addSystemMessage("Enter or select a friend's Gmail address first.");
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    ErrorLogger.warn("SIGNAL", `Connect clicked while signaling offline (state=${ws ? ws.readyState : "null"})`);
+    addSystemMessage("Signaling server offline — reconnecting now. Try Connect again once the dot turns green.");
+    showToast("Signaling reconnecting — please retry in a moment.");
+    connectSignaling();
+    return;
+  }
+  // Clean up any stale failed/closed peer connection before starting a fresh request
+  if (pc && (pc.connectionState === "failed" || pc.connectionState === "closed" || pc.signalingState === "closed" || (dataChannel && dataChannel.readyState === "closed"))) {
+    await terminateAllConnections(false);
+  }
   activePeerEmail = peerEmail;
-  sendSignal({ type: "connect-request", to: peerEmail, from: currentUser.email });
-  addSystemMessage(`Requesting Secure PQC connection with ${getDisplayName(peerEmail)}...`);
+  const sent = sendSignal({ type: "connect-request", to: peerEmail, from: currentUser.email });
+  if (sent) {
+    addSystemMessage(`Requesting Secure PQC connection with ${getDisplayName(peerEmail)}...`);
+  } else {
+    addSystemMessage("Could not send connection request — signaling disconnected.");
+  }
 }
 
 async function openPqcTextOffer(peerEmail) {
@@ -2222,6 +2709,13 @@ async function openPqcTextOffer(peerEmail) {
 async function requestAudioCall() {
   const peerEmail = $("peerEmailInput").value.trim();
   if (!peerEmail) return addSystemMessage("Enter or select a friend's Gmail address first.");
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    ErrorLogger.warn("SIGNAL", "Call clicked while signaling offline");
+    addSystemMessage("Signaling server offline — reconnecting now.");
+    showToast("Signaling reconnecting — please retry in a moment.");
+    connectSignaling();
+    return;
+  }
   await detectHardware();
   if (!hardwareState.hasMic) {
     addSystemMessage("Audio call unavailable: no microphone detected on this machine.");
@@ -2723,4 +3217,263 @@ $("confirmImportBtn").addEventListener("click", async () => {
   closeContactsModal();
   showToast(`Imported ${addedCount} contact${addedCount === 1 ? "" : "s"}!`);
   addSystemMessage(`Imported ${addedCount} contact${addedCount === 1 ? "" : "s"} into Secure Comm.`);
+});
+
+
+// --- Diagnostic Error Log Viewer, Copy & Consent-Gated Send to Developer ---
+function getDiagnosticContext() {
+  return {
+    mode: isStandaloneWindow ? "Standalone Window" : "Chrome Side Panel",
+    wsState: ws ? ["CONNECTING", "OPEN", "CLOSING", "CLOSED"][ws.readyState] : "null",
+    pcState: pc ? pc.connectionState : "none",
+    iceState: pc ? pc.iceConnectionState : "none",
+    sigState: pc ? pc.signalingState : "none",
+    sctpMaxMsg: pc?.sctp?.maxMessageSize ?? "unknown",
+    dcState: dataChannel ? dataChannel.readyState : "none",
+    dcBuffered: dataChannel ? dataChannel.bufferedAmount : "n/a",
+    cryptoSuite: CryptoLayer.getSuite() || "None"
+  };
+}
+
+function updateErrorIndicators() {
+  const total = ErrorLogger.getCount();
+  const errCount = ErrorLogger.getErrorCount();
+  const badgeBtn = $("errorBadgeBtn");
+  const badgeCnt = $("errorBadgeCount");
+  const menuBtn = $("menuErrorsBtn");
+  const modalCnt = $("errorModalCount");
+  const consentChk = $("errorConsentChk");
+
+  if (badgeBtn && badgeCnt) {
+    badgeCnt.textContent = String(errCount || total);
+    if (errCount > 0) badgeBtn.classList.remove("hidden");
+    else badgeBtn.classList.add("hidden");
+  }
+  if (menuBtn) {
+    menuBtn.textContent = total > 0 ? `Errors (${total})` : "Errors";
+  }
+  if (modalCnt) {
+    modalCnt.textContent = `${total} ${total === 1 ? "entry" : "entries"} (${errCount} error${errCount === 1 ? "" : "s"})`;
+  }
+  if (consentChk) {
+    consentChk.checked = ErrorLogger.getConsent().allowedToSend;
+  }
+  if (!$("errorsModal").classList.contains("hidden")) {
+    renderErrorLogList();
+  }
+}
+
+function renderErrorLogList() {
+  const list = $("errorLogList");
+  if (!list) return;
+  list.innerHTML = "";
+  const items = ErrorLogger.getEntries().slice().reverse(); // Newest first
+  if (items.length === 0) {
+    list.innerHTML = '<div class="status-text" style="font-size:11px;">No errors or warnings recorded.</div>';
+    return;
+  }
+  items.forEach(e => {
+    const card = document.createElement("div");
+    card.className = e.level === "WARN" ? "err-item warn" : "err-item";
+
+    const top = document.createElement("div");
+    top.className = "err-top";
+    const tag = document.createElement("span");
+    tag.className = "err-tag";
+    tag.textContent = `${e.level} • ${e.source}`;
+    const ts = document.createElement("span");
+    ts.textContent = new Date(e.ts).toLocaleString();
+    top.append(tag, ts);
+
+    const msg = document.createElement("div");
+    msg.className = "err-msg";
+    msg.textContent = e.message;
+
+    card.append(top, msg);
+    if (e.details) {
+      const det = document.createElement("div");
+      det.className = "err-detail";
+      det.textContent = e.details;
+      card.appendChild(det);
+    }
+    list.appendChild(card);
+  });
+}
+
+function openErrorsModal() {
+  $("errorConsentBanner").classList.add("hidden");
+  updateErrorIndicators();
+  renderErrorLogList();
+  $("errorsModal").classList.remove("hidden");
+}
+
+async function copyErrorReportToClipboard(reportText) {
+  try {
+    await navigator.clipboard.writeText(reportText);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function submitErrorReportToDeveloper() {
+  const report = ErrorLogger.formatReport(getDiagnosticContext());
+
+  // 1. Optional direct HTTPS webhook if configured in config.js
+  if (DEVELOPER_REPORT_ENDPOINT) {
+    try {
+      const res = await fetch(DEVELOPER_REPORT_ENDPOINT, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          version: EXTENSION_VERSION,
+          generatedAt: new Date().toISOString(),
+          report,
+          entries: ErrorLogger.getEntries()
+        })
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      showToast("Diagnostic error report sent to developer!");
+      addSystemMessage("Diagnostic error report submitted to developer.");
+      return;
+    } catch (err) {
+      showToast("Direct send failed — opening fallback issue report.");
+      ErrorLogger.warn("REPORT", "DEVELOPER_REPORT_ENDPOINT failed", err);
+    }
+  }
+
+  // 2. Optional mailto: if DEVELOPER_REPORT_EMAIL is configured in config.js
+  if (DEVELOPER_REPORT_EMAIL) {
+    const subj = encodeURIComponent(`Secure Comm v${EXTENSION_VERSION} Error Report (${ErrorLogger.getErrorCount()} errors)`);
+    const copied = await copyErrorReportToClipboard(report);
+    const bodyText = report.length <= 1500
+      ? report
+      : "The full diagnostic error report has been copied to your clipboard. Please paste it here before sending.";
+    chrome.tabs.create({ url: `mailto:${DEVELOPER_REPORT_EMAIL}?subject=${subj}&body=${encodeURIComponent(bodyText)}` });
+    showToast(copied ? "Report copied — paste into email if truncated." : "Opened email draft for developer.");
+    return;
+  }
+
+  // 3. Default: GitHub Issues on LiquidSkyLLC/p2pcomm
+  const title = encodeURIComponent(`[v${EXTENSION_VERSION}] Diagnostic Error Report (${ErrorLogger.getErrorCount()} errors)`);
+  const copied = await copyErrorReportToClipboard(report);
+  let issueUrl;
+  if (report.length <= 5500) {
+    issueUrl = `${GITHUB_ISSUES_NEW_URL}?title=${title}&body=${encodeURIComponent("```text\n" + report + "\n```")}`;
+    showToast("Opened pre-filled GitHub issue report!");
+  } else {
+    issueUrl = `${GITHUB_ISSUES_NEW_URL}?title=${title}&body=${encodeURIComponent("Diagnostic report was copied to clipboard (too long for URL). Paste below:\n\n```text\n(paste here)\n```")}`;
+    showToast(copied ? "Report copied! Paste into the GitHub issue page." : "Opened GitHub issue page — click Copy Errors to paste.");
+  }
+  chrome.tabs.create({ url: issueUrl });
+}
+
+function requestSendErrorsWithConsent() {
+  if (ErrorLogger.getConsent().allowedToSend) {
+    submitErrorReportToDeveloper();
+  } else {
+    $("sendConsentModal").classList.remove("hidden");
+  }
+}
+
+$("errorBadgeBtn").addEventListener("click", openErrorsModal);
+$("menuErrorsBtn").addEventListener("click", () => {
+  $("menuBar").classList.add("hidden");
+  openErrorsModal();
+});
+$("closeErrorsModalBtn").addEventListener("click", () => $("errorsModal").classList.add("hidden"));
+
+$("errorConsentChk").addEventListener("change", async (e) => {
+  const allowed = Boolean(e.target.checked);
+  await ErrorLogger.setConsent({ allowedToSend: allowed });
+  showToast(allowed ? "Sending error reports enabled." : "Sending error reports disabled.");
+});
+
+$("copyErrorsBtn").addEventListener("click", async () => {
+  const report = ErrorLogger.formatReport(getDiagnosticContext());
+  const ok = await copyErrorReportToClipboard(report);
+  if (ok) {
+    showToast("Error report copied to clipboard!");
+  } else {
+    prompt("Copy the diagnostic error report below:", report);
+  }
+});
+
+$("downloadErrorsBtn").addEventListener("click", () => {
+  const report = ErrorLogger.formatReport(getDiagnosticContext());
+  const blob = new Blob([report], { type: "text/plain;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `secure-comm-errors-v${EXTENSION_VERSION}.txt`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+  showToast(`Saved secure-comm-errors-v${EXTENSION_VERSION}.txt`);
+});
+
+$("clearErrorsBtn").addEventListener("click", () => {
+  ErrorLogger.clear();
+  chrome.runtime.sendMessage({ type: "CLEAR_BG_ERRORS" }).catch?.(() => {});
+  renderErrorLogList();
+  updateErrorIndicators();
+  showToast("Error log cleared.");
+});
+
+$("sendErrorsBtn").addEventListener("click", requestSendErrorsWithConsent);
+
+// Consent modal buttons
+$("cancelSendConsentBtn").addEventListener("click", async () => {
+  $("sendConsentModal").classList.add("hidden");
+  await ErrorLogger.setConsent({ allowedToSend: false, promptDismissed: true });
+  showToast("Error log was NOT sent.");
+});
+
+$("confirmSendConsentBtn").addEventListener("click", async () => {
+  $("sendConsentModal").classList.add("hidden");
+  await ErrorLogger.setConsent({ allowedToSend: true, promptDismissed: true });
+  $("errorConsentChk").checked = true;
+  await submitErrorReportToDeveloper();
+});
+
+// Inline Error Consent Banner buttons
+$("errBannerViewBtn").addEventListener("click", openErrorsModal);
+$("errBannerDismissBtn").addEventListener("click", async () => {
+  errorBannerDismissedThisSession = true;
+  $("errorConsentBanner").classList.add("hidden");
+  await ErrorLogger.setConsent({ promptDismissed: true });
+});
+$("errBannerSendBtn").addEventListener("click", async () => {
+  $("errorConsentBanner").classList.add("hidden");
+  await ErrorLogger.setConsent({ allowedToSend: true, promptDismissed: true });
+  await submitErrorReportToDeveloper();
+});
+
+ErrorLogger.onChange(() => updateErrorIndicators());
+ErrorLogger.onNewError((entry, consent) => {
+  updateErrorIndicators();
+  // Ask the user once if they allow sending diagnostic errors to the developer (never auto-send!)
+  if (!consent.allowedToSend && !consent.promptDismissed && !errorBannerDismissedThisSession) {
+    $("errorConsentText").textContent =
+      `Error logged (${entry.source}): "${entry.message.slice(0, 72)}". Do you allow sending error logs to the developer?`;
+    $("errorConsentBanner").classList.remove("hidden");
+  }
+});
+
+updateErrorIndicators();
+
+
+// --- Executable File Open Confirmation Dialog ---
+$("cancelOpenFileBtn").addEventListener("click", () => {
+  pendingOpenConfirm = null;
+  $("openFileConfirmModal").classList.add("hidden");
+});
+
+$("confirmOpenFileBtn").addEventListener("click", () => {
+  const target = pendingOpenConfirm;
+  pendingOpenConfirm = null;
+  $("openFileConfirmModal").classList.add("hidden");
+  if (target) {
+    // Runs synchronously inside click gesture so chrome.downloads.open() is permitted
+    invokeChromeDownloadsOpen(target.downloadId, target.fileName);
+  }
 });

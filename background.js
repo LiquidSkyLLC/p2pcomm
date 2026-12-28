@@ -4,6 +4,39 @@ chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => 
 
 let standaloneWindowId = null;
 
+// --- Background Service Worker Error Collector ---
+const BG_MAX_ERRORS = 50;
+let bgErrors = [];
+
+function redactBgText(input) {
+  return String(input ?? "")
+    .replace(/ya29\.[A-Za-z0-9_\-\.]+/g, "[REDACTED_OAUTH_TOKEN]")
+    .replace(/Bearer\s+[A-Za-z0-9_\-\.=]+/gi, "Bearer [REDACTED_TOKEN]")
+    .slice(0, 1500);
+}
+
+function recordBgError(source, message, details = "") {
+  const entry = {
+    id: crypto.randomUUID(),
+    ts: new Date().toISOString(),
+    level: "ERROR",
+    source,
+    message: redactBgText(message),
+    details: redactBgText(details instanceof Error ? `${details.name}: ${details.message}\n${details.stack || ""}` : details)
+  };
+  bgErrors.push(entry);
+  if (bgErrors.length > BG_MAX_ERRORS) bgErrors = bgErrors.slice(-BG_MAX_ERRORS);
+  chrome.runtime.sendMessage({ type: "BG_ERROR_LOG", entry }).catch(() => {});
+}
+
+self.addEventListener("error", (e) => {
+  recordBgError("BG_RUNTIME", e.message || "Service worker error", e.error || `${e.filename}:${e.lineno}`);
+});
+self.addEventListener("unhandledrejection", (e) => {
+  recordBgError("BG_PROMISE", e.reason?.message || String(e.reason || "Unhandled SW rejection"), e.reason);
+});
+
+
 // Track standalone window moves/resizes and persist bounds (encrypted via message or ignored when standalone handles it)
 if (chrome.windows && chrome.windows.onBoundsChanged) {
   chrome.windows.onBoundsChanged.addListener((win) => {
@@ -389,6 +422,17 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     driveDeleteFile(msg.fileId, Boolean(msg.interactive))
       .then(() => sendResponse({ ok: true }))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (msg.type === "GET_BG_ERRORS") {
+    sendResponse({ ok: true, errors: bgErrors.slice() });
+    return true;
+  }
+
+  if (msg.type === "CLEAR_BG_ERRORS") {
+    bgErrors = [];
+    sendResponse({ ok: true });
     return true;
   }
 

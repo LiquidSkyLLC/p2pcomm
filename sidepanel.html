@@ -675,6 +675,61 @@
       color: var(--muted);
       flex-shrink: 0;
     }
+
+    .file-item-row {
+      align-items: center;
+      border-radius: 6px;
+      padding: 3px 5px;
+      transition: background 0.12s, border-color 0.12s;
+      border: 1px solid transparent;
+    }
+    .file-item-row.saved-openable {
+      cursor: pointer;
+      user-select: none;
+      background: rgba(34, 197, 94, 0.10);
+      border-color: rgba(34, 197, 94, 0.32);
+    }
+    .file-item-row.saved-openable:hover {
+      background: rgba(34, 197, 94, 0.22);
+      border-color: var(--success);
+    }
+    .file-item-row.saved-fs {
+      cursor: pointer;
+      user-select: none;
+      background: rgba(59, 130, 246, 0.08);
+      border-color: rgba(59, 130, 246, 0.28);
+    }
+    .file-item-meta {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    .file-open-hint {
+      font-size: 9px;
+      font-weight: 700;
+      color: #86efac;
+      background: rgba(34, 197, 94, 0.16);
+      border: 1px solid rgba(34, 197, 94, 0.35);
+      border-radius: 8px;
+      padding: 1px 5px;
+      line-height: 1.2;
+      white-space: nowrap;
+    }
+    .file-folder-btn {
+      background: none;
+      border: none;
+      color: var(--muted);
+      font-size: 11px;
+      padding: 0 2px;
+      cursor: pointer;
+      line-height: 1;
+    }
+    .file-folder-btn:hover {
+      color: var(--text);
+      background: none;
+    }
+
     .file-progress-track {
       width: 100%;
       height: 5px;
@@ -730,6 +785,115 @@
       border-color: var(--accent);
     }
 
+
+    .err-badge-btn {
+      background: rgba(239, 68, 68, 0.18);
+      border: 1px solid rgba(239, 68, 68, 0.65);
+      color: #fca5a5;
+      padding: 4px 7px;
+      font-size: 11px;
+      font-weight: 700;
+      border-radius: 6px;
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      white-space: nowrap;
+    }
+    .err-badge-btn:hover { background: rgba(239, 68, 68, 0.32); color: #fff; }
+
+    #errorConsentBanner {
+      background: rgba(127, 29, 29, 0.35);
+      border-bottom: 1px solid rgba(239, 68, 68, 0.55);
+      padding: 7px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 11px;
+      color: #fecaca;
+      flex-shrink: 0;
+    }
+
+    .err-modal-card {
+      max-width: 420px;
+      max-height: 86vh;
+    }
+    .err-consent-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--text);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      padding: 8px 10px;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    .err-consent-row input[type="checkbox"] {
+      width: auto;
+      margin: 0;
+      accent-color: var(--success);
+      cursor: pointer;
+    }
+    #errorLogList {
+      overflow-y: auto;
+      max-height: 44vh;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      background: #0c0f16;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px;
+    }
+    .err-item {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--danger);
+      border-radius: 6px;
+      padding: 7px 9px;
+      font-size: 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      word-break: break-word;
+    }
+    .err-item.warn {
+      border-left-color: #eab308;
+    }
+    .err-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      font-size: 10px;
+      color: var(--muted);
+    }
+    .err-tag {
+      font-weight: 700;
+      color: #fca5a5;
+    }
+    .err-item.warn .err-tag {
+      color: #fde047;
+    }
+    .err-msg {
+      color: var(--text);
+      font-weight: 600;
+      line-height: 1.35;
+    }
+    .err-detail {
+      color: var(--muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10px;
+      white-space: pre-wrap;
+      line-height: 1.3;
+      max-height: 110px;
+      overflow-y: auto;
+      background: #0f1117;
+      padding: 5px;
+      border-radius: 4px;
+    }
+
     /* Standalone Movable / Resizable Window Mode */
     body.standalone-mode {
       min-width: 320px;
@@ -753,9 +917,10 @@
     <div class="menu-toggle-bar">
       <div class="brand-title">
         <span>Secure Comm</span>
-        <span class="ver-pill" id="topVersion">v2.7.8</span>
+        <span class="ver-pill" id="topVersion">v2.7.10</span>
       </div>
       <div class="row">
+        <button id="errorBadgeBtn" class="err-badge-btn hidden" title="View captured diagnostic errors">&#9888; <span id="errorBadgeCount">0</span></button>
         <button id="popOutBtn" class="secondary icon-btn" title="Pop out as movable &amp; resizable standalone window">&#8599; Pop Out</button>
         <button id="menuToggleBtn" class="secondary icon-btn" title="Toggle Menu">&#9776; Menu</button>
       </div>
@@ -764,6 +929,7 @@
       <button id="menuAboutBtn" class="menu-item-btn">About</button>
       <button id="menuVaultBtn" class="menu-item-btn">&#128274; Vault</button>
       <button id="menuUpdatesBtn" class="menu-item-btn">Updates</button>
+      <button id="menuErrorsBtn" class="menu-item-btn">Errors</button>
       <button id="menuShareBtn" class="menu-item-btn">Share Extension</button>
       <button id="menuQuitBtn" class="menu-item-btn quit-btn">Quit</button>
     </div>
@@ -830,6 +996,16 @@
 
     <!-- 3-Line Scrollable Signaling Messages Area -->
     <div id="signalLog" title="Signaling &amp; Status Log"></div>
+
+    <!-- Error Consent Prompt Banner (only shown when a new error occurs and user hasn't decided yet) -->
+    <div id="errorConsentBanner" class="hidden">
+      <div id="errorConsentText">An error was logged. Allow sending diagnostic errors to the developer?</div>
+      <div class="row" style="justify-content: flex-end; gap: 5px;">
+        <button id="errBannerViewBtn" class="secondary icon-btn">View</button>
+        <button id="errBannerDismissBtn" class="secondary icon-btn">Not Now</button>
+        <button id="errBannerSendBtn" class="success icon-btn">Allow &amp; Send</button>
+      </div>
+    </div>
 
     <div id="consentBanner" class="hidden">
       <span id="consentText"></span>
@@ -950,7 +1126,7 @@
     <div class="modal-card" style="text-align: center;">
       <h3>About</h3>
       <p style="font-size: 14px; color: var(--text); font-weight: 600;">Secure Comm by LiquidSky LLC</p>
-      <p id="aboutVersionText">Version 2.7.8</p>
+      <p id="aboutVersionText">Version 2.7.10</p>
       <button id="closeAboutModalBtn" class="secondary">Close</button>
     </div>
   </div>
@@ -991,6 +1167,58 @@
           <button id="closeContactsModalBtn" class="secondary icon-btn">Cancel</button>
           <button id="confirmImportBtn" class="success icon-btn" disabled>Import Selected (0)</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Diagnostic Error Log Modal -->
+  <div id="errorsModal" class="modal-overlay hidden">
+    <div class="modal-card err-modal-card">
+      <div class="history-header">
+        <h3>&#9888; Diagnostic Error Log</h3>
+        <span id="errorModalCount" class="log-sub">0 entries</span>
+      </div>
+      <p style="font-size:11px;">All runtime, WebRTC, signaling, file transfer, encryption, and Vault errors are collected here (encrypted locally). Chat messages, files, keys, and OAuth tokens are excluded/redacted.</p>
+      <label class="err-consent-row">
+        <input type="checkbox" id="errorConsentChk" />
+        <span>Allow sending diagnostic error reports to the developer</span>
+      </label>
+      <div id="errorLogList"></div>
+      <div class="row" style="flex-wrap:wrap; gap:6px; justify-content:space-between;">
+        <div class="row" style="gap:5px;">
+          <button id="copyErrorsBtn" class="secondary icon-btn">Copy Errors</button>
+          <button id="downloadErrorsBtn" class="secondary icon-btn">Download .txt</button>
+        </div>
+        <div class="row" style="gap:5px;">
+          <button id="clearErrorsBtn" class="danger icon-btn">Clear</button>
+          <button id="sendErrorsBtn" class="success icon-btn">Send to Developer</button>
+        </div>
+      </div>
+      <button id="closeErrorsModalBtn" class="secondary">Close</button>
+    </div>
+  </div>
+
+  <!-- Explicit Developer Error Send Consent Dialog -->
+  <div id="sendConsentModal" class="modal-overlay hidden">
+    <div class="modal-card">
+      <h3>Send Diagnostic Errors to Developer?</h3>
+      <p>Do you allow Secure Comm to send the redacted error log below to the developer (<strong>LiquidSky LLC</strong>) to help diagnose and fix issues?</p>
+      <p style="font-size:11px;">Included: extension version, browser/OS info, WebRTC/signaling state, and redacted error messages/stack traces. <strong>Excluded:</strong> messages, contacts, file contents, encryption keys, and OAuth tokens.</p>
+      <div class="row" style="justify-content:flex-end; gap:6px;">
+        <button id="cancelSendConsentBtn" class="secondary icon-btn">Don't Allow</button>
+        <button id="confirmSendConsentBtn" class="success icon-btn">Allow &amp; Send</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Confirm Opening Potentially Executable Received File -->
+  <div id="openFileConfirmModal" class="modal-overlay hidden">
+    <div class="modal-card">
+      <h3>&#9888; Open Executable File?</h3>
+      <p id="openFileConfirmText">This file type can run code on your computer. Only open it if you trust the sender and expected this file.</p>
+      <div class="row" style="justify-content:flex-end; gap:6px;">
+        <button id="cancelOpenFileBtn" class="secondary icon-btn">Cancel</button>
+        <button id="confirmOpenFileBtn" class="danger icon-btn">Open Anyway</button>
       </div>
     </div>
   </div>
