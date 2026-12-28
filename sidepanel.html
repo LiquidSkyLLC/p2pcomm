@@ -1135,6 +1135,35 @@
       }
     }
 
+
+    /* Missed Call / Connection Notice Card */
+    .missed-card {
+      background: rgba(239, 68, 68, 0.12);
+      border: 1px solid rgba(239, 68, 68, 0.55);
+      border-left: 4px solid #ef4444;
+      border-radius: 10px;
+      padding: 8px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      min-width: 210px;
+      max-width: 290px;
+    }
+    .missed-card-title {
+      font-size: 11px;
+      font-weight: 700;
+      color: #fca5a5;
+    }
+    .missed-card-meta {
+      font-size: 11px;
+      color: #f3f4f6;
+      line-height: 1.35;
+    }
+    .missed-card-time {
+      font-size: 10px;
+      color: var(--muted);
+    }
+
     /* Standalone Movable / Resizable Window Mode */
     body.standalone-mode {
       min-width: 320px;
@@ -1158,7 +1187,7 @@
     <div class="menu-toggle-bar">
       <div class="brand-title">
         <span>Secure Comm</span>
-        <span class="ver-pill" id="topVersion">v2.7.18</span>
+        <span class="ver-pill" id="topVersion">v2.7.19</span>
       </div>
       <div class="row">
         <button id="errorBadgeBtn" class="err-badge-btn hidden" title="View captured diagnostic errors">&#9888; <span id="errorBadgeCount">0</span></button>
@@ -1369,7 +1398,7 @@
     <div class="modal-card" style="text-align: center;">
       <h3>About</h3>
       <p style="font-size: 14px; color: var(--text); font-weight: 600;">Secure Comm by LiquidSky LLC</p>
-      <p id="aboutVersionText">Version 2.7.18</p>
+      <p id="aboutVersionText">Version 2.7.19</p>
       <button id="closeAboutModalBtn" class="secondary">Close</button>
     </div>
   </div>

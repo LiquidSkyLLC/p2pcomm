@@ -33,7 +33,10 @@ let wsKeepaliveTimer = null;
 let wsConsecutiveDrops = 0;
 const WS_KEEPALIVE_INTERVAL_MS = 25000;
 const PRESENCE_TIMEOUT_MS = 2500;
-const RELAY_POLL_INTERVAL_MS = 60000; // Check every 1 minute if offline peer is connected
+const REQUEST_TIMEOUT_MS = 10000; // 10-second timeout for connect/call requests
+const RELAY_POLL_INTERVAL_MS = 60000;
+let pendingOutgoingRequest = null; // { peerEmail, reqType, sentAt, timer }
+let incomingConsentTimer = null; // Check every 1 minute if offline peer is connected
 const RELAY_MAX_VOICE_SEC = 120;
 const pendingPresenceProbes = new Map(); // probeId -> { peerEmail, resolve, timer }
 let pendingRelayMessages = []; // Encrypted-at-rest array of outgoing pending relay messages
@@ -2511,6 +2514,7 @@ function startP2pWatchdog() {
 async function terminateAllConnections(notifyPeer = true, immediateClose = false) {
   stopP2pWatchdog();
   clearPendingTransfers();
+  clearOutgoingRequestTimer();
 
   const oldPc = pc;
   const oldDc = dataChannel;
@@ -2722,6 +2726,8 @@ function closeSignalingSocket() {
   stopWsKeepalive();
   stopSoftPingPoller();
   stopRelayPoller();
+  clearOutgoingRequestTimer();
+  clearIncomingConsentTimer();
   if (wsReconnectTimer) {
     clearTimeout(wsReconnectTimer);
     wsReconnectTimer = null;
@@ -3053,6 +3059,7 @@ function setupDataChannel(dc, modeLabel = "Chat") {
         const INBAND_CALL_KINDS = new Set([
           "call-request",
           "call-response",
+          "request-timeout",
           "video-request",
           "video-response",
           "call-end",
@@ -3483,10 +3490,12 @@ async function requestPqcConnection() {
     return;
   }
   activePeerEmail = peerEmail;
-  const sent = sendSignal({ type: "connect-request", to: peerEmail, from: currentUser.email });
+  const sentAt = new Date().toISOString();
+  const sent = sendSignal({ type: "connect-request", to: peerEmail, from: currentUser.email, sentAt });
   if (sent) {
-    addSystemMessage(`${getDisplayName(peerEmail)} is connected — waiting for them to accept...`);
-    showToast(`${getDisplayName(peerEmail)} is online — waiting to accept.`);
+    startOutgoingRequestTimer(peerEmail, "connect", sentAt, false);
+    addSystemMessage(`${getDisplayName(peerEmail)} is connected — waiting up to 10s for them to accept...`);
+    showToast(`${getDisplayName(peerEmail)} is online — waiting to accept (10s).`);
   } else {
     addSystemMessage("Could not send connection request — signaling disconnected.");
   }
@@ -3538,13 +3547,16 @@ async function requestAudioCall() {
 
   if (hasActiveP2p) {
     activePeerEmail = peerEmail;
-    addSystemMessage(`${getDisplayName(peerEmail)} is connected — waiting for them to accept the call...`);
-    showToast(`${getDisplayName(peerEmail)} is connected — waiting to accept call.`);
+    const sentAt = new Date().toISOString();
+    startOutgoingRequestTimer(peerEmail, "call", sentAt, true);
+    addSystemMessage(`${getDisplayName(peerEmail)} is connected — waiting up to 10s for them to accept the call...`);
+    showToast(`${getDisplayName(peerEmail)} is connected — waiting to accept call (10s).`);
     await sendCallControl({
       type: "call-request",
       to: peerEmail,
       from: currentUser.email,
-      hasActiveP2p: true
+      hasActiveP2p: true,
+      sentAt
     });
     return;
   }
@@ -3553,13 +3565,16 @@ async function requestAudioCall() {
   const online = await checkPeerOnline(peerEmail);
   if (online) {
     activePeerEmail = peerEmail;
-    addSystemMessage(`${getDisplayName(peerEmail)} is connected — waiting for them to accept the call...`);
-    showToast(`${getDisplayName(peerEmail)} is connected — waiting to accept call.`);
+    const sentAt = new Date().toISOString();
+    startOutgoingRequestTimer(peerEmail, "call", sentAt, false);
+    addSystemMessage(`${getDisplayName(peerEmail)} is connected — waiting up to 10s for them to accept the call...`);
+    showToast(`${getDisplayName(peerEmail)} is connected — waiting to accept call (10s).`);
     await sendCallControl({
       type: "call-request",
       to: peerEmail,
       from: currentUser.email,
-      hasActiveP2p: false
+      hasActiveP2p: false,
+      sentAt
     });
   } else {
     addSystemMessage(`${getDisplayName(peerEmail)} is not connected right now.`);
@@ -3668,7 +3683,9 @@ async function startVideoUpgradeAsOfferer(peerHasCam = true, peerNeedsVideoNegot
 
 // --- Consent Prompts ---
 function showConsentPrompt(type, from, extra = {}) {
-  pendingConsent = { type, from, ...extra };
+  clearIncomingConsentTimer();
+  const sentAt = extra.sentAt || new Date().toISOString();
+  pendingConsent = { type, from, ...extra, sentAt };
   const label = getDisplayName(from);
   if (type === "connect") {
     $("consentText").textContent = `${label} is trying to connect with you via Secure Post Quantum Encryption connection.`;
@@ -3685,10 +3702,21 @@ function showConsentPrompt(type, from, extra = {}) {
       `[${extra.relayId}] ${kindLabel} from ${label}${tsLabel ? ` (created ${tsLabel})` : ""}. Accept this Relay message?`;
   }
   $("consentBanner").classList.remove("hidden");
+
+  // Auto-expire connect/audio Allow/Deny prompt after 10 seconds and log missed call
+  if (type === "connect" || type === "audio") {
+    incomingConsentTimer = setTimeout(() => {
+      incomingConsentTimer = null;
+      if (pendingConsent && pendingConsent.type === type && pendingConsent.from === from) {
+        dismissMissedIncomingConsent(from, type === "audio" ? "call" : "connect", sentAt);
+      }
+    }, REQUEST_TIMEOUT_MS);
+  }
 }
 
 $("consentAllowBtn").addEventListener("click", async () => {
   if (!pendingConsent) return;
+  clearIncomingConsentTimer();
   const pendingConsentSaved = pendingConsent;
   const { type, from, hasActiveP2p } = pendingConsent;
   pendingConsent = null;
@@ -3798,6 +3826,7 @@ $("consentAllowBtn").addEventListener("click", async () => {
 
 $("consentDenyBtn").addEventListener("click", () => {
   if (!pendingConsent) return;
+  clearIncomingConsentTimer();
   const denied = pendingConsent;
   const { type, from } = denied;
   pendingConsent = null;
@@ -3859,6 +3888,9 @@ async function handleSignal(msg) {
   } else if (msg.type === "call-end") {
     // Ends Audio/Video call ONLY — keeps pc, dataChannel, crypto, chat, and files LIVE!
     await endActiveCallMedia(false);
+  } else if (msg.type === "request-timeout") {
+    dismissMissedIncomingConsent(msg.from, msg.reqType || "call", msg.sentAt || new Date().toISOString());
+    return;
   } else if (msg.type === "connect-request") {
     if (isDndActive()) {
       sendSignal({
@@ -3872,8 +3904,9 @@ async function handleSignal(msg) {
       addSystemMessage(`Blocked connection request from ${getDisplayName(msg.from)} (DND active).`);
       return;
     }
-    showConsentPrompt("connect", msg.from);
+    showConsentPrompt("connect", msg.from, { sentAt: msg.sentAt });
   } else if (msg.type === "connect-response") {
+    clearOutgoingRequestTimer();
     if (msg.accepted) {
       addSystemMessage(`${getDisplayName(msg.from)} approved the Secure PQC connection.`);
       await openPqcTextOffer(msg.from);
@@ -3907,8 +3940,9 @@ async function handleSignal(msg) {
       });
       return;
     }
-    showConsentPrompt("audio", msg.from, { hasActiveP2p: Boolean(msg.hasActiveP2p || msg.viaDc) });
+    showConsentPrompt("audio", msg.from, { hasActiveP2p: Boolean(msg.hasActiveP2p || msg.viaDc), sentAt: msg.sentAt });
   } else if (msg.type === "call-response") {
+    clearOutgoingRequestTimer();
     if (msg.accepted) {
       addSystemMessage(`${getDisplayName(msg.from)} accepted the audio call.`);
       await startAudioOffer(msg.from, msg.needsAudioNegotiation !== false);
@@ -5121,7 +5155,9 @@ function openRelayComposerModal(peerEmail, opts = {}) {
   $("relayVoicePreview").classList.add("hidden");
   $("relayVoicePreview").src = "";
   $("relayComposerError").classList.add("hidden");
-  $("relayComposerSubtitle").textContent = opts.dnd
+  $("relayComposerSubtitle").textContent = opts.missed
+    ? `${getDisplayName(peerEmail)} did not answer within 10 seconds (may be away from their desk). Send a Voice or Text Relay message — they will be prompted to accept it.`
+    : opts.dnd
     ? `${getDisplayName(peerEmail)} is currently in Do Not Disturb (DND) mode. Queue a Voicemail or Text message — it will wait and deliver once DND is turned off and they accept.`
     : `${getDisplayName(peerEmail)} is not connected right now. Create a Text or Voice message (voicemail) — Secure Comm will check every 1 minute and deliver it once they log in and accept.`;
   setRelayComposerTab("text");
@@ -5219,9 +5255,13 @@ $("queueRelaySendBtn").addEventListener("click", async () => {
       statusText: `Pending — checking every 1 min for ${getDisplayName(item.to)}...`
     });
     startRelayPoller();
-    addSystemMessage(`Text Relay [${relayId}] queued for ${getDisplayName(item.to)} (checking every 1 min).`);
+    addSystemMessage(`Text Relay [${relayId}] queued for ${getDisplayName(item.to)}.`);
     closeRelayComposerModal();
     showToast(`Relay [${relayId}] queued!`);
+    const pInfo = onlineContacts.get(item.to.toLowerCase());
+    if (pInfo && pInfo.online && !pInfo.dnd && Date.now() - pInfo.ts < PRESENCE_STALE_MS) {
+      offerPendingRelayForRecipient(item.to).catch(() => {});
+    }
   } else {
     if (relayMediaRecorder && relayMediaRecorder.state === "recording") {
       errEl.textContent = "Click Stop before queueing your voice message.";
@@ -5255,9 +5295,13 @@ $("queueRelaySendBtn").addEventListener("click", async () => {
       statusText: `Pending — checking every 1 min for ${getDisplayName(item.to)}...`
     });
     startRelayPoller();
-    addSystemMessage(`Voice Relay [${relayId}] queued for ${getDisplayName(item.to)} (checking every 1 min).`);
+    addSystemMessage(`Voice Relay [${relayId}] queued for ${getDisplayName(item.to)}.`);
     closeRelayComposerModal();
     showToast(`Voice Relay [${relayId}] queued!`);
+    const pInfo = onlineContacts.get(item.to.toLowerCase());
+    if (pInfo && pInfo.online && !pInfo.dnd && Date.now() - pInfo.ts < PRESENCE_STALE_MS) {
+      offerPendingRelayForRecipient(item.to).catch(() => {});
+    }
   }
 });
 
@@ -5328,3 +5372,93 @@ $("dndBtn").addEventListener("click", () => {
     enableDndUntil(Date.now() + DND_DURATION_MS, false);
   }
 });
+
+
+// --- 10-Second Connection/Call Request Timeout & Missed Call Notice ---
+function clearOutgoingRequestTimer() {
+  if (pendingOutgoingRequest && pendingOutgoingRequest.timer) {
+    clearTimeout(pendingOutgoingRequest.timer);
+  }
+  pendingOutgoingRequest = null;
+}
+
+function clearIncomingConsentTimer() {
+  if (incomingConsentTimer) {
+    clearTimeout(incomingConsentTimer);
+    incomingConsentTimer = null;
+  }
+}
+
+function startOutgoingRequestTimer(peerEmail, reqType, sentAt, viaDc = false) {
+  clearOutgoingRequestTimer();
+  const timer = setTimeout(async () => {
+    const req = pendingOutgoingRequest;
+    pendingOutgoingRequest = null;
+    if (!req) return;
+    const payload = {
+      type: "request-timeout",
+      to: req.peerEmail,
+      from: currentUser?.email,
+      reqType: req.reqType,
+      sentAt: req.sentAt
+    };
+    if (viaDc) {
+      await sendCallControl(payload);
+    } else {
+      sendSignal(payload);
+    }
+    const label = getDisplayName(req.peerEmail);
+    addSystemMessage(`${label} did not respond within 10s — prompting for Voice/Text Relay.`);
+    showToast(`${label} did not answer — leave a Voice or Text Relay message.`, 4000);
+    openRelayComposerModal(req.peerEmail, { missed: true, reqType: req.reqType });
+  }, REQUEST_TIMEOUT_MS);
+
+  pendingOutgoingRequest = { peerEmail, reqType, sentAt, timer };
+}
+
+function renderMissedCallCard(fromEmail, reqType, sentAt) {
+  const wrap = document.createElement("div");
+  wrap.className = "msg-wrap peer";
+
+  const card = document.createElement("div");
+  card.className = "missed-card";
+
+  const title = document.createElement("div");
+  title.className = "missed-card-title";
+  title.textContent = reqType === "connect" ? "📵 Missed Connection Request" : "📵 Missed Call";
+
+  const meta = document.createElement("div");
+  meta.className = "missed-card-meta";
+  const display = getDisplayName(fromEmail);
+  meta.textContent = display.toLowerCase() !== fromEmail.toLowerCase()
+    ? `From: ${display} (${fromEmail})`
+    : `From: ${fromEmail}`;
+
+  const timeEl = document.createElement("div");
+  timeEl.className = "missed-card-time";
+  timeEl.textContent = `Date/Time: ${formatDateTime(new Date(sentAt || Date.now()))}`;
+
+  card.append(title, meta, timeEl);
+  wrap.appendChild(card);
+  $("chatLog").appendChild(wrap);
+  $("chatLog").scrollTop = $("chatLog").scrollHeight;
+}
+
+function dismissMissedIncomingConsent(fromEmail, reqType, sentAt) {
+  clearIncomingConsentTimer();
+  const isMatchingConsent =
+    pendingConsent &&
+    (pendingConsent.type === "connect" || pendingConsent.type === "audio") &&
+    String(pendingConsent.from || "").toLowerCase() === String(fromEmail || "").toLowerCase();
+
+  if (!isMatchingConsent) return;
+
+  pendingConsent = null;
+  $("consentBanner").classList.add("hidden");
+
+  const tsStr = formatDateTime(new Date(sentAt || Date.now()));
+  const kindText = reqType === "connect" ? "connection request" : "call";
+  renderMissedCallCard(fromEmail, reqType, sentAt);
+  addSystemMessage(`Missed ${kindText} from ${getDisplayName(fromEmail)} on ${tsStr}.`);
+  showToast(`Missed ${kindText} from ${getDisplayName(fromEmail)}`, 4000);
+}
