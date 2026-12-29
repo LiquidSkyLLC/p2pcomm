@@ -92,7 +92,7 @@ async function getFileCipherKeyForHeader(headerByte) {
   if (headerByte === 0x01 && sessionAesKey) {
     return sessionAesKey;
   }
-  throw new Error(`No compatible key available for cipher header 0x${Number(headerByte).toString(16)}`);
+  throw new Error(`No compatible key available for cipher header 0x${Number(headerByte).toString(16)} (negotiated=${negotiatedFileCipher}, fp=${sessionFingerprint || "none"})`);
 }
 
 async function benchmarkFileCiphers() {

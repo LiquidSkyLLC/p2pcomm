@@ -2567,15 +2567,36 @@ async function handleIncomingFileOffer(msg) {
   showToast(`${getDisplayName(sender)} wants to send ${safeFiles.length} encrypted file(s).`, 4000);
 }
 
+let decryptErrSuppressedCount = 0;
+let lastDecryptErrLogTs = 0;
+
 async function handleIncomingBinaryFrame(arrayBuffer) {
+  const frameEpoch = dcEpoch;
   let plainEnv;
   try {
     plainEnv = await CryptoLayer.decryptFileChunk(arrayBuffer, "SC-FILE-CHUNK-V1");
   } catch (err) {
-    ErrorLogger.capture("CRYPTO", "Failed to decrypt incoming file chunk", {
-      error: err?.message || String(err),
-      byteLength: arrayBuffer?.byteLength
-    });
+    const now = Date.now();
+    const hdrByte = arrayBuffer && arrayBuffer.byteLength > 0
+      ? new Uint8Array(arrayBuffer instanceof ArrayBuffer ? arrayBuffer : arrayBuffer.buffer, 0, 1)[0]
+      : null;
+    if (now - lastDecryptErrLogTs > 5000) {
+      const suppressed = decryptErrSuppressedCount;
+      decryptErrSuppressedCount = 0;
+      lastDecryptErrLogTs = now;
+      ErrorLogger.capture("CRYPTO", "Failed to decrypt incoming file chunk", {
+        error: err?.name || err?.message || String(err),
+        message: err?.message || "",
+        byteLength: arrayBuffer?.byteLength,
+        headerByte: hdrByte !== null ? `0x${hdrByte.toString(16)}` : null,
+        negotiatedCipher: CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : null,
+        fingerprint: CryptoLayer.getFingerprint ? CryptoLayer.getFingerprint() : null,
+        dcEpoch: frameEpoch,
+        suppressedSinceLastLog: suppressed
+      });
+    } else {
+      decryptErrSuppressedCount++;
+    }
     return;
   }
   if (plainEnv.length < 4) {
