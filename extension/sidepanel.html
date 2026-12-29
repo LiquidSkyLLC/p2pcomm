@@ -78,6 +78,18 @@
       cursor: pointer;
     }
     .menu-item-btn:hover { background: #2c3344; border-color: var(--accent); }
+    .menu-item-btn.update-available,
+    #menuToggleBtn.update-available {
+      background: rgba(239, 68, 68, 0.28);
+      border-color: #ef4444;
+      color: #fecaca;
+      font-weight: 700;
+      animation: updateBlink 1.1s infinite ease-in-out;
+    }
+    @keyframes updateBlink {
+      0%, 100% { background: rgba(239, 68, 68, 0.42); box-shadow: 0 0 10px rgba(239, 68, 68, 0.9); color: #ffffff; }
+      50% { background: rgba(239, 68, 68, 0.12); box-shadow: 0 0 2px rgba(239, 68, 68, 0.25); color: #fca5a5; }
+    }
     .menu-item-btn.quit-btn { color: #fca5a5; border-color: rgba(239, 68, 68, 0.4); }
     .menu-item-btn.quit-btn:hover { background: var(--danger); color: #fff; border-color: var(--danger); }
 
@@ -1388,7 +1400,7 @@
     <div class="menu-toggle-bar">
       <div class="brand-title">
         <span>Secure Comm</span>
-        <span class="ver-pill" id="topVersion">v2.7.29</span>
+        <span class="ver-pill" id="topVersion">v2.7.30</span>
       </div>
       <div id="borderAccountInfo" class="border-account hidden" title="Signed-in account">
         <span id="connDot" class="dot"></span>
@@ -1632,7 +1644,7 @@
     <div class="modal-card" style="text-align: center;">
       <h3>About</h3>
       <p style="font-size: 14px; color: var(--text); font-weight: 600;">Secure Comm by LiquidSky LLC</p>
-      <p id="aboutVersionText">Version 2.7.29</p>
+      <p id="aboutVersionText">Version 2.7.30</p>
       <button id="closeAboutModalBtn" class="secondary">Close</button>
     </div>
   </div>

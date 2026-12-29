@@ -365,13 +365,16 @@ function showToast(msg, duration = 2600) {
 function addSystemMessage(text) {
   const log = $("signalLog");
   if (!log) return;
+  const wasNearBottom = (log.scrollHeight - log.scrollTop - log.clientHeight) <= 28;
   const line = document.createElement("div");
   line.className = "sig-line";
-  const ts = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  const ts = formatDateTime(new Date());
   line.textContent = `[${ts}] ${text}`;
   line.title = line.textContent;
   log.appendChild(line);
-  log.scrollTop = log.scrollHeight;
+  if (wasNearBottom) {
+    log.scrollTop = log.scrollHeight;
+  }
   recordTranscriptEvent(text);
 }
 
@@ -390,6 +393,43 @@ $("menuAboutBtn").addEventListener("click", () => {
   $("aboutModal").classList.remove("hidden");
 });
 $("closeAboutModalBtn").addEventListener("click", () => $("aboutModal").classList.add("hidden"));
+
+
+function setUpdateAvailableFlag(available, remoteTag = "") {
+  const updBtn = $("menuUpdatesBtn");
+  const toggleBtn = $("menuToggleBtn");
+  if (available) {
+    if (updBtn) {
+      updBtn.classList.add("update-available");
+      updBtn.textContent = remoteTag ? `Updates (v${remoteTag})` : "Updates (!)";
+    }
+    if (toggleBtn) toggleBtn.classList.add("update-available");
+  } else {
+    if (updBtn) {
+      updBtn.classList.remove("update-available");
+      updBtn.textContent = "Updates";
+    }
+    if (toggleBtn) toggleBtn.classList.remove("update-available");
+  }
+}
+
+async function checkForUpdatesSilently() {
+  try {
+    const res = await fetch(GITHUB_RELEASES_API, { headers: { Accept: "application/vnd.github+json" } });
+    if (!res.ok) return;
+    const data = await res.json();
+    const release = Array.isArray(data) ? data.find(r => !r.draft) : data;
+    if (!release) return;
+    const remoteTag = (release.tag_name || "").replace(/^v/i, "");
+    if (remoteTag && compareVersions(remoteTag, EXTENSION_VERSION) > 0) {
+      setUpdateAvailableFlag(true, remoteTag);
+      addSystemMessage(`New Secure Comm build available: v${remoteTag} (click Menu → Updates).`);
+    } else {
+      setUpdateAvailableFlag(false);
+    }
+  } catch {}
+}
+setTimeout(checkForUpdatesSilently, 3000);
 
 function compareVersions(a, b) {
   const pa = a.replace(/^v/i, "").split(".").map(Number);
@@ -424,10 +464,12 @@ $("menuUpdatesBtn").addEventListener("click", async () => {
     latestDownloadUrl = zipAsset ? zipAsset.browser_download_url : (release.html_url || GITHUB_DOWNLOAD_URL);
 
     if (remoteTag && compareVersions(remoteTag, EXTENSION_VERSION) > 0) {
+      setUpdateAvailableFlag(true, remoteTag);
       $("updateStatusText").textContent =
         `Update available: v${remoteTag}${preLabel} (you have v${EXTENSION_VERSION}). Download the ZIP, replace your extension files, and click Reload.`;
       $("updateActions").classList.remove("hidden");
     } else {
+      setUpdateAvailableFlag(false);
       $("updateStatusText").textContent = `You are up to date (v${EXTENSION_VERSION}${preLabel}).`;
     }
   } catch {
@@ -1292,7 +1334,7 @@ function addChatMessage({ id, sender, text, isMe, status = "sent" }) {
 
   const time = document.createElement("span");
   time.className = "msg-time";
-  time.textContent = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  time.textContent = formatDateTime(new Date());
   footer.appendChild(time);
 
   const editedTag = document.createElement("span");
@@ -1646,8 +1688,15 @@ function createFileCard({ batchId, sender, files, isMe, totalSize }) {
     '<div class="stat-wide">Cipher: <b class="stat-cipher">—</b></div>' +
     '<div class="stat-wide">Route: <b class="stat-route">—</b></div>';
 
+  const tsFooter = document.createElement("div");
+  tsFooter.className = "msg-footer";
+  const tsSpan = document.createElement("span");
+  tsSpan.className = "msg-time";
+  tsSpan.textContent = formatDateTime(new Date());
+  tsFooter.appendChild(tsSpan);
+
   card.append(title, list, track, statsEl, statusEl, actionsEl);
-  wrap.append(senderEl, card);
+  wrap.append(senderEl, card, tsFooter);
   $("chatLog").appendChild(wrap);
   $("chatLog").scrollTop = $("chatLog").scrollHeight;
 
@@ -1962,6 +2011,12 @@ async function sendAcceptedOutgoingBatch(batchId) {
   const transferCipher = CryptoLayer.getFileCipher();
   const transferStartTs = Date.now();
   attachSenderTransferControls(batchId, ui);
+  const fileNamesSummary = Array.from(files.values()).map(f => `${f.name} (${formatBytes(f.size)})`).join(", ");
+  addSystemMessage(`Sending ${files.size} file(s): ${fileNamesSummary} | Cipher: ${transferCipher} | Route: ${transferRoute}`);
+  recordTranscriptFile({
+    direction: "sending",
+    summary: `${fileNamesSummary} | Cipher: ${transferCipher} | Route: ${transferRoute}`
+  });
   activeOutgoingSending = true;
   let sentBytes = 0;
 
@@ -2008,25 +2063,30 @@ async function sendAcceptedOutgoingBatch(batchId) {
         ui.fill.style.width = `${pct}%`;
         batch.sentBytes = sentBytes;
         batch.routeLabel = transferRoute;
-        if (!batch.lastSampleTs) { batch.lastSampleTs = transferStartTs; batch.lastSampleBytes = 0; }
+        if (!batch.lastSampleTs) { batch.lastSampleTs = transferStartTs; batch.lastSampleBytes = 0; batch.lastStatsUiTs = 0; }
         const nowTs = Date.now();
-        const winSec = Math.max(0.15, (nowTs - batch.lastSampleTs) / 1000);
-        const upBps = batch.paused ? 0 : Math.max(0, (sentBytes - batch.lastSampleBytes) / winSec);
-        if (nowTs - batch.lastSampleTs >= 500) {
+        if (nowTs - batch.lastSampleTs >= 1000 || sentBytes >= totalSize || batch.lastStatsUiTs === 0) {
+          const winSec = Math.max(0.2, (nowTs - batch.lastSampleTs) / 1000);
+          const upBps = batch.paused ? 0 : Math.max(0, (sentBytes - batch.lastSampleBytes) / winSec);
           batch.lastSampleTs = nowTs;
           batch.lastSampleBytes = sentBytes;
+          batch.lastStatsUiTs = nowTs;
+          updateFileCardStats(ui, {
+            speedLabel: "↑",
+            bytesPerSec: upBps,
+            remainingBytes: Math.max(0, totalSize - sentBytes),
+            cipher: transferCipher,
+            route: transferRoute
+          });
         }
-        updateFileCardStats(ui, {
-          speedLabel: "↑",
-          bytesPerSec: upBps,
-          remainingBytes: Math.max(0, totalSize - sentBytes),
-          cipher: transferCipher,
-          route: transferRoute
-        });
         ui.statusEl.textContent = `Sending encrypted: ${name} (${pct}%)`;
       }
 
       if (!batch.cancelled) {
+        ui.statusEl.textContent = `Flushing encrypted buffer to peer (${name})...`;
+        while (localDc && localDc.readyState === "open" && localDc.bufferedAmount > 0 && !batch.cancelled) {
+          await new Promise(r => setTimeout(r, 80));
+        }
         await sendEncryptedControl({
           kind: "file-complete",
           batchId,
@@ -2041,11 +2101,19 @@ async function sendAcceptedOutgoingBatch(batchId) {
     if (!batch.cancelled) {
       ui.fill.style.width = "100%";
       ui.actionsEl.innerHTML = "";
-      ui.statusEl.textContent = "Sent (waiting for save confirmation...)";
+      ui.statusEl.textContent = "Sent to peer — awaiting receiver save confirmation...";
+      updateFileCardStats(ui, { speedLabel: "↑", bytesPerSec: 0, remainingBytes: 0, cipher: transferCipher, route: transferRoute });
+      addSystemMessage(`Sent ${files.size} file(s): ${fileNamesSummary} | Cipher: ${transferCipher} | Route: ${transferRoute}`);
       recordTranscriptFile({
         direction: "sent",
-        summary: Array.from(files.values()).map(f => `${f.name} (${formatBytes(f.size)})`).join(", ")
+        summary: `${fileNamesSummary} | Cipher: ${transferCipher} | Route: ${transferRoute}`
       });
+      batch.saveAckTimer = setTimeout(() => {
+        if (outgoingBatches.has(batchId)) {
+          ui.statusEl.textContent = "Delivered to peer (save confirmation pending on receiver)";
+          outgoingBatches.delete(batchId);
+        }
+      }, 25000);
     }
   } catch (err) {
     ErrorLogger.capture("FILE", `Outgoing file transfer failed (${batchId})`, {
@@ -2493,19 +2561,21 @@ async function handleIncomingBinaryFrame(arrayBuffer) {
     detectConnectionRoute(pc).then(r => { batch.routeLabel = r; }).catch(() => {});
   }
   const rxNow = Date.now();
-  const rxWinSec = Math.max(0.15, (rxNow - (batch.lastSampleTs || batch.recvStartTs)) / 1000);
-  const dnBps = batch.paused ? 0 : Math.max(0, (batch.totalReceived - (batch.lastSampleBytes || 0)) / rxWinSec);
-  if (rxNow - (batch.lastSampleTs || batch.recvStartTs) >= 500) {
+  if (!batch.lastStatsUiTs) batch.lastStatsUiTs = 0;
+  if (rxNow - (batch.lastSampleTs || batch.recvStartTs) >= 1000 || batch.totalReceived >= batch.totalSize || batch.lastStatsUiTs === 0) {
+    const rxWinSec = Math.max(0.2, (rxNow - (batch.lastSampleTs || batch.recvStartTs)) / 1000);
+    const dnBps = batch.paused ? 0 : Math.max(0, (batch.totalReceived - (batch.lastSampleBytes || 0)) / rxWinSec);
     batch.lastSampleTs = rxNow;
     batch.lastSampleBytes = batch.totalReceived;
+    batch.lastStatsUiTs = rxNow;
+    updateFileCardStats(batch.ui, {
+      speedLabel: "↓",
+      bytesPerSec: dnBps,
+      remainingBytes: Math.max(0, batch.totalSize - batch.totalReceived),
+      cipher: batch.activeCipher,
+      route: batch.routeLabel || "Direct P2P"
+    });
   }
-  updateFileCardStats(batch.ui, {
-    speedLabel: "↓",
-    bytesPerSec: dnBps,
-    remainingBytes: Math.max(0, batch.totalSize - batch.totalReceived),
-    cipher: batch.activeCipher,
-    route: batch.routeLabel || "Direct P2P"
-  });
   batch.ui.statusEl.textContent = `Receiving encrypted: ${st.name} (${pct}%)`;
 }
 
@@ -2548,6 +2618,8 @@ async function handleIncomingFileComplete(msg) {
 
     st.handedToSave = true;
     const saveName = st.saveName || st.name;
+    await sendEncryptedControl({ kind: "file-received", batchId, fileId, ok: true }).catch(() => {});
+    addSystemMessage(`Received ${saveName} (${formatBytes(st.size)}) | Cipher: ${batch.activeCipher || CryptoLayer.getFileCipher()} | Route: ${batch.routeLabel || "Direct P2P"}`);
     batch.ui.statusEl.textContent = `Choose where to save ${saveName}...`;
 
     // Queue OS Save-As dialogs separately from dcMessageQueue so P2P heartbeats & chat keep flowing!
@@ -3438,7 +3510,7 @@ function setupDataChannel(dc, modeLabel = "Chat") {
             sender: getDisplayName(data.sender),
             isMe: false,
             text: data.text,
-            ts: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+            ts: formatDateTime(new Date())
           });
           // State 2: confirm message was received & decrypted
           sendMessageReceipt("received", [data.id]);
@@ -3595,6 +3667,11 @@ function setupDataChannel(dc, modeLabel = "Chat") {
           }
         } else if (data.kind === "file-complete") {
           await handleIncomingFileComplete(data);
+        } else if (data.kind === "file-received") {
+          const b = outgoingBatches.get(data.batchId);
+          if (b) {
+            b.ui.statusEl.textContent = "Received by peer — waiting for Save-As dialog...";
+          }
         } else if (data.kind === "file-saved") {
           const b = outgoingBatches.get(data.batchId);
           if (b) {
@@ -3602,6 +3679,7 @@ function setupDataChannel(dc, modeLabel = "Chat") {
             if (entry) entry.savedConfirmed = Boolean(data.ok);
             const allDone = Array.from(b.files.values()).every(f => f.savedConfirmed);
             if (allDone) {
+              if (b.saveAckTimer) clearTimeout(b.saveAckTimer);
               b.ui.actionsEl.innerHTML = "";
               b.ui.statusEl.textContent = "Saved by peer ✓";
               updateFileCardStats(b.ui, { speedLabel: "↑", bytesPerSec: 0, remainingBytes: 0, cipher: CryptoLayer.getFileCipher(), route: b.routeLabel });
@@ -4648,7 +4726,7 @@ async function sendMessage() {
     return;
   }
   const id = crypto.randomUUID();
-  const ts = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const ts = formatDateTime(new Date());
   try {
     const payload = JSON.stringify({ kind: "chat", id, sender: currentUser.email, text });
     const encrypted = await CryptoLayer.encryptText(payload);
