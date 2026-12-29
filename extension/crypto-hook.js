@@ -47,6 +47,21 @@ async function deriveFileCipherKey(cipherName = "AES-GCM-256") {
   return crypto.subtle.importKey("raw", hashBytes, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
 }
 
+async function getFileCipherKeyForHeader(headerByte) {
+  const targetAlg = headerByte === 0x02 ? "AES-CTR-256" : headerByte === 0x03 ? "AES-GCM-128" : "AES-GCM-256";
+  if (negotiatedFileCipher === targetAlg && sessionFileAesKey) {
+    return sessionFileAesKey;
+  }
+  if (sessionFileRawSecret) {
+    const derived = await deriveFileCipherKey(targetAlg);
+    if (derived) return derived;
+  }
+  if (headerByte === 0x01 && sessionAesKey) {
+    return sessionAesKey;
+  }
+  throw new Error(`No compatible key available for cipher header 0x${Number(headerByte).toString(16)}`);
+}
+
 async function benchmarkFileCiphers() {
   const candidates = ["AES-GCM-256", "AES-GCM-128", "AES-CTR-256"];
   const sample = new Uint8Array(16384);
@@ -219,7 +234,13 @@ export const CryptoLayer = {
   async setFileCipher(cipherName) {
     const allowed = ["AES-GCM-256", "AES-GCM-128", "AES-CTR-256"];
     const target = allowed.includes(cipherName) ? cipherName : "AES-GCM-256";
-    sessionFileAesKey = await deriveFileCipherKey(target);
+    const derived = await deriveFileCipherKey(target);
+    if (!derived) {
+      negotiatedFileCipher = "AES-GCM-256";
+      sessionFileAesKey = sessionAesKey || null;
+      return negotiatedFileCipher;
+    }
+    sessionFileAesKey = derived;
     negotiatedFileCipher = target;
     return target;
   },
@@ -246,24 +267,24 @@ export const CryptoLayer = {
     return out;
   },
   async decryptFileChunk(rawBuffer, aadLabel = "SC-FILE-CHUNK-V1") {
-    const key = sessionFileAesKey || sessionAesKey;
-    if (!key) throw new Error("Encrypted session not established");
     const data = rawBuffer instanceof Uint8Array ? rawBuffer : new Uint8Array(rawBuffer);
     if (data.length < 18) throw new Error("Invalid encrypted binary frame");
-    if (data[0] === 0x02) {
+    const headerByte = data[0];
+    if (headerByte !== 0x01 && headerByte !== 0x02 && headerByte !== 0x03) {
+      throw new Error("Unsupported file chunk cipher header");
+    }
+    const key = await getFileCipherKeyForHeader(headerByte);
+    if (headerByte === 0x02) {
       const counter = data.slice(1, 17);
       const cipher = data.slice(17);
       const plain = await crypto.subtle.decrypt({ name: "AES-CTR", counter, length: 64 }, key, cipher);
       return new Uint8Array(plain);
     }
-    if (data[0] === 0x01 || data[0] === 0x03) {
-      const iv = data.slice(1, 13);
-      const cipher = data.slice(13);
-      const aad = encUtf8.encode(aadLabel);
-      const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad }, key, cipher);
-      return new Uint8Array(plain);
-    }
-    throw new Error("Unsupported file chunk cipher header");
+    const iv = data.slice(1, 13);
+    const cipher = data.slice(13);
+    const aad = encUtf8.encode(aadLabel);
+    const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad }, key, cipher);
+    return new Uint8Array(plain);
   },
   async encryptBytes(plainBytes, aadLabel = "SC-FILE-CHUNK-V1") {
     if (!sessionAesKey) throw new Error("Encrypted session not established");

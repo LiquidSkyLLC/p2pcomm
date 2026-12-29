@@ -1726,12 +1726,36 @@ async function clearInterruptedTransferState(batchId) {
   await Vault.setLocal("interruptedTransfers", arr).catch(() => {});
 }
 
+let pendingCipherNegotiation = null;
+
 async function negotiateOptimalFileCipher() {
   if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) return;
-  try {
-    const myScores = await CryptoLayer.benchmarkFileCiphers();
-    await sendEncryptedControl({ kind: "file-cipher-offer", scores: myScores });
-  } catch {}
+  if (pendingCipherNegotiation) {
+    try { await pendingCipherNegotiation; } catch {}
+    return;
+  }
+  pendingCipherNegotiation = (async () => {
+    try {
+      const myScores = await CryptoLayer.benchmarkFileCiphers();
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 600);
+        const onAck = (cipher) => {
+          clearTimeout(timer);
+          resolve(cipher);
+        };
+        window.__scCipherAckResolver = onAck;
+        sendEncryptedControl({ kind: "file-cipher-offer", scores: myScores }).catch(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    } catch {}
+    finally {
+      window.__scCipherAckResolver = null;
+      pendingCipherNegotiation = null;
+    }
+  })();
+  await pendingCipherNegotiation;
 }
 
 function attachSenderTransferControls(batchId, ui) {
@@ -3429,8 +3453,11 @@ function setupDataChannel(dc, modeLabel = "Chat") {
           addSystemMessage(`File encryption negotiated: ${bestCipher}`);
         } else if (data.kind === "file-cipher-answer") {
           if (data.cipher) {
-            await CryptoLayer.setFileCipher(data.cipher);
-            addSystemMessage(`File encryption switched to: ${data.cipher}`);
+            const activeCipher = await CryptoLayer.setFileCipher(data.cipher);
+            addSystemMessage(`File encryption switched to: ${activeCipher}`);
+          }
+          if (typeof window.__scCipherAckResolver === "function") {
+            window.__scCipherAckResolver(data.cipher);
           }
         } else if (data.kind === "file-pause") {
           const outB = outgoingBatches.get(data.batchId);
