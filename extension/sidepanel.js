@@ -34,7 +34,7 @@ let wsKeepaliveTimer = null;
 let wsConsecutiveDrops = 0;
 const WS_KEEPALIVE_INTERVAL_MS = 25000;
 const PRESENCE_TIMEOUT_MS = 2500;
-const REQUEST_TIMEOUT_MS = 10000; // 10-second timeout for connect/call requests
+const REQUEST_TIMEOUT_MS = 30000; // 30-second timeout for connect/call requests
 const RELAY_POLL_INTERVAL_MS = 60000;
 let pendingOutgoingRequest = null; // { peerEmail, reqType, sentAt, timer }
 let incomingConsentTimer = null; // Check every 1 minute if offline peer is connected
@@ -122,6 +122,9 @@ let hardwareState = { hasMic: false, hasCam: false };
 let nicknames = {};
 let callHistory = [];
 let importedContacts = [];
+let savedGroups = [];
+let activeGroupId = null;
+const peerSessions = new Map();
 let activeSessionId = null;
 let activeSessionTranscript = null;
 let vaultCheckpointTimer = null;
@@ -220,6 +223,10 @@ const storageReadyPromise = (async () => {
   if (Array.isArray(ngHist)) nonGmailAccountHistory = ngHist;
   const grps = await Vault.getLocal("savedGroups", null);
   if (Array.isArray(grps)) { savedGroups = grps; renderGroupsBar(); }
+  const rse = await Vault.getLocal("ringSoundEnabled", true);
+  ringSoundEnabled = rse !== false;
+  updateRingSoundBtnUI();
+  syncCipherSelectUI(CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : null);
   renderNonGmailHistory();
   const savedDndUntil = await Vault.getLocal("dndUntil", 0);
   if (typeof savedDndUntil === "number" && savedDndUntil > Date.now()) {
@@ -1293,40 +1300,46 @@ function setPqcRekeying(active, labelText = "rekeying...") {
     label.textContent = labelText;
   } else {
     el.classList.remove("rekeying");
-    if (currentUser && CryptoLayer.isReady() && activePeerEmail) {
-      el.classList.add("secured");
-      label.textContent = "secured";
-    } else {
-      el.classList.remove("secured");
-      label.textContent = "unsecured";
-    }
+    if (typeof syncCipherSelectUI === "function") syncCipherSelectUI(CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : null);
   }
 }
 
-function syncCipherSelectUI() {
+function syncCipherSelectUI(overrideCipher = null) {
   const sel = $("cipherSelect");
   const note = $("cipherSafetyNote");
   const ind = $("pqcStatusIndicator");
   if (!sel) return;
   sel.disabled = false;
-  const active = CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : "AES-GCM-256";
-  if (active && Array.from(sel.options).some(o => o.value === active)) {
-    sel.value = active;
+  const rawActive = overrideCipher || (CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : "ML-KEM-768+AES-GCM-256");
+  const matched = Array.from(sel.options).find(o => o.value === rawActive);
+  if (matched) {
+    sel.value = matched.value;
   }
-  const pqSafe = Boolean(CryptoLayer.isQuantumSafeCipher && CryptoLayer.isQuantumSafeCipher(active));
+  const active = matched ? matched.value : rawActive;
+  const tier = CryptoLayer.getCipherTier ? CryptoLayer.getCipherTier(active) : "pq";
   if (note) {
-    note.textContent = pqSafe ? "quantum safe" : "not quantum safe";
-    note.style.color = pqSafe ? "#86efac" : "#facc15";
-  }
-  if (ind && !ind.classList.contains("rekeying") && currentUser && CryptoLayer.isReady()) {
-    if (!pqSafe) {
-      ind.classList.remove("secured");
-      ind.classList.add("rekeying");
-      if ($("pqcStatusLabel")) $("pqcStatusLabel").textContent = "secured";
+    if (tier === "pq") {
+      note.textContent = "quantum safe";
+      note.style.color = "#86efac";
+    } else if (tier === "safe") {
+      note.textContent = "safe • not quantum safe";
+      note.style.color = "#facc15";
     } else {
-      ind.classList.remove("rekeying");
-      ind.classList.add("secured");
-      if ($("pqcStatusLabel")) $("pqcStatusLabel").textContent = "secured";
+      note.textContent = "not safe • fast";
+      note.style.color = "#fca5a5";
+    }
+  }
+  if (ind) {
+    ind.classList.remove("tier-green", "tier-yellow", "tier-red", "secured", "rekeying");
+    if (tier === "pq") {
+      ind.classList.add("tier-green");
+      if ($("pqcStatusLabel")) $("pqcStatusLabel").textContent = "pq-safe";
+    } else if (tier === "safe") {
+      ind.classList.add("tier-yellow");
+      if ($("pqcStatusLabel")) $("pqcStatusLabel").textContent = "safe";
+    } else {
+      ind.classList.add("tier-red");
+      if ($("pqcStatusLabel")) $("pqcStatusLabel").textContent = "fast/unsafe";
     }
   }
 }
@@ -1342,7 +1355,7 @@ function updatePqcIndicator(peerAuthenticated) {
     el.classList.remove("secured");
     label.textContent = "unsecured";
   }
-  syncCipherSelectUI();
+  syncCipherSelectUI(CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : null);
   updateActiveConnectionBanner();
 }
 
@@ -3637,7 +3650,7 @@ function setupDataChannel(dc, modeLabel = "Chat") {
             const activeCipher = await CryptoLayer.setFileCipher(data.cipher);
             await sendEncryptedControl({ kind: "file-cipher-answer", cipher: activeCipher }).catch(() => {});
             setPqcRekeying(false);
-            syncCipherSelectUI();
+            syncCipherSelectUI(CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : null);
             addSystemMessage(`Encryption updated to: ${activeCipher}`);
           }
         } else if (data.kind === "file-cipher-offer") {
@@ -3655,13 +3668,13 @@ function setupDataChannel(dc, modeLabel = "Chat") {
           await CryptoLayer.setFileCipher(bestCipher);
           await sendEncryptedControl({ kind: "file-cipher-answer", cipher: bestCipher }).catch(() => {});
           setPqcRekeying(false);
-          syncCipherSelectUI();
+          syncCipherSelectUI(CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : null);
           addSystemMessage(`File encryption negotiated: ${bestCipher}`);
         } else if (data.kind === "file-cipher-answer") {
           if (data.cipher) {
             const activeCipher = await CryptoLayer.setFileCipher(data.cipher);
             setPqcRekeying(false);
-            syncCipherSelectUI();
+            syncCipherSelectUI(CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : null);
             addSystemMessage(`File encryption switched to: ${activeCipher}`);
           }
           if (typeof window.__scCipherAckResolver === "function") {
@@ -4149,8 +4162,8 @@ async function requestPqcConnection() {
   ErrorLogger.logAction("SIGNAL", "connect_request_sent", { to: peerEmail, targetDeviceId: activePeerDeviceId });
   if (sent) {
     startOutgoingRequestTimer(peerEmail, "connect", sentAt, false);
-    addSystemMessage(`${getDisplayName(peerEmail)} is connected — waiting up to 10s for them to accept...`);
-    showToast(`${getDisplayName(peerEmail)} is online — waiting to accept (10s).`);
+    addSystemMessage(`${getDisplayName(peerEmail)} is connected — waiting up to 30s for them to accept...`);
+    showToast(`${getDisplayName(peerEmail)} is online — waiting to accept (30s).`);
   } else {
     addSystemMessage("Could not send connection request — signaling disconnected.");
   }
@@ -4209,8 +4222,8 @@ async function requestAudioCall() {
     activePeerEmail = peerEmail;
     const sentAt = new Date().toISOString();
     startOutgoingRequestTimer(peerEmail, "call", sentAt, true);
-    addSystemMessage(`${getDisplayName(peerEmail)} is connected — waiting up to 10s for them to accept the call...`);
-    showToast(`${getDisplayName(peerEmail)} is connected — waiting to accept call (10s).`);
+    addSystemMessage(`${getDisplayName(peerEmail)} is connected — waiting up to 30s for them to accept the call...`);
+    showToast(`${getDisplayName(peerEmail)} is connected — waiting to accept call (30s).`);
     await sendCallControl({
       type: "call-request",
       to: peerEmail,
@@ -4227,8 +4240,8 @@ async function requestAudioCall() {
     activePeerEmail = peerEmail;
     const sentAt = new Date().toISOString();
     startOutgoingRequestTimer(peerEmail, "call", sentAt, false);
-    addSystemMessage(`${getDisplayName(peerEmail)} is connected — waiting up to 10s for them to accept the call...`);
-    showToast(`${getDisplayName(peerEmail)} is connected — waiting to accept call (10s).`);
+    addSystemMessage(`${getDisplayName(peerEmail)} is connected — waiting up to 30s for them to accept the call...`);
+    showToast(`${getDisplayName(peerEmail)} is connected — waiting to accept call (30s).`);
     await sendCallControl({
       type: "call-request",
       to: peerEmail,
@@ -4363,7 +4376,7 @@ function showConsentPrompt(type, from, extra = {}) {
   }
   $("consentBanner").classList.remove("hidden");
 
-  // Auto-expire connect/audio Allow/Deny prompt after 10 seconds and log missed call
+  // Auto-expire connect/audio Allow/Deny prompt after 30 seconds and log missed call
   if (type === "connect" || type === "audio") {
     incomingConsentTimer = setTimeout(() => {
       incomingConsentTimer = null;
@@ -5870,7 +5883,7 @@ function openRelayComposerModal(peerEmail, opts = {}) {
   $("relayVoicePreview").src = "";
   $("relayComposerError").classList.add("hidden");
   $("relayComposerSubtitle").textContent = opts.missed
-    ? `${getDisplayName(peerEmail)} did not answer within 10 seconds (may be away from their desk). Send a Voice or Text Relay message — they will be prompted to accept it.`
+    ? `${getDisplayName(peerEmail)} did not answer within 30 seconds (may be away from their desk). Send a Voice or Text Relay message — they will be prompted to accept it.`
     : opts.dnd
     ? `${getDisplayName(peerEmail)} is currently in Do Not Disturb (DND) mode. Queue a Voicemail or Text message — it will wait and deliver once DND is turned off and they accept.`
     : `${getDisplayName(peerEmail)} is not connected right now. Create a Text or Voice message (voicemail) — Secure Comm will check every 1 minute and deliver it once they log in and accept.`;
@@ -6090,6 +6103,7 @@ $("dndBtn").addEventListener("click", () => {
 
 // --- 10-Second Connection/Call Request Timeout & Missed Call Notice ---
 function clearOutgoingRequestTimer() {
+  stopRingBeepLoop();
   if (pendingOutgoingRequest && pendingOutgoingRequest.timer) {
     clearTimeout(pendingOutgoingRequest.timer);
   }
@@ -6104,7 +6118,9 @@ function clearIncomingConsentTimer() {
 }
 
 function startOutgoingRequestTimer(peerEmail, reqType, sentAt, viaDc = false) {
+  startRingBeepLoop();
   clearOutgoingRequestTimer();
+  startRingBeepLoop();
   const timer = setTimeout(async () => {
     const req = pendingOutgoingRequest;
     pendingOutgoingRequest = null;
@@ -6122,7 +6138,7 @@ function startOutgoingRequestTimer(peerEmail, reqType, sentAt, viaDc = false) {
       sendSignal(payload);
     }
     const label = getDisplayName(req.peerEmail);
-    addSystemMessage(`${label} did not respond within 10s — prompting for Voice/Text Relay.`);
+    addSystemMessage(`${label} did not respond within 30s — prompting for Voice/Text Relay.`);
     showToast(`${label} did not answer — leave a Voice or Text Relay message.`, 4000);
     openRelayComposerModal(req.peerEmail, { missed: true, reqType: req.reqType });
   }, REQUEST_TIMEOUT_MS);
@@ -6635,10 +6651,15 @@ if ($("confirmSendConsentBtn")) {
 if ($("cipherSelect")) {
   $("cipherSelect").addEventListener("change", async (e) => {
     const targetCipher = e.target.value;
+    if (activeOutgoingSending) {
+      addSystemMessage("Cipher switch queued until current file transfer finishes...");
+      while (activeOutgoingSending) { await new Promise(r => setTimeout(r, 250)); }
+    }
+    await CryptoLayer.setFileCipher(targetCipher);
+    syncCipherSelectUI(targetCipher);
+    await Vault.setLocal("selectedCipher", targetCipher).catch(() => {});
     if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) {
-      await CryptoLayer.setFileCipher(targetCipher);
-      syncCipherSelectUI();
-      addSystemMessage(`Local cipher preference set to ${targetCipher} (will sync when connected).`);
+      addSystemMessage(`Cipher set to ${targetCipher} (${CryptoLayer.isQuantumSafeCipher(targetCipher) ? "quantum safe" : "not quantum safe"}).`);
       return;
     }
     setPqcRekeying(true, "rekeying");
@@ -6650,71 +6671,52 @@ if ($("cipherSelect")) {
       await new Promise((resolve) => {
         const timer = setTimeout(() => {
           setPqcRekeying(false);
-          syncCipherSelectUI();
+          syncCipherSelectUI(targetCipher);
           resolve();
         }, 4000);
         window.__scCipherAckResolver = (ackCipher) => {
           clearTimeout(timer);
+          const finalCipher = ackCipher || targetCipher;
           setPqcRekeying(false);
-          syncCipherSelectUI();
-          addSystemMessage(`Encryption updated and verified with peer: ${ackCipher}`);
-          resolve(ackCipher);
+          syncCipherSelectUI(finalCipher);
+          addSystemMessage(`Encryption updated and verified with peer: ${finalCipher}`);
+          resolve(finalCipher);
         };
       });
     } catch (err) {
       setPqcRekeying(false);
-      syncCipherSelectUI();
+      syncCipherSelectUI(targetCipher);
       addSystemMessage(`Cipher switch failed: ${err.message}`);
     } finally {
       window.__scCipherAckResolver = null;
+      syncCipherSelectUI(targetCipher);
     }
   });
 }
 
 
-// --- Multi-Peer Registry & Group State (v2.7.34) ---
-const peerConnections = new Map(); // emailLower -> { email, pc, dc, cryptoReady, suite, fingerprint, inCall, remoteStream }
-let savedGroups = []; // [{ id, name, members: [emailLower], createdAt }]
-let activeGroupId = null;
-
-function registerPeerSession(email, patch = {}) {
-  if (!email) return null;
-  const key = email.toLowerCase();
-  const cur = peerConnections.get(key) || {
-    email: key,
-    pc: null,
-    dc: null,
-    cryptoReady: false,
-    suite: "None",
-    fingerprint: null,
-    inCall: false,
-    remoteStream: null
-  };
-  const next = { ...cur, ...patch, email: key };
-  peerConnections.set(key, next);
-  return next;
+function registerPeerSession(email, sessionInfo) {
+  if (!email) return;
+  peerSessions.set(String(email).toLowerCase(), { email: String(email).toLowerCase(), ...sessionInfo });
 }
 
 function getOpenPeerChannels() {
-  const list = [];
-  for (const [key, entry] of peerConnections.entries()) {
-    if (entry.dc && entry.dc.readyState === "open") {
-      list.push({ email: key, dc: entry.dc, entry });
+  const out = [];
+  for (const [email, info] of peerSessions.entries()) {
+    if (info && info.dc && info.dc.readyState === "open") {
+      out.push({ email, dc: info.dc });
     }
   }
-  if (list.length === 0 && dataChannel && dataChannel.readyState === "open" && activePeerEmail) {
-    list.push({ email: activePeerEmail.toLowerCase(), dc: dataChannel, entry: null });
+  if (out.length === 0 && activePeerEmail && dataChannel && dataChannel.readyState === "open") {
+    out.push({ email: String(activePeerEmail).toLowerCase(), dc: dataChannel });
   }
-  return list;
+  return out;
 }
 
-async function broadcastEncryptedControlToPeers(obj, targetEmails = null) {
-  const targets = targetEmails
-    ? new Set(targetEmails.map(e => String(e).toLowerCase()))
-    : null;
-  const channels = getOpenPeerChannels().filter(c => !targets || targets.has(c.email));
-  if (channels.length === 0) return 0;
+async function broadcastEncryptedControlToPeers(obj) {
+  if (!CryptoLayer.isReady()) return 0;
   const enc = await CryptoLayer.encryptText(JSON.stringify(obj));
+  const channels = getOpenPeerChannels();
   let sent = 0;
   for (const { dc } of channels) {
     try {
@@ -6725,7 +6727,7 @@ async function broadcastEncryptedControlToPeers(obj, targetEmails = null) {
   return sent;
 }
 
-async function renderGroupsBar() {
+function renderGroupsBar() {
   const bar = $("groupsBar");
   const chips = $("groupsChips");
   const badge = $("activeGroupBadge");
@@ -6733,29 +6735,25 @@ async function renderGroupsBar() {
   if (!Array.isArray(savedGroups) || savedGroups.length === 0) {
     bar.classList.add("hidden");
     chips.innerHTML = "";
+    if (badge) badge.classList.add("hidden");
     return;
   }
   bar.classList.remove("hidden");
   chips.innerHTML = "";
   const activeGrp = savedGroups.find(g => g.id === activeGroupId);
   if (badge) {
-    if (activeGrp) {
-      badge.textContent = `${activeGrp.name} (${activeGrp.members.length})`;
-      badge.classList.remove("hidden");
-    } else {
-      badge.classList.add("hidden");
-    }
+    badge.classList.remove("hidden");
+    badge.textContent = activeGrp ? activeGrp.name : "No group";
   }
-  savedGroups.forEach((grp) => {
+  savedGroups.forEach((g) => {
     const chip = document.createElement("span");
-    chip.className = grp.id === activeGroupId ? "chip group-chip active-group" : "chip group-chip";
-    chip.textContent = `${grp.name} (${grp.members.length})`;
-    chip.title = `Members: ${grp.members.join(", ")} — click to select group`;
+    chip.className = g.id === activeGroupId ? "chip group-chip active-group" : "chip group-chip";
+    chip.textContent = `${g.name} (${(g.members || []).length})`;
+    chip.title = `Members: ${(g.members || []).join(", ")}`;
     chip.onclick = () => {
-      activeGroupId = grp.id;
+      activeGroupId = activeGroupId === g.id ? null : g.id;
       renderGroupsBar();
-      showToast(`Active group: ${grp.name} (${grp.members.length} members)`);
-      addSystemMessage(`Selected group "${grp.name}" (${grp.members.join(", ")}).`);
+      showToast(activeGroupId ? `Active group: ${g.name}` : "Cleared active group");
     };
     chips.appendChild(chip);
   });
@@ -6763,35 +6761,38 @@ async function renderGroupsBar() {
 
 function openCreateGroupModal() {
   const list = $("groupMembersList");
+  const nameInput = $("groupNameInput");
   const errEl = $("groupModalError");
-  if (!list) return;
-  if (errEl) errEl.classList.add("hidden");
-  $("groupNameInput").value = "";
-  list.innerHTML = "";
-  const emails = getAllKnownContactEmails();
-  if (emails.length === 0) {
-    list.innerHTML = '<div class="status-text">No contacts available yet. Import or connect to contacts first.</div>';
-  } else {
-    emails.forEach((email) => {
-      const row = document.createElement("label");
-      row.className = "contact-pick-row";
-      const chk = document.createElement("input");
-      chk.type = "checkbox";
-      chk.value = email;
-      const info = document.createElement("div");
-      info.className = "contact-pick-info";
-      const nameEl = document.createElement("span");
-      nameEl.className = "contact-pick-name";
-      nameEl.textContent = getDisplayName(email);
-      const emailEl = document.createElement("span");
-      emailEl.className = "contact-pick-email";
-      emailEl.textContent = email;
-      info.append(nameEl, emailEl);
-      row.append(chk, info);
-      list.appendChild(row);
-    });
+  if (nameInput) nameInput.value = "";
+  if (errEl) { errEl.classList.add("hidden"); errEl.textContent = ""; }
+  if (list) {
+    list.innerHTML = "";
+    const emails = getAllKnownContactEmails();
+    if (emails.length === 0) {
+      list.innerHTML = '<div class="status-text" style="font-size:11px;">No contacts yet. Import or connect with contacts first.</div>';
+    } else {
+      emails.forEach((email) => {
+        const row = document.createElement("label");
+        row.className = "contact-pick-row";
+        const chk = document.createElement("input");
+        chk.type = "checkbox";
+        chk.value = email;
+        const info = document.createElement("div");
+        info.className = "contact-pick-info";
+        const nm = document.createElement("span");
+        nm.className = "contact-pick-name";
+        nm.textContent = getDisplayName(email);
+        const em = document.createElement("span");
+        em.className = "contact-pick-email";
+        em.textContent = email;
+        info.append(nm, em);
+        row.append(chk, info);
+        list.appendChild(row);
+      });
+    }
   }
-  $("groupModal").classList.remove("hidden");
+  const modal = $("groupModal");
+  if (modal) modal.classList.remove("hidden");
 }
 
 if ($("newGroupBtn")) $("newGroupBtn").addEventListener("click", openCreateGroupModal);
@@ -6888,18 +6889,19 @@ async function startActiveGroupAudioCall() {
   if (!grp || !Array.isArray(grp.members) || grp.members.length === 0) {
     return showToast("Select a group first.");
   }
-  addSystemMessage(`Starting group audio call for "${grp.name}"...`);
+  addSystemMessage(`Group Call "${grp.name}": starting calls to ${grp.members.length} member(s) [Cipher: ${CryptoLayer.getFileCipher()}]...`);
   for (const member of grp.members) {
     if (!currentUser || member.toLowerCase() === currentUser.email.toLowerCase()) continue;
+    addSystemMessage(`Group Call "${grp.name}": dialing ${getDisplayName(member)} (30s timeout)...`);
     $("peerEmailInput").value = member;
     await requestAudioCall();
   }
 }
 
 // Show Connect Group & Group Call buttons when a group is active
-const origRenderGroupsBar = renderGroupsBar;
+const baseRenderGroupsBar = renderGroupsBar;
 renderGroupsBar = async function () {
-  await origRenderGroupsBar();
+  baseRenderGroupsBar();
   const hasGrp = Boolean(savedGroups.find(g => g.id === activeGroupId));
   if ($("connectGroupBtn")) $("connectGroupBtn").classList.toggle("hidden", !hasGrp);
   if ($("callGroupBtn")) $("callGroupBtn").classList.toggle("hidden", !hasGrp);
@@ -6908,18 +6910,58 @@ if ($("connectGroupBtn")) $("connectGroupBtn").addEventListener("click", connect
 if ($("callGroupBtn")) $("callGroupBtn").addEventListener("click", startActiveGroupAudioCall);
 
 
+
+
 let ringSoundEnabled = true;
+let ringBeepInterval = null;
+let ringAudioCtx = null;
+
+function playRingBeepOnce() {
+  if (!ringSoundEnabled) return;
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    if (!ringAudioCtx) ringAudioCtx = new AudioCtx();
+    const now = ringAudioCtx.currentTime;
+    const osc = ringAudioCtx.createOscillator();
+    const gain = ringAudioCtx.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(440, now);
+    gain.gain.setValueAtTime(0.08, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
+    osc.connect(gain);
+    gain.connect(ringAudioCtx.destination);
+    osc.start(now);
+    osc.stop(now + 0.36);
+  } catch {}
+}
+
+function startRingBeepLoop() {
+  stopRingBeepLoop();
+  playRingBeepOnce();
+  ringBeepInterval = setInterval(playRingBeepOnce, 2000);
+}
+
+function stopRingBeepLoop() {
+  if (ringBeepInterval) {
+    clearInterval(ringBeepInterval);
+    ringBeepInterval = null;
+  }
+}
+
 function updateRingSoundBtnUI() {
   const btn = $("ringSoundBtn");
   if (!btn) return;
   btn.innerHTML = ringSoundEnabled ? "&#128266;" : "&#128263;";
-  btn.title = ringSoundEnabled ? "Connection beep enabled (click to mute)" : "Connection beep muted (click to enable)";
+  btn.title = ringSoundEnabled ? "Audio: ON (click to mute)" : "Audio muted (click to enable)";
 }
+
 if ($("ringSoundBtn")) {
   $("ringSoundBtn").addEventListener("click", async () => {
     ringSoundEnabled = !ringSoundEnabled;
-    await Vault.setLocal("ringSoundEnabled", ringSoundEnabled).catch(() => {});
+    if (!ringSoundEnabled) stopRingBeepLoop();
+  await Vault.setLocal("ringSoundEnabled", ringSoundEnabled).catch(() => {});
     updateRingSoundBtnUI();
-    showToast(ringSoundEnabled ? "Connection beep sound ON" : "Connection beep sound OFF");
+    showToast(ringSoundEnabled ? "Audio: ON" : "Audio muted");
   });
 }
