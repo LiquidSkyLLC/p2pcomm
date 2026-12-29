@@ -224,33 +224,6 @@
     #pqcStatusIndicator.rekeying .pqc-label {
       color: #facc15;
     }
-
-    #pqcStatusIndicator.tier-green .pqc-dot {
-      background: #22c55e;
-      box-shadow: 0 0 8px rgba(34, 197, 94, 0.9);
-      animation: greenBlink 1.3s infinite ease-in-out;
-    }
-    #pqcStatusIndicator.tier-green .pqc-label { color: #86efac; }
-    @keyframes greenBlink {
-      0%, 100% { opacity: 1; transform: scale(1); box-shadow: 0 0 10px rgba(34, 197, 94, 0.95); }
-      50% { opacity: 0.35; transform: scale(0.85); box-shadow: 0 0 2px rgba(34, 197, 94, 0.3); }
-    }
-    #pqcStatusIndicator.tier-yellow .pqc-dot {
-      background: #eab308;
-      box-shadow: 0 0 8px rgba(234, 179, 8, 0.9);
-      animation: yellowBlink 0.9s infinite ease-in-out;
-    }
-    #pqcStatusIndicator.tier-yellow .pqc-label { color: #facc15; }
-    #pqcStatusIndicator.tier-red .pqc-dot {
-      background: #ef4444;
-      box-shadow: 0 0 8px rgba(239, 68, 68, 0.95);
-      animation: redBlink 0.7s infinite ease-in-out;
-    }
-    #pqcStatusIndicator.tier-red .pqc-label { color: #fca5a5; }
-    @keyframes redBlink {
-      0%, 100% { opacity: 1; transform: scale(1); box-shadow: 0 0 10px rgba(239, 68, 68, 0.95); }
-      50% { opacity: 0.3; transform: scale(0.85); box-shadow: 0 0 2px rgba(239, 68, 68, 0.25); }
-    }
     @keyframes yellowBlink {
       0%, 100% { opacity: 1; transform: scale(1); box-shadow: 0 0 10px rgba(234, 179, 8, 0.95); }
       50% { opacity: 0.3; transform: scale(0.85); box-shadow: 0 0 2px rgba(234, 179, 8, 0.25); }
@@ -263,8 +236,7 @@
       font-size: 10px;
       font-weight: 600;
       padding: 3px 5px;
-      min-width: 195px;
-      max-width: 245px;
+      max-width: 118px;
       outline: none;
       cursor: pointer;
     }
@@ -1523,7 +1495,7 @@
     <div class="menu-toggle-bar">
       <div class="brand-title">
         <span>Secure Comm</span>
-        <span class="ver-pill" id="topVersion">v2.7.39</span>
+        <span class="ver-pill" id="topVersion">v2.7.42</span>
       </div>
       <div id="borderAccountInfo" class="border-account hidden" title="Signed-in account">
         <span id="connDot" class="dot"></span>
@@ -1593,22 +1565,21 @@
           <span class="pqc-dot"></span>
           <span id="pqcStatusLabel" class="pqc-label">unsecured</span>
         </button>
-        <select id="cipherSelect" title="Active encryption cipher ranked from Most Secure (PQ) to Fastest">
-          <option value="ML-KEM-1024+AES-GCM-256">1. ML-KEM-1024+AES-GCM-256 (Most Secure • PQ)</option>
-          <option value="ML-KEM-768+AES-GCM-256" selected>2. ML-KEM-768+AES-GCM-256 (PQ)</option>
-          <option value="ML-KEM-512+AES-GCM-256">3. ML-KEM-512+AES-GCM-256 (Fast PQ)</option>
-          <option value="AES-GCM-256">4. AES-GCM-256 (Good • Not PQ)</option>
-          <option value="CHACHA20-POLY1305">5. CHACHA20-POLY1305 (Good • Not PQ)</option>
-          <option value="AES-GCM-128">6. AES-GCM-128 (Balanced • Not PQ)</option>
-          <option value="AES-CTR-256">7. AES-CTR-256 (Fast • Not PQ)</option>
-          <option value="AES-GCM-256-FAST">8. AES-GCM-256-FAST (Weak/Legacy)</option>
-          <option value="AES-CTR-128">9. AES-CTR-128 (Outdated/Fast)</option>
-          <option value="AES-CTR-128-FAST">10. AES-CTR-128-FAST (Fastest • Outdated)</option>
+        <select id="cipherSelect" title="Active encryption cipher (change to re-negotiate with all connected peers)">
+          <option value="ML-KEM-768+AES-GCM-256">ML-KEM-768+AES-GCM-256</option>
+          <option value="AES-GCM-256">AES-GCM-256 (not quantum safe)</option>
+          <option value="AES-CTR-256">AES-CTR-256 (not quantum safe)</option>
+          <option value="AES-GCM-128">AES-GCM-128 (not quantum safe)</option>
+          <option value="AES-CTR-128">AES-CTR-128 (not quantum safe)</option>
+          <option value="AES-GCM-256-FAST">AES-GCM-256-FAST (not quantum safe)</option>
+          <option value="AES-CTR-256-FAST">AES-CTR-256-FAST (not quantum safe)</option>
+          <option value="AES-GCM-128-FAST">AES-GCM-128-FAST (not quantum safe)</option>
+          <option value="AES-CTR-128-FAST">AES-CTR-128-FAST (not quantum safe)</option>
+          <option value="CHACHA20-POLY1305-COMPAT">CHACHA20-POLY1305-COMPAT (not quantum safe)</option>
         </select>
         <span id="cipherSafetyNote" class="log-sub" style="font-size:9px; color:#facc15; white-space:nowrap;">not quantum safe</span>
       </div>
       <div class="row">
-        <button id="ringSoundBtn" class="secondary icon-btn" style="padding:4px 6px; font-size:13px;" title="Connection beep sound: ON (click to mute)">&#128266;</button>
         <button id="dndBtn" class="secondary icon-btn" title="Toggle Do Not Disturb (blocks calls/connects for 60 min)">DND</button>
         <button id="logoutBtn" class="secondary icon-btn">Sign Out</button>
       </div>
@@ -1796,7 +1767,7 @@
     <div class="modal-card" style="text-align: center;">
       <h3>About</h3>
       <p style="font-size: 14px; color: var(--text); font-weight: 600;">Secure Comm by LiquidSky LLC</p>
-      <p id="aboutVersionText">Version 2.7.39</p>
+      <p id="aboutVersionText">Version 2.7.42</p>
       <button id="closeAboutModalBtn" class="secondary">Close</button>
     </div>
   </div>

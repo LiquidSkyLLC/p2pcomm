@@ -34,7 +34,7 @@ let wsKeepaliveTimer = null;
 let wsConsecutiveDrops = 0;
 const WS_KEEPALIVE_INTERVAL_MS = 25000;
 const PRESENCE_TIMEOUT_MS = 2500;
-const REQUEST_TIMEOUT_MS = 30000; // 30-second timeout for connect/call requests
+const REQUEST_TIMEOUT_MS = 10000; // 10-second timeout for connect/call requests
 const RELAY_POLL_INTERVAL_MS = 60000;
 let pendingOutgoingRequest = null; // { peerEmail, reqType, sentAt, timer }
 let incomingConsentTimer = null; // Check every 1 minute if offline peer is connected
@@ -220,10 +220,6 @@ const storageReadyPromise = (async () => {
   if (Array.isArray(ngHist)) nonGmailAccountHistory = ngHist;
   const grps = await Vault.getLocal("savedGroups", null);
   if (Array.isArray(grps)) { savedGroups = grps; renderGroupsBar(); }
-  const rse = await Vault.getLocal("ringSoundEnabled", true);
-  ringSoundEnabled = rse !== false;
-  updateRingSoundBtnUI();
-  syncCipherSelectUI();
   renderNonGmailHistory();
   const savedDndUntil = await Vault.getLocal("dndUntil", 0);
   if (typeof savedDndUntil === "number" && savedDndUntil > Date.now()) {
@@ -1297,38 +1293,40 @@ function setPqcRekeying(active, labelText = "rekeying...") {
     label.textContent = labelText;
   } else {
     el.classList.remove("rekeying");
-    if (typeof syncCipherSelectUI === "function") syncCipherSelectUI();
+    if (currentUser && CryptoLayer.isReady() && activePeerEmail) {
+      el.classList.add("secured");
+      label.textContent = "secured";
+    } else {
+      el.classList.remove("secured");
+      label.textContent = "unsecured";
+    }
   }
 }
 
-function syncCipherSelectUI(overrideCipher = null) {
+function syncCipherSelectUI() {
   const sel = $("cipherSelect");
   const note = $("cipherSafetyNote");
   const ind = $("pqcStatusIndicator");
   if (!sel) return;
   sel.disabled = false;
-  const active = overrideCipher || (CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : "ML-KEM-768+AES-GCM-256");
-  const matchedOpt = Array.from(sel.options).find(o => o.value === active);
-  if (matchedOpt) {
-    sel.value = matchedOpt.value;
+  const active = CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : "AES-GCM-256";
+  if (active && Array.from(sel.options).some(o => o.value === active)) {
+    sel.value = active;
   }
   const pqSafe = Boolean(CryptoLayer.isQuantumSafeCipher && CryptoLayer.isQuantumSafeCipher(active));
-  const tier = CryptoLayer.getCipherTier ? CryptoLayer.getCipherTier(active) : (pqSafe ? "pq" : "good");
   if (note) {
     note.textContent = pqSafe ? "quantum safe" : "not quantum safe";
-    note.style.color = tier === "pq" ? "#86efac" : tier === "good" ? "#facc15" : "#fca5a5";
+    note.style.color = pqSafe ? "#86efac" : "#facc15";
   }
-  if (ind && !ind.classList.contains("rekeying")) {
-    ind.classList.remove("tier-green", "tier-yellow", "tier-red", "secured");
-    if (tier === "pq") {
-      ind.classList.add("tier-green");
-      if ($("pqcStatusLabel")) $("pqcStatusLabel").textContent = "pq-safe";
-    } else if (tier === "good") {
-      ind.classList.add("tier-yellow");
-      if ($("pqcStatusLabel")) $("pqcStatusLabel").textContent = "not pq";
+  if (ind && !ind.classList.contains("rekeying") && currentUser && CryptoLayer.isReady()) {
+    if (!pqSafe) {
+      ind.classList.remove("secured");
+      ind.classList.add("rekeying");
+      if ($("pqcStatusLabel")) $("pqcStatusLabel").textContent = "secured";
     } else {
-      ind.classList.add("tier-red");
-      if ($("pqcStatusLabel")) $("pqcStatusLabel").textContent = "weak";
+      ind.classList.remove("rekeying");
+      ind.classList.add("secured");
+      if ($("pqcStatusLabel")) $("pqcStatusLabel").textContent = "secured";
     }
   }
 }
@@ -4151,8 +4149,8 @@ async function requestPqcConnection() {
   ErrorLogger.logAction("SIGNAL", "connect_request_sent", { to: peerEmail, targetDeviceId: activePeerDeviceId });
   if (sent) {
     startOutgoingRequestTimer(peerEmail, "connect", sentAt, false);
-    addSystemMessage(`${getDisplayName(peerEmail)} is connected — waiting up to 30s for them to accept...`);
-    showToast(`${getDisplayName(peerEmail)} is online — waiting to accept (30s).`);
+    addSystemMessage(`${getDisplayName(peerEmail)} is connected — waiting up to 10s for them to accept...`);
+    showToast(`${getDisplayName(peerEmail)} is online — waiting to accept (10s).`);
   } else {
     addSystemMessage("Could not send connection request — signaling disconnected.");
   }
@@ -4211,8 +4209,8 @@ async function requestAudioCall() {
     activePeerEmail = peerEmail;
     const sentAt = new Date().toISOString();
     startOutgoingRequestTimer(peerEmail, "call", sentAt, true);
-    addSystemMessage(`${getDisplayName(peerEmail)} is connected — waiting up to 30s for them to accept the call...`);
-    showToast(`${getDisplayName(peerEmail)} is connected — waiting to accept call (30s).`);
+    addSystemMessage(`${getDisplayName(peerEmail)} is connected — waiting up to 10s for them to accept the call...`);
+    showToast(`${getDisplayName(peerEmail)} is connected — waiting to accept call (10s).`);
     await sendCallControl({
       type: "call-request",
       to: peerEmail,
@@ -4229,8 +4227,8 @@ async function requestAudioCall() {
     activePeerEmail = peerEmail;
     const sentAt = new Date().toISOString();
     startOutgoingRequestTimer(peerEmail, "call", sentAt, false);
-    addSystemMessage(`${getDisplayName(peerEmail)} is connected — waiting up to 30s for them to accept the call...`);
-    showToast(`${getDisplayName(peerEmail)} is connected — waiting to accept call (30s).`);
+    addSystemMessage(`${getDisplayName(peerEmail)} is connected — waiting up to 10s for them to accept the call...`);
+    showToast(`${getDisplayName(peerEmail)} is connected — waiting to accept call (10s).`);
     await sendCallControl({
       type: "call-request",
       to: peerEmail,
@@ -5872,7 +5870,7 @@ function openRelayComposerModal(peerEmail, opts = {}) {
   $("relayVoicePreview").src = "";
   $("relayComposerError").classList.add("hidden");
   $("relayComposerSubtitle").textContent = opts.missed
-    ? `${getDisplayName(peerEmail)} did not answer within 30 seconds (may be away from their desk). Send a Voice or Text Relay message — they will be prompted to accept it.`
+    ? `${getDisplayName(peerEmail)} did not answer within 10 seconds (may be away from their desk). Send a Voice or Text Relay message — they will be prompted to accept it.`
     : opts.dnd
     ? `${getDisplayName(peerEmail)} is currently in Do Not Disturb (DND) mode. Queue a Voicemail or Text message — it will wait and deliver once DND is turned off and they accept.`
     : `${getDisplayName(peerEmail)} is not connected right now. Create a Text or Voice message (voicemail) — Secure Comm will check every 1 minute and deliver it once they log in and accept.`;
@@ -6092,7 +6090,6 @@ $("dndBtn").addEventListener("click", () => {
 
 // --- 10-Second Connection/Call Request Timeout & Missed Call Notice ---
 function clearOutgoingRequestTimer() {
-  stopRingBeepLoop();
   if (pendingOutgoingRequest && pendingOutgoingRequest.timer) {
     clearTimeout(pendingOutgoingRequest.timer);
   }
@@ -6108,7 +6105,6 @@ function clearIncomingConsentTimer() {
 
 function startOutgoingRequestTimer(peerEmail, reqType, sentAt, viaDc = false) {
   clearOutgoingRequestTimer();
-  startRingBeepLoop();
   const timer = setTimeout(async () => {
     const req = pendingOutgoingRequest;
     pendingOutgoingRequest = null;
@@ -6126,7 +6122,7 @@ function startOutgoingRequestTimer(peerEmail, reqType, sentAt, viaDc = false) {
       sendSignal(payload);
     }
     const label = getDisplayName(req.peerEmail);
-    addSystemMessage(`${label} did not respond within 30s — prompting for Voice/Text Relay.`);
+    addSystemMessage(`${label} did not respond within 10s — prompting for Voice/Text Relay.`);
     showToast(`${label} did not answer — leave a Voice or Text Relay message.`, 4000);
     openRelayComposerModal(req.peerEmail, { missed: true, reqType: req.reqType });
   }, REQUEST_TIMEOUT_MS);
@@ -6639,10 +6635,10 @@ if ($("confirmSendConsentBtn")) {
 if ($("cipherSelect")) {
   $("cipherSelect").addEventListener("change", async (e) => {
     const targetCipher = e.target.value;
-    const applied = await CryptoLayer.setFileCipher(targetCipher);
-    syncCipherSelectUI(applied || targetCipher);
     if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) {
-      addSystemMessage(`Local cipher preference set to ${targetCipher} (${CryptoLayer.isQuantumSafeCipher(targetCipher) ? "quantum safe" : "not quantum safe"}).`);
+      await CryptoLayer.setFileCipher(targetCipher);
+      syncCipherSelectUI();
+      addSystemMessage(`Local cipher preference set to ${targetCipher} (will sync when connected).`);
       return;
     }
     setPqcRekeying(true, "rekeying");
@@ -6654,20 +6650,20 @@ if ($("cipherSelect")) {
       await new Promise((resolve) => {
         const timer = setTimeout(() => {
           setPqcRekeying(false);
-          syncCipherSelectUI(targetCipher);
+          syncCipherSelectUI();
           resolve();
         }, 4000);
         window.__scCipherAckResolver = (ackCipher) => {
           clearTimeout(timer);
           setPqcRekeying(false);
-          syncCipherSelectUI(ackCipher || targetCipher);
-          addSystemMessage(`Encryption updated and verified with peer: ${ackCipher || targetCipher}`);
+          syncCipherSelectUI();
+          addSystemMessage(`Encryption updated and verified with peer: ${ackCipher}`);
           resolve(ackCipher);
         };
       });
     } catch (err) {
       setPqcRekeying(false);
-      syncCipherSelectUI(targetCipher);
+      syncCipherSelectUI();
       addSystemMessage(`Cipher switch failed: ${err.message}`);
     } finally {
       window.__scCipherAckResolver = null;
@@ -6892,10 +6888,9 @@ async function startActiveGroupAudioCall() {
   if (!grp || !Array.isArray(grp.members) || grp.members.length === 0) {
     return showToast("Select a group first.");
   }
-  addSystemMessage(`Group Call "${grp.name}": starting calls to ${grp.members.length} member(s) [Cipher: ${CryptoLayer.getFileCipher()}]...`);
+  addSystemMessage(`Starting group audio call for "${grp.name}"...`);
   for (const member of grp.members) {
     if (!currentUser || member.toLowerCase() === currentUser.email.toLowerCase()) continue;
-    addSystemMessage(`Group Call "${grp.name}": dialing ${getDisplayName(member)} (30s timeout)...`);
     $("peerEmailInput").value = member;
     await requestAudioCall();
   }
@@ -6914,53 +6909,15 @@ if ($("callGroupBtn")) $("callGroupBtn").addEventListener("click", startActiveGr
 
 
 let ringSoundEnabled = true;
-let ringBeepInterval = null;
-let ringAudioCtx = null;
-
-function playTelephoneBeepOnce() {
-  if (!ringSoundEnabled) return;
-  try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) return;
-    if (!ringAudioCtx) ringAudioCtx = new AudioCtx();
-    const now = ringAudioCtx.currentTime;
-    const osc = ringAudioCtx.createOscillator();
-    const gain = ringAudioCtx.createGain();
-    osc.type = "sine";
-    osc.frequency.setValueAtTime(440, now);
-    gain.gain.setValueAtTime(0.08, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
-    osc.connect(gain);
-    gain.connect(ringAudioCtx.destination);
-    osc.start(now);
-    osc.stop(now + 0.36);
-  } catch {}
-}
-
-function startRingBeepLoop() {
-  stopRingBeepLoop();
-  playTelephoneBeepOnce();
-  ringBeepInterval = setInterval(playTelephoneBeepOnce, 2000);
-}
-
-function stopRingBeepLoop() {
-  if (ringBeepInterval) {
-    clearInterval(ringBeepInterval);
-    ringBeepInterval = null;
-  }
-}
-
 function updateRingSoundBtnUI() {
   const btn = $("ringSoundBtn");
   if (!btn) return;
   btn.innerHTML = ringSoundEnabled ? "&#128266;" : "&#128263;";
-  btn.title = ringSoundEnabled ? "Telephone beep enabled (click to mute)" : "Telephone beep muted (click to enable)";
+  btn.title = ringSoundEnabled ? "Connection beep enabled (click to mute)" : "Connection beep muted (click to enable)";
 }
-
 if ($("ringSoundBtn")) {
   $("ringSoundBtn").addEventListener("click", async () => {
     ringSoundEnabled = !ringSoundEnabled;
-    if (!ringSoundEnabled) stopRingBeepLoop();
     await Vault.setLocal("ringSoundEnabled", ringSoundEnabled).catch(() => {});
     updateRingSoundBtnUI();
     showToast(ringSoundEnabled ? "Connection beep sound ON" : "Connection beep sound OFF");
