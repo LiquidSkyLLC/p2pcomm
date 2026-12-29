@@ -1677,16 +1677,25 @@ async function detectConnectionRoute(targetPc = pc) {
   }
   try {
     const stats = await targetPc.getStats();
-    let selectedPair = null;
+    let nominatedPair = null;
+    let succeededPair = null;
+    let activeTransportPairId = null;
     const candidates = new Map();
+    const pairs = new Map();
     stats.forEach((report) => {
+      if (report.type === "transport" && report.selectedCandidatePairId) {
+        activeTransportPairId = report.selectedCandidatePairId;
+      }
       if (report.type === "local-candidate" || report.type === "remote-candidate") {
         candidates.set(report.id, report);
       }
-      if (report.type === "candidate-pair" && report.state === "succeeded" && report.nominated) {
-        selectedPair = report;
+      if (report.type === "candidate-pair") {
+        pairs.set(report.id, report);
+        if (report.state === "succeeded" && report.nominated) nominatedPair = report;
+        if (report.state === "succeeded" && !succeededPair) succeededPair = report;
       }
     });
+    const selectedPair = (activeTransportPairId && pairs.get(activeTransportPairId)) || nominatedPair || succeededPair;
     if (selectedPair) {
       const localC = candidates.get(selectedPair.localCandidateId);
       const remoteC = candidates.get(selectedPair.remoteCandidateId);
@@ -1758,17 +1767,26 @@ async function negotiateOptimalFileCipher() {
   await pendingCipherNegotiation;
 }
 
+function setPauseButtonState(ui, isPaused) {
+  if (!ui?.actionsEl) return;
+  const btn = ui.actionsEl.querySelector(".file-pause-btn");
+  if (btn) btn.textContent = isPaused ? "Resume" : "Pause";
+}
+
 function attachSenderTransferControls(batchId, ui) {
   ui.actionsEl.innerHTML = "";
   const pauseBtn = document.createElement("button");
-  pauseBtn.className = "secondary icon-btn";
+  pauseBtn.className = "secondary icon-btn file-pause-btn";
   pauseBtn.textContent = "Pause";
   pauseBtn.onclick = async () => {
     const b = outgoingBatches.get(batchId);
     if (!b) return;
     if (!b.paused) {
       b.paused = true;
-      pauseBtn.textContent = "Resume";
+      b.lastSampleBytes = b.sentBytes || 0;
+      b.lastSampleTs = Date.now();
+      setPauseButtonState(ui, true);
+      updateFileCardStats(ui, { speedLabel: "↑", bytesPerSec: 0, remainingBytes: Math.max(0, b.totalSize - (b.sentBytes || 0)), cipher: CryptoLayer.getFileCipher(), route: b.routeLabel });
       ui.statusEl.textContent = "Paused — click Resume (peer approval required) to continue";
       await sendEncryptedControl({ kind: "file-pause", batchId }).catch(() => {});
     } else {
@@ -1784,6 +1802,7 @@ function attachSenderTransferControls(batchId, ui) {
     if (b) { b.cancelled = true; b.paused = false; }
     ui.actionsEl.innerHTML = "";
     ui.statusEl.textContent = "Terminated by sender";
+    updateFileCardStats(ui, { speedLabel: "↑", bytesPerSec: 0, remainingBytes: 0, cipher: CryptoLayer.getFileCipher(), route: b?.routeLabel });
     await sendEncryptedControl({ kind: "file-cancel", batchId }).catch(() => {});
     await clearInterruptedTransferState(batchId);
     outgoingBatches.delete(batchId);
@@ -1794,14 +1813,17 @@ function attachSenderTransferControls(batchId, ui) {
 function attachReceiverTransferControls(batchId, ui) {
   ui.actionsEl.innerHTML = "";
   const pauseBtn = document.createElement("button");
-  pauseBtn.className = "secondary icon-btn";
+  pauseBtn.className = "secondary icon-btn file-pause-btn";
   pauseBtn.textContent = "Pause";
   pauseBtn.onclick = async () => {
     const b = incomingBatches.get(batchId);
     if (!b) return;
     if (!b.paused) {
       b.paused = true;
-      pauseBtn.textContent = "Resume";
+      b.lastSampleBytes = b.totalReceived || 0;
+      b.lastSampleTs = Date.now();
+      setPauseButtonState(ui, true);
+      updateFileCardStats(ui, { speedLabel: "↓", bytesPerSec: 0, remainingBytes: Math.max(0, b.totalSize - (b.totalReceived || 0)), cipher: b.activeCipher || CryptoLayer.getFileCipher(), route: b.routeLabel });
       ui.statusEl.textContent = "Paused — click Resume (sender approval required) to continue";
       await sendEncryptedControl({ kind: "file-pause", batchId }).catch(() => {});
     } else {
@@ -1823,6 +1845,7 @@ function attachReceiverTransferControls(batchId, ui) {
     }
     ui.actionsEl.innerHTML = "";
     ui.statusEl.textContent = "Stopped / terminated by receiver";
+    updateFileCardStats(ui, { speedLabel: "↓", bytesPerSec: 0, remainingBytes: 0, cipher: b?.activeCipher || CryptoLayer.getFileCipher(), route: b?.routeLabel });
     await sendEncryptedControl({ kind: "file-cancel", batchId }).catch(() => {});
     await clearInterruptedTransferState(batchId);
   };
@@ -1983,8 +2006,16 @@ async function sendAcceptedOutgoingBatch(batchId) {
         sentBytes += chunkBytes.length;
         const pct = totalSize > 0 ? Math.min(100, Math.round((sentBytes / totalSize) * 100)) : 100;
         ui.fill.style.width = `${pct}%`;
-        const elapsedSec = Math.max(0.1, (Date.now() - transferStartTs) / 1000);
-        const upBps = sentBytes / elapsedSec;
+        batch.sentBytes = sentBytes;
+        batch.routeLabel = transferRoute;
+        if (!batch.lastSampleTs) { batch.lastSampleTs = transferStartTs; batch.lastSampleBytes = 0; }
+        const nowTs = Date.now();
+        const winSec = Math.max(0.15, (nowTs - batch.lastSampleTs) / 1000);
+        const upBps = batch.paused ? 0 : Math.max(0, (sentBytes - batch.lastSampleBytes) / winSec);
+        if (nowTs - batch.lastSampleTs >= 500) {
+          batch.lastSampleTs = nowTs;
+          batch.lastSampleBytes = sentBytes;
+        }
         updateFileCardStats(ui, {
           speedLabel: "↑",
           bytesPerSec: upBps,
@@ -2219,6 +2250,14 @@ function updateIncomingBatchCompletionUI(batchId, batch) {
   const anyOpenable = states.some(f => f.saved && typeof f.downloadId === "number");
 
   batch.ui.fill.style.width = "100%";
+  if (batch.ui.actionsEl) batch.ui.actionsEl.innerHTML = "";
+  updateFileCardStats(batch.ui, {
+    speedLabel: "↓",
+    bytesPerSec: 0,
+    remainingBytes: 0,
+    cipher: batch.activeCipher || CryptoLayer.getFileCipher(),
+    route: batch.routeLabel
+  });
   if (failedCount === 0) {
     batch.ui.statusEl.textContent = anyOpenable
       ? `Saved securely — double-click ${savedCount === 1 ? "file" : "a file"} to open ✓`
@@ -2447,19 +2486,25 @@ async function handleIncomingBinaryFrame(arrayBuffer) {
 
   const pct = batch.totalSize > 0 ? Math.min(100, Math.round((batch.totalReceived / batch.totalSize) * 100)) : 100;
   batch.ui.fill.style.width = `${pct}%`;
-  if (!batch.recvStartTs) batch.recvStartTs = Date.now();
-  if (!batch.routeLabel) {
-    batch.routeLabel = "Detecting...";
+  const hdrByte = new Uint8Array(arrayBuffer instanceof ArrayBuffer ? arrayBuffer : arrayBuffer.buffer, 0, 1)[0];
+  batch.activeCipher = hdrByte === 0x02 ? "AES-CTR-256" : hdrByte === 0x03 ? "AES-GCM-128" : "AES-GCM-256";
+  if (!batch.recvStartTs) { batch.recvStartTs = Date.now(); batch.lastSampleTs = batch.recvStartTs; batch.lastSampleBytes = 0; }
+  if (!batch.routeLabel || batch.routeLabel === "Detecting...") {
     detectConnectionRoute(pc).then(r => { batch.routeLabel = r; }).catch(() => {});
   }
-  const rxElapsed = Math.max(0.1, (Date.now() - batch.recvStartTs) / 1000);
-  const dnBps = batch.totalReceived / rxElapsed;
+  const rxNow = Date.now();
+  const rxWinSec = Math.max(0.15, (rxNow - (batch.lastSampleTs || batch.recvStartTs)) / 1000);
+  const dnBps = batch.paused ? 0 : Math.max(0, (batch.totalReceived - (batch.lastSampleBytes || 0)) / rxWinSec);
+  if (rxNow - (batch.lastSampleTs || batch.recvStartTs) >= 500) {
+    batch.lastSampleTs = rxNow;
+    batch.lastSampleBytes = batch.totalReceived;
+  }
   updateFileCardStats(batch.ui, {
     speedLabel: "↓",
     bytesPerSec: dnBps,
     remainingBytes: Math.max(0, batch.totalSize - batch.totalReceived),
-    cipher: CryptoLayer.getFileCipher(),
-    route: batch.routeLabel
+    cipher: batch.activeCipher,
+    route: batch.routeLabel || "Direct P2P"
   });
   batch.ui.statusEl.textContent = `Receiving encrypted: ${st.name} (${pct}%)`;
 }
@@ -3463,11 +3508,19 @@ function setupDataChannel(dc, modeLabel = "Chat") {
           const outB = outgoingBatches.get(data.batchId);
           if (outB) {
             outB.paused = true;
+            outB.lastSampleBytes = outB.sentBytes || 0;
+            outB.lastSampleTs = Date.now();
+            setPauseButtonState(outB.ui, true);
+            updateFileCardStats(outB.ui, { speedLabel: "↑", bytesPerSec: 0, remainingBytes: Math.max(0, outB.totalSize - (outB.sentBytes || 0)), cipher: CryptoLayer.getFileCipher(), route: outB.routeLabel });
             outB.ui.statusEl.textContent = "Paused by peer";
           }
           const inB = incomingBatches.get(data.batchId);
           if (inB) {
             inB.paused = true;
+            inB.lastSampleBytes = inB.totalReceived || 0;
+            inB.lastSampleTs = Date.now();
+            setPauseButtonState(inB.ui, true);
+            updateFileCardStats(inB.ui, { speedLabel: "↓", bytesPerSec: 0, remainingBytes: Math.max(0, inB.totalSize - (inB.totalReceived || 0)), cipher: inB.activeCipher || CryptoLayer.getFileCipher(), route: inB.routeLabel });
             inB.ui.statusEl.textContent = "Paused by sender";
           }
         } else if (data.kind === "file-resume-request") {
@@ -3476,15 +3529,30 @@ function setupDataChannel(dc, modeLabel = "Chat") {
           await sendEncryptedControl({ kind: "file-resume-response", batchId: data.batchId, accepted: approved }).catch(() => {});
           if (approved) {
             const outB = outgoingBatches.get(data.batchId);
-            if (outB) { outB.paused = false; outB.ui.statusEl.textContent = "Resuming upload..."; }
+            if (outB) {
+              outB.paused = false;
+              outB.lastSampleBytes = outB.sentBytes || 0;
+              outB.lastSampleTs = Date.now();
+              setPauseButtonState(outB.ui, false);
+              outB.ui.statusEl.textContent = "Resuming upload...";
+            }
             const inB = incomingBatches.get(data.batchId);
-            if (inB) { inB.paused = false; inB.ui.statusEl.textContent = "Resuming download..."; }
+            if (inB) {
+              inB.paused = false;
+              inB.lastSampleBytes = inB.totalReceived || 0;
+              inB.lastSampleTs = Date.now();
+              setPauseButtonState(inB.ui, false);
+              inB.ui.statusEl.textContent = "Resuming download...";
+            }
           }
         } else if (data.kind === "file-resume-response") {
           const outB = outgoingBatches.get(data.batchId);
           if (outB) {
             if (data.accepted) {
               outB.paused = false;
+              outB.lastSampleBytes = outB.sentBytes || 0;
+              outB.lastSampleTs = Date.now();
+              setPauseButtonState(outB.ui, false);
               outB.ui.statusEl.textContent = "Resume approved — continuing upload...";
             } else {
               outB.ui.statusEl.textContent = "Peer declined resume request";
@@ -3494,20 +3562,35 @@ function setupDataChannel(dc, modeLabel = "Chat") {
           if (inB) {
             if (data.accepted) {
               inB.paused = false;
+              inB.lastSampleBytes = inB.totalReceived || 0;
+              inB.lastSampleTs = Date.now();
+              setPauseButtonState(inB.ui, false);
               inB.ui.statusEl.textContent = "Resume approved — continuing download...";
             } else {
               inB.ui.statusEl.textContent = "Sender declined resume request";
             }
           }
         } else if (data.kind === "file-cancel") {
+          const outB = outgoingBatches.get(data.batchId);
+          if (outB) {
+            outB.cancelled = true;
+            outB.paused = false;
+            outB.ui.actionsEl.innerHTML = "";
+            outB.ui.statusEl.textContent = "Stopped / terminated by receiver";
+            updateFileCardStats(outB.ui, { speedLabel: "↑", bytesPerSec: 0, remainingBytes: 0, cipher: CryptoLayer.getFileCipher(), route: outB.routeLabel });
+            clearInterruptedTransferState(data.batchId);
+            outgoingBatches.delete(data.batchId);
+          }
           const b = incomingBatches.get(data.batchId);
           if (b) {
             b.ui.actionsEl.innerHTML = "";
-            b.ui.statusEl.textContent = "Cancelled by sender";
+            b.ui.statusEl.textContent = "Cancelled / terminated by sender";
+            updateFileCardStats(b.ui, { speedLabel: "↓", bytesPerSec: 0, remainingBytes: 0, cipher: b.activeCipher || CryptoLayer.getFileCipher(), route: b.routeLabel });
             for (const [, st] of b.files.entries()) {
               if (st.writable) { try { await st.writable.abort(); } catch {} }
               st.chunks = [];
             }
+            clearInterruptedTransferState(data.batchId);
             incomingBatches.delete(data.batchId);
           }
         } else if (data.kind === "file-complete") {
@@ -3519,7 +3602,9 @@ function setupDataChannel(dc, modeLabel = "Chat") {
             if (entry) entry.savedConfirmed = Boolean(data.ok);
             const allDone = Array.from(b.files.values()).every(f => f.savedConfirmed);
             if (allDone) {
+              b.ui.actionsEl.innerHTML = "";
               b.ui.statusEl.textContent = "Saved by peer ✓";
+              updateFileCardStats(b.ui, { speedLabel: "↑", bytesPerSec: 0, remainingBytes: 0, cipher: CryptoLayer.getFileCipher(), route: b.routeLabel });
               outgoingBatches.delete(data.batchId);
             } else if (!data.ok) {
               ErrorLogger.capture("FILE", `Peer reported save failure: ${data.error || "Unknown"}`, {

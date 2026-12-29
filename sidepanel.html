@@ -225,11 +225,11 @@
 
     .connect-bar {
       background: var(--surface);
-      padding: 9px 10px;
+      padding: 6px 10px;
       border-bottom: 1px solid var(--border);
       display: flex;
       flex-direction: column;
-      gap: 7px;
+      gap: 5px;
     }
     .row { display: flex; gap: 5px; align-items: center; }
 
@@ -237,10 +237,10 @@
     #signalLog {
       background: #0c0f16;
       border-bottom: 1px solid var(--border);
-      padding: 4px 10px;
-      height: 54px;          /* Strictly 3 lines (3 * 15px + padding) */
-      min-height: 54px;
-      max-height: 54px;
+      padding: 3px 10px;
+      height: 44px;          /* Compact scrollable signaling log for more chat space */
+      min-height: 44px;
+      max-height: 44px;
       overflow-y: auto;
       display: flex;
       flex-direction: column;
@@ -1388,7 +1388,7 @@
     <div class="menu-toggle-bar">
       <div class="brand-title">
         <span>Secure Comm</span>
-        <span class="ver-pill" id="topVersion">v2.7.28</span>
+        <span class="ver-pill" id="topVersion">v2.7.29</span>
       </div>
       <div id="borderAccountInfo" class="border-account hidden" title="Signed-in account">
         <span id="connDot" class="dot"></span>
@@ -1480,6 +1480,14 @@
         </div>
         <div id="recentContacts" class="contacts-chips"></div>
       </div>
+          <!-- Active Secure Connection Banner -->
+      <div id="activePeerBanner" class="hidden">
+        <div class="active-peer-left">
+          <span class="active-peer-dot"></span>
+          <span id="activePeerText">Connected</span>
+        </div>
+        <span id="activePeerSuite">PQC</span>
+      </div>
       <div id="myDevicesBar" class="my-devices-bar hidden">
         <div class="history-header">
           <span class="history-title">My Devices (same account)</span>
@@ -1487,17 +1495,9 @@
         </div>
         <div id="myDevicesChips" class="contacts-chips"></div>
       </div>
-      </div>
     </div>
 
-    <!-- Active Secure Connection Banner -->
-    <div id="activePeerBanner" class="hidden">
-      <div class="active-peer-left">
-        <span class="active-peer-dot"></span>
-        <span id="activePeerText">Connected</span>
-      </div>
-      <span id="activePeerSuite">PQC</span>
-    </div>
+
 
     <!-- 3-Line Scrollable Signaling Messages Area -->
     <div id="signalLog" title="Signaling &amp; Status Log"></div>
@@ -1632,7 +1632,7 @@
     <div class="modal-card" style="text-align: center;">
       <h3>About</h3>
       <p style="font-size: 14px; color: var(--text); font-weight: 600;">Secure Comm by LiquidSky LLC</p>
-      <p id="aboutVersionText">Version 2.7.28</p>
+      <p id="aboutVersionText">Version 2.7.29</p>
       <button id="closeAboutModalBtn" class="secondary">Close</button>
     </div>
   </div>
