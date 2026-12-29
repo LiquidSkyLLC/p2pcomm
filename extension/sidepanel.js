@@ -1638,12 +1638,171 @@ function createFileCard({ batchId, sender, files, isMe, totalSize }) {
   const actionsEl = document.createElement("div");
   actionsEl.className = "file-card-actions";
 
-  card.append(title, list, track, statusEl, actionsEl);
+  const statsEl = document.createElement("div");
+  statsEl.className = "file-stats-box hidden";
+  statsEl.innerHTML =
+    '<div>Speed: <b class="stat-speed">—</b></div>' +
+    '<div>ETA: <b class="stat-eta">—</b></div>' +
+    '<div class="stat-wide">Cipher: <b class="stat-cipher">—</b></div>' +
+    '<div class="stat-wide">Route: <b class="stat-route">—</b></div>';
+
+  card.append(title, list, track, statsEl, statusEl, actionsEl);
   wrap.append(senderEl, card);
   $("chatLog").appendChild(wrap);
   $("chatLog").scrollTop = $("chatLog").scrollHeight;
 
-  return { wrap, track, fill, statusEl, actionsEl, rowEls };
+  return { wrap, track, fill, statsEl, statusEl, actionsEl, rowEls };
+}
+
+
+// --- File Transfer v2.7.27: Live Stats, Route Detection, Pause/Stop/Terminate, Approval-Gated Resume & Cipher Negotiation ---
+const interruptedTransfers = new Map(); // batchId -> { batchId, direction, peerEmail, fileNames, totalSize, bytesDone, nextChunkByFile, savedAt }
+
+function formatTransferEta(remainingBytes, bytesPerSec) {
+  if (!bytesPerSec || bytesPerSec <= 0 || remainingBytes <= 0) return remainingBytes <= 0 ? "0s" : "—";
+  const sec = Math.max(1, Math.round(remainingBytes / bytesPerSec));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}m ${s}s`;
+}
+
+async function detectConnectionRoute(targetPc = pc) {
+  const sigHost = (() => {
+    try { return new URL($("serverUrl")?.value || DEFAULT_SIGNALING_URL).host; }
+    catch { return "Signaling Server"; }
+  })();
+  if (!targetPc || typeof targetPc.getStats !== "function") {
+    return `Via server (${sigHost})`;
+  }
+  try {
+    const stats = await targetPc.getStats();
+    let selectedPair = null;
+    const candidates = new Map();
+    stats.forEach((report) => {
+      if (report.type === "local-candidate" || report.type === "remote-candidate") {
+        candidates.set(report.id, report);
+      }
+      if (report.type === "candidate-pair" && report.state === "succeeded" && report.nominated) {
+        selectedPair = report;
+      }
+    });
+    if (selectedPair) {
+      const localC = candidates.get(selectedPair.localCandidateId);
+      const remoteC = candidates.get(selectedPair.remoteCandidateId);
+      const isRelay = localC?.candidateType === "relay" || remoteC?.candidateType === "relay";
+      if (isRelay) {
+        const relayUrl = localC?.url || remoteC?.url || sigHost;
+        return `Via TURN relay (${relayUrl})`;
+      }
+      return `Direct P2P (${localC?.candidateType || "host"} ↔ ${remoteC?.candidateType || "host"})`;
+    }
+  } catch {}
+  return `Direct P2P (signaled via ${sigHost})`;
+}
+
+function updateFileCardStats(ui, { speedLabel, bytesPerSec, remainingBytes, cipher, route }) {
+  if (!ui?.statsEl) return;
+  ui.statsEl.classList.remove("hidden");
+  const spEl = ui.statsEl.querySelector(".stat-speed");
+  const etaEl = ui.statsEl.querySelector(".stat-eta");
+  const ciEl = ui.statsEl.querySelector(".stat-cipher");
+  const rtEl = ui.statsEl.querySelector(".stat-route");
+  if (spEl) spEl.textContent = `${speedLabel} ${formatBytes(bytesPerSec || 0)}/s`;
+  if (etaEl) etaEl.textContent = formatTransferEta(remainingBytes, bytesPerSec);
+  if (ciEl && cipher) ciEl.textContent = cipher;
+  if (rtEl && route) rtEl.textContent = route;
+}
+
+async function persistInterruptedTransferState(record) {
+  interruptedTransfers.set(record.batchId, record);
+  const arr = Array.from(interruptedTransfers.values()).slice(-20);
+  await Vault.setLocal("interruptedTransfers", arr).catch(() => {});
+}
+
+async function clearInterruptedTransferState(batchId) {
+  interruptedTransfers.delete(batchId);
+  const arr = Array.from(interruptedTransfers.values());
+  await Vault.setLocal("interruptedTransfers", arr).catch(() => {});
+}
+
+async function negotiateOptimalFileCipher() {
+  if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) return;
+  try {
+    const myScores = await CryptoLayer.benchmarkFileCiphers();
+    await sendEncryptedControl({ kind: "file-cipher-offer", scores: myScores });
+  } catch {}
+}
+
+function attachSenderTransferControls(batchId, ui) {
+  ui.actionsEl.innerHTML = "";
+  const pauseBtn = document.createElement("button");
+  pauseBtn.className = "secondary icon-btn";
+  pauseBtn.textContent = "Pause";
+  pauseBtn.onclick = async () => {
+    const b = outgoingBatches.get(batchId);
+    if (!b) return;
+    if (!b.paused) {
+      b.paused = true;
+      pauseBtn.textContent = "Resume";
+      ui.statusEl.textContent = "Paused — click Resume (peer approval required) to continue";
+      await sendEncryptedControl({ kind: "file-pause", batchId }).catch(() => {});
+    } else {
+      ui.statusEl.textContent = "Requesting peer approval to resume upload...";
+      await sendEncryptedControl({ kind: "file-resume-request", batchId, from: currentUser?.email, direction: "upload" }).catch(() => {});
+    }
+  };
+  const termBtn = document.createElement("button");
+  termBtn.className = "danger icon-btn";
+  termBtn.textContent = "Terminate";
+  termBtn.onclick = async () => {
+    const b = outgoingBatches.get(batchId);
+    if (b) { b.cancelled = true; b.paused = false; }
+    ui.actionsEl.innerHTML = "";
+    ui.statusEl.textContent = "Terminated by sender";
+    await sendEncryptedControl({ kind: "file-cancel", batchId }).catch(() => {});
+    await clearInterruptedTransferState(batchId);
+    outgoingBatches.delete(batchId);
+  };
+  ui.actionsEl.append(pauseBtn, termBtn);
+}
+
+function attachReceiverTransferControls(batchId, ui) {
+  ui.actionsEl.innerHTML = "";
+  const pauseBtn = document.createElement("button");
+  pauseBtn.className = "secondary icon-btn";
+  pauseBtn.textContent = "Pause";
+  pauseBtn.onclick = async () => {
+    const b = incomingBatches.get(batchId);
+    if (!b) return;
+    if (!b.paused) {
+      b.paused = true;
+      pauseBtn.textContent = "Resume";
+      ui.statusEl.textContent = "Paused — click Resume (sender approval required) to continue";
+      await sendEncryptedControl({ kind: "file-pause", batchId }).catch(() => {});
+    } else {
+      ui.statusEl.textContent = "Requesting sender approval to resume download...";
+      await sendEncryptedControl({ kind: "file-resume-request", batchId, from: currentUser?.email, direction: "download" }).catch(() => {});
+    }
+  };
+  const stopBtn = document.createElement("button");
+  stopBtn.className = "danger icon-btn";
+  stopBtn.textContent = "Stop";
+  stopBtn.onclick = async () => {
+    const b = incomingBatches.get(batchId);
+    if (b) {
+      for (const [, st] of b.files.entries()) {
+        if (st.writable) { try { await st.writable.abort(); } catch {} }
+        st.chunks = [];
+      }
+      incomingBatches.delete(batchId);
+    }
+    ui.actionsEl.innerHTML = "";
+    ui.statusEl.textContent = "Stopped / terminated by receiver";
+    await sendEncryptedControl({ kind: "file-cancel", batchId }).catch(() => {});
+    await clearInterruptedTransferState(batchId);
+  };
+  ui.actionsEl.append(pauseBtn, stopBtn);
 }
 
 async function sendEncryptedControl(obj) {
@@ -1751,6 +1910,11 @@ async function sendAcceptedOutgoingBatch(batchId) {
   ui.track.classList.remove("hidden");
   ui.statusEl.textContent = "Sending encrypted...";
 
+  await negotiateOptimalFileCipher();
+  const transferRoute = await detectConnectionRoute(localPc);
+  const transferCipher = CryptoLayer.getFileCipher();
+  const transferStartTs = Date.now();
+  attachSenderTransferControls(batchId, ui);
   activeOutgoingSending = true;
   let sentBytes = 0;
 
@@ -1776,7 +1940,11 @@ async function sendAcceptedOutgoingBatch(batchId) {
         plainEnv.set(headerBytes, 4);
         plainEnv.set(chunkBytes, 4 + headerBytes.length);
 
-        const encryptedFrame = await CryptoLayer.encryptBytes(plainEnv, "SC-FILE-CHUNK-V1");
+        while (batch.paused && !batch.cancelled) {
+          await new Promise(r => setTimeout(r, 200));
+        }
+        if (batch.cancelled) break;
+        const encryptedFrame = await CryptoLayer.encryptFileChunk(plainEnv, "SC-FILE-CHUNK-V1");
         if (dataChannel !== localDc || localDc.readyState !== "open") {
           throw new Error("DataChannel closed before encrypted chunk could be sent.");
         }
@@ -1791,6 +1959,15 @@ async function sendAcceptedOutgoingBatch(batchId) {
         sentBytes += chunkBytes.length;
         const pct = totalSize > 0 ? Math.min(100, Math.round((sentBytes / totalSize) * 100)) : 100;
         ui.fill.style.width = `${pct}%`;
+        const elapsedSec = Math.max(0.1, (Date.now() - transferStartTs) / 1000);
+        const upBps = sentBytes / elapsedSec;
+        updateFileCardStats(ui, {
+          speedLabel: "↑",
+          bytesPerSec: upBps,
+          remainingBytes: Math.max(0, totalSize - sentBytes),
+          cipher: transferCipher,
+          route: transferRoute
+        });
         ui.statusEl.textContent = `Sending encrypted: ${name} (${pct}%)`;
       }
 
@@ -2135,7 +2312,7 @@ async function handleIncomingFileOffer(msg) {
       }
     }
 
-    ui.actionsEl.innerHTML = "";
+    attachReceiverTransferControls(batchId, ui);
     ui.track.classList.remove("hidden");
     ui.statusEl.textContent = "Accepted — waiting for encrypted chunks...";
     try {
@@ -2175,7 +2352,7 @@ async function handleIncomingFileOffer(msg) {
 async function handleIncomingBinaryFrame(arrayBuffer) {
   let plainEnv;
   try {
-    plainEnv = await CryptoLayer.decryptBytes(arrayBuffer, "SC-FILE-CHUNK-V1");
+    plainEnv = await CryptoLayer.decryptFileChunk(arrayBuffer, "SC-FILE-CHUNK-V1");
   } catch (err) {
     ErrorLogger.capture("CRYPTO", "Failed to decrypt incoming file chunk", {
       error: err?.message || String(err),
@@ -2246,6 +2423,20 @@ async function handleIncomingBinaryFrame(arrayBuffer) {
 
   const pct = batch.totalSize > 0 ? Math.min(100, Math.round((batch.totalReceived / batch.totalSize) * 100)) : 100;
   batch.ui.fill.style.width = `${pct}%`;
+  if (!batch.recvStartTs) batch.recvStartTs = Date.now();
+  if (!batch.routeLabel) {
+    batch.routeLabel = "Detecting...";
+    detectConnectionRoute(pc).then(r => { batch.routeLabel = r; }).catch(() => {});
+  }
+  const rxElapsed = Math.max(0.1, (Date.now() - batch.recvStartTs) / 1000);
+  const dnBps = batch.totalReceived / rxElapsed;
+  updateFileCardStats(batch.ui, {
+    speedLabel: "↓",
+    bytesPerSec: dnBps,
+    remainingBytes: Math.max(0, batch.totalSize - batch.totalReceived),
+    cipher: CryptoLayer.getFileCipher(),
+    route: batch.routeLabel
+  });
   batch.ui.statusEl.textContent = `Receiving encrypted: ${st.name} (${pct}%)`;
 }
 
@@ -2350,7 +2541,17 @@ async function handleIncomingFileComplete(msg) {
 }
 
 function clearPendingTransfers() {
-  for (const [, batch] of outgoingBatches.entries()) {
+  for (const [batchId, batch] of outgoingBatches.entries()) {
+    if (!batch.cancelled && activePeerEmail) {
+      persistInterruptedTransferState({
+        batchId,
+        direction: "upload",
+        peerEmail: activePeerEmail,
+        fileNames: Array.from(batch.files.values()).map(f => f.name),
+        totalSize: batch.totalSize,
+        savedAt: new Date().toISOString()
+      });
+    }
     batch.cancelled = true;
   }
   outgoingBatches.clear();
@@ -3211,6 +3412,65 @@ function setupDataChannel(dc, modeLabel = "Chat") {
             b.ui.actionsEl.innerHTML = "";
             b.ui.statusEl.textContent = "Declined by peer";
             outgoingBatches.delete(data.batchId);
+          }
+        } else if (data.kind === "file-cipher-offer") {
+          const myScores = await CryptoLayer.benchmarkFileCiphers();
+          let bestCipher = "AES-GCM-256";
+          let bestScore = -1;
+          for (const [name, score] of Object.entries(myScores)) {
+            const peerScore = data.scores?.[name];
+            if (typeof peerScore === "number") {
+              const combined = Math.min(score, peerScore);
+              if (combined > bestScore) { bestScore = combined; bestCipher = name; }
+            }
+          }
+          await CryptoLayer.setFileCipher(bestCipher);
+          await sendEncryptedControl({ kind: "file-cipher-answer", cipher: bestCipher }).catch(() => {});
+          addSystemMessage(`File encryption negotiated: ${bestCipher}`);
+        } else if (data.kind === "file-cipher-answer") {
+          if (data.cipher) {
+            await CryptoLayer.setFileCipher(data.cipher);
+            addSystemMessage(`File encryption switched to: ${data.cipher}`);
+          }
+        } else if (data.kind === "file-pause") {
+          const outB = outgoingBatches.get(data.batchId);
+          if (outB) {
+            outB.paused = true;
+            outB.ui.statusEl.textContent = "Paused by peer";
+          }
+          const inB = incomingBatches.get(data.batchId);
+          if (inB) {
+            inB.paused = true;
+            inB.ui.statusEl.textContent = "Paused by sender";
+          }
+        } else if (data.kind === "file-resume-request") {
+          const who = getDisplayName(data.from || activePeerEmail);
+          const approved = confirm(`${who} requested to resume an interrupted/paused file transfer. Approve resume?`);
+          await sendEncryptedControl({ kind: "file-resume-response", batchId: data.batchId, accepted: approved }).catch(() => {});
+          if (approved) {
+            const outB = outgoingBatches.get(data.batchId);
+            if (outB) { outB.paused = false; outB.ui.statusEl.textContent = "Resuming upload..."; }
+            const inB = incomingBatches.get(data.batchId);
+            if (inB) { inB.paused = false; inB.ui.statusEl.textContent = "Resuming download..."; }
+          }
+        } else if (data.kind === "file-resume-response") {
+          const outB = outgoingBatches.get(data.batchId);
+          if (outB) {
+            if (data.accepted) {
+              outB.paused = false;
+              outB.ui.statusEl.textContent = "Resume approved — continuing upload...";
+            } else {
+              outB.ui.statusEl.textContent = "Peer declined resume request";
+            }
+          }
+          const inB = incomingBatches.get(data.batchId);
+          if (inB) {
+            if (data.accepted) {
+              inB.paused = false;
+              inB.ui.statusEl.textContent = "Resume approved — continuing download...";
+            } else {
+              inB.ui.statusEl.textContent = "Sender declined resume request";
+            }
           }
         } else if (data.kind === "file-cancel") {
           const b = incomingBatches.get(data.batchId);

@@ -28,7 +28,59 @@ let activeSuite = "None";
 const transformedSenders = new WeakSet();
 const transformedReceivers = new WeakSet();
 
+
+// --- Adaptive File Transfer Encryption Negotiation (benchmarks peer-supported ciphers) ---
+let negotiatedFileCipher = "AES-GCM-256";
+let sessionFileAesKey = null;
+let sessionFileRawSecret = null;
+
+async function deriveFileCipherKey(cipherName = "AES-GCM-256") {
+  if (!sessionFileRawSecret) return null;
+  const baseHash = await crypto.subtle.digest("SHA-256", sessionFileRawSecret);
+  const hashBytes = new Uint8Array(baseHash);
+  if (cipherName === "AES-GCM-128") {
+    return crypto.subtle.importKey("raw", hashBytes.slice(0, 16), { name: "AES-GCM", length: 128 }, false, ["encrypt", "decrypt"]);
+  }
+  if (cipherName === "AES-CTR-256") {
+    return crypto.subtle.importKey("raw", hashBytes, { name: "AES-CTR", length: 256 }, false, ["encrypt", "decrypt"]);
+  }
+  return crypto.subtle.importKey("raw", hashBytes, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+
+async function benchmarkFileCiphers() {
+  const candidates = ["AES-GCM-256", "AES-GCM-128", "AES-CTR-256"];
+  const sample = new Uint8Array(16384);
+  crypto.getRandomValues(sample);
+  const scores = {};
+  for (const name of candidates) {
+    try {
+      const k = await deriveFileCipherKey(name) || await crypto.subtle.generateKey(
+        name.startsWith("AES-CTR") ? { name: "AES-CTR", length: 256 } : { name: "AES-GCM", length: name.endsWith("128") ? 128 : 256 },
+        false,
+        ["encrypt", "decrypt"]
+      );
+      const t0 = performance.now();
+      for (let i = 0; i < 6; i++) {
+        if (name === "AES-CTR-256") {
+          const counter = crypto.getRandomValues(new Uint8Array(16));
+          await crypto.subtle.encrypt({ name: "AES-CTR", counter, length: 64 }, k, sample);
+        } else {
+          const iv = crypto.getRandomValues(new Uint8Array(12));
+          await crypto.subtle.encrypt({ name: "AES-GCM", iv }, k, sample);
+        }
+      }
+      const elapsed = Math.max(0.05, performance.now() - t0);
+      const mbps = (sample.length * 6) / (1024 * 1024) / (elapsed / 1000);
+      scores[name] = Number(mbps.toFixed(1));
+    } catch {
+      // Unsupported cipher skipped
+    }
+  }
+  return scores;
+}
+
 async function deriveAesKey(sharedSecretBytes, suiteName) {
+  sessionFileRawSecret = sharedSecretBytes instanceof Uint8Array ? sharedSecretBytes.slice() : new Uint8Array(sharedSecretBytes);
   const hash = await crypto.subtle.digest("SHA-256", sharedSecretBytes);
   sessionFingerprint = Array.from(new Uint8Array(hash).slice(0, 6))
     .map((b) => b.toString(16).padStart(2, "0"))
@@ -42,6 +94,8 @@ async function deriveAesKey(sharedSecretBytes, suiteName) {
     ["encrypt", "decrypt"]
   );
   activeSuite = suiteName;
+  negotiatedFileCipher = "AES-GCM-256";
+  sessionFileAesKey = await deriveFileCipherKey(negotiatedFileCipher);
   return sessionFingerprint;
 }
 
@@ -59,6 +113,9 @@ export const CryptoLayer = {
     myKeys = null;
     myEcdhKeyPair = null;
     sessionAesKey = null;
+    sessionFileAesKey = null;
+    sessionFileRawSecret = null;
+    negotiatedFileCipher = "AES-GCM-256";
     sessionFingerprint = null;
     activeSuite = "None";
   },
@@ -156,6 +213,58 @@ export const CryptoLayer = {
   },
 
   // Binary AES-256-GCM envelope for encrypted file chunks: [0x01][12-byte IV][ciphertext + 16-byte tag]
+  getFileCipher() {
+    return negotiatedFileCipher;
+  },
+  async setFileCipher(cipherName) {
+    const allowed = ["AES-GCM-256", "AES-GCM-128", "AES-CTR-256"];
+    const target = allowed.includes(cipherName) ? cipherName : "AES-GCM-256";
+    sessionFileAesKey = await deriveFileCipherKey(target);
+    negotiatedFileCipher = target;
+    return target;
+  },
+  benchmarkFileCiphers,
+  async encryptFileChunk(plainBytes, aadLabel = "SC-FILE-CHUNK-V1") {
+    const key = sessionFileAesKey || sessionAesKey;
+    if (!key) throw new Error("Encrypted session not established");
+    if (negotiatedFileCipher === "AES-CTR-256") {
+      const counter = crypto.getRandomValues(new Uint8Array(16));
+      const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-CTR", counter, length: 64 }, key, plainBytes));
+      const out = new Uint8Array(1 + counter.length + cipher.length);
+      out[0] = 0x02;
+      out.set(counter, 1);
+      out.set(cipher, 1 + counter.length);
+      return out;
+    }
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const aad = encUtf8.encode(aadLabel);
+    const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad }, key, plainBytes));
+    const out = new Uint8Array(1 + iv.length + cipher.length);
+    out[0] = negotiatedFileCipher === "AES-GCM-128" ? 0x03 : 0x01;
+    out.set(iv, 1);
+    out.set(cipher, 1 + iv.length);
+    return out;
+  },
+  async decryptFileChunk(rawBuffer, aadLabel = "SC-FILE-CHUNK-V1") {
+    const key = sessionFileAesKey || sessionAesKey;
+    if (!key) throw new Error("Encrypted session not established");
+    const data = rawBuffer instanceof Uint8Array ? rawBuffer : new Uint8Array(rawBuffer);
+    if (data.length < 18) throw new Error("Invalid encrypted binary frame");
+    if (data[0] === 0x02) {
+      const counter = data.slice(1, 17);
+      const cipher = data.slice(17);
+      const plain = await crypto.subtle.decrypt({ name: "AES-CTR", counter, length: 64 }, key, cipher);
+      return new Uint8Array(plain);
+    }
+    if (data[0] === 0x01 || data[0] === 0x03) {
+      const iv = data.slice(1, 13);
+      const cipher = data.slice(13);
+      const aad = encUtf8.encode(aadLabel);
+      const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad }, key, cipher);
+      return new Uint8Array(plain);
+    }
+    throw new Error("Unsupported file chunk cipher header");
+  },
   async encryptBytes(plainBytes, aadLabel = "SC-FILE-CHUNK-V1") {
     if (!sessionAesKey) throw new Error("Encrypted session not established");
     const iv = crypto.getRandomValues(new Uint8Array(12));
