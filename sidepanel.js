@@ -2138,6 +2138,8 @@ async function sendAcceptedOutgoingBatch(batchId) {
         lastPeerActivityTs = Date.now();
 
         sentBytes += chunkBytes.length;
+        batch.lastChunkIndex = index;
+        batch.lastSentBytes = sentBytes;
         const pct = totalSize > 0 ? Math.min(100, Math.round((sentBytes / totalSize) * 100)) : 100;
         ui.fill.style.width = `${pct}%`;
         batch.sentBytes = sentBytes;
@@ -2777,6 +2779,8 @@ function clearPendingTransfers() {
         peerEmail: activePeerEmail,
         fileNames: Array.from(batch.files.values()).map(f => f.name),
         totalSize: batch.totalSize,
+        bytesDone: batch.lastSentBytes || 0,
+        lastChunkIndex: batch.lastChunkIndex ?? -1,
         savedAt: new Date().toISOString()
       });
     }
@@ -2971,7 +2975,7 @@ function startP2pWatchdog() {
     }
 
     // Do not falsely time out while saturating a slow uplink during active encrypted file transfer
-    const sendingLargeFile = activeOutgoingSending && watchDc.bufferedAmount > 0 && watchPc.iceConnectionState === "connected";
+    const sendingLargeFile = activeOutgoingSending && watchPc && watchPc.iceConnectionState === "connected";
     if (!sendingLargeFile && Date.now() - lastPeerActivityTs > P2P_TIMEOUT_MS) {
       stopP2pWatchdog();
       ErrorLogger.warn("WEBRTC", `Peer heartbeat timeout after ${Date.now() - lastPeerActivityTs}ms`);
@@ -3478,6 +3482,7 @@ function setupDataChannel(dc, modeLabel = "Chat") {
 
   localDc.onclose = async () => {
     if (dataChannel !== localDc || dcEpoch !== myDcEpoch) return;
+    ErrorLogger.warn("WEBRTC", `DataChannel closed (sending=${activeOutgoingSending}, pc=${pc?.connectionState || "none"}, ice=${pc?.iceConnectionState || "none"})`);
     await terminateAllConnections(false, true);
     addSystemMessage("P2P connection closed.");
   };
