@@ -1345,6 +1345,10 @@
       text-overflow: ellipsis;
     }
 
+    .my-devices-bar { display: flex; flex-direction: column; gap: 4px; padding-top: 5px; border-top: 1px dashed var(--border); }
+    .device-self-pill { font-size: 9px; color: #93c5fd; background: rgba(59, 130, 246, 0.14); border: 1px solid rgba(59, 130, 246, 0.35); border-radius: 9px; padding: 1px 6px; }
+    .chip.device-chip { border-color: rgba(56, 189, 248, 0.55); background: rgba(14, 165, 233, 0.12); color: #bae6fd; }
+    .verbose-bar { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
     /* Standalone Movable / Resizable Window Mode */
     body.standalone-mode {
       min-width: 320px;
@@ -1368,7 +1372,7 @@
     <div class="menu-toggle-bar">
       <div class="brand-title">
         <span>Secure Comm</span>
-        <span class="ver-pill" id="topVersion">v2.7.25</span>
+        <span class="ver-pill" id="topVersion">v2.7.26</span>
       </div>
       <div id="borderAccountInfo" class="border-account hidden" title="Signed-in account">
         <span id="connDot" class="dot"></span>
@@ -1459,6 +1463,14 @@
           </div>
         </div>
         <div id="recentContacts" class="contacts-chips"></div>
+      </div>
+      <div id="myDevicesBar" class="my-devices-bar hidden">
+        <div class="history-header">
+          <span class="history-title">My Devices (same account)</span>
+          <span id="myDeviceBadge" class="device-self-pill">This device</span>
+        </div>
+        <div id="myDevicesChips" class="contacts-chips"></div>
+      </div>
       </div>
     </div>
 
@@ -1604,7 +1616,7 @@
     <div class="modal-card" style="text-align: center;">
       <h3>About</h3>
       <p style="font-size: 14px; color: var(--text); font-weight: 600;">Secure Comm by LiquidSky LLC</p>
-      <p id="aboutVersionText">Version 2.7.25</p>
+      <p id="aboutVersionText">Version 2.7.26</p>
       <button id="closeAboutModalBtn" class="secondary">Close</button>
     </div>
   </div>
@@ -1670,6 +1682,14 @@
         <div class="row" style="gap:5px;">
           <button id="clearErrorsBtn" class="danger icon-btn">Clear</button>
           <button id="sendErrorsBtn" class="success icon-btn">Send to Developer</button>
+      </div>
+      <div class="verbose-bar">
+        <label class="err-consent-row" style="flex:1; margin:0;">
+          <input type="checkbox" id="verboseDebugChk" />
+          <span>Verbose debug mode (plaintext action log)</span>
+        </label>
+        <button id="saveVerboseBtn" class="secondary icon-btn" title="Save verbose action log to file">Save Log</button>
+        <button id="sendVerboseBtn" class="secondary icon-btn" title="Ask to send verbose action log to developer">Send Log</button>
         </div>
       </div>
       <button id="closeErrorsModalBtn" class="secondary">Close</button>

@@ -66,6 +66,28 @@ let lastPeerActivityTs = 0;
 const P2P_PING_INTERVAL_MS = 4000;
 const P2P_TIMEOUT_MS = 15000;
 
+
+let activePeerDeviceId = null;
+const myDeviceId = (() => {
+  const ua = navigator.userAgent || "";
+  const isIPad = /iPad/i.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const isPhone = /iPhone|Android.*Mobile|Mobile/i.test(ua);
+  const kind = isPhone ? "Mobile" : isIPad ? "iPad" : /Mac/i.test(ua) ? "Mac" : /Win/i.test(ua) ? "Windows" : "Desktop";
+  const rand = (crypto?.randomUUID ? crypto.randomUUID().slice(0, 6) : Math.random().toString(36).slice(2, 8));
+  return `${kind}-${rand}`;
+})();
+const myDeviceLabel = (() => {
+  const ua = navigator.userAgent || "";
+  if (/iPhone/i.test(ua)) return "iPhone";
+  if (/iPad/i.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)) return "iPad";
+  if (/Android.*Mobile|Mobile/i.test(ua)) return "Mobile Phone";
+  if (/Mac/i.test(ua)) return "Mac Laptop/Desktop";
+  if (/Win/i.test(ua)) return "Windows PC";
+  return "Desktop";
+})();
+const knownSameAccountDevices = new Map();
+let reportKindPending = "errors";
+
 let currentUser = null, activePeerEmail = null;
 let pendingEmailOtp = null; // { email, code, expiresAt, remoteVerified }
 let nonGmailAccountHistory = []; // [{ email, authMethod, methodType, lastLogin }]
@@ -2826,7 +2848,9 @@ function connectSignaling() {
     wsReconnectDelay = 1500;
     wsConsecutiveDrops = 0;
     $("connDot").classList.add("online");
-    sendSignal({ type: "register", email: currentUser.email });
+    sendSignal({ type: "register", email: currentUser.email, deviceId: myDeviceId, deviceLabel: myDeviceLabel });
+    sendSignal({ type: "device-hello", email: currentUser.email, deviceId: myDeviceId, deviceLabel: myDeviceLabel });
+    ErrorLogger.logAction("SIGNAL", "register_and_device_hello", { email: currentUser.email, deviceId: myDeviceId, label: myDeviceLabel });
     startWsKeepalive(currentWs);
     startSoftPingPoller();
     startRelayPoller();
@@ -3546,7 +3570,8 @@ async function requestPqcConnection() {
   }
   activePeerEmail = peerEmail;
   const sentAt = new Date().toISOString();
-  const sent = sendSignal({ type: "connect-request", to: peerEmail, from: currentUser.email, sentAt });
+  const sent = sendSignal({ type: "connect-request", to: peerEmail, from: currentUser.email, fromDeviceId: myDeviceId, fromDeviceLabel: myDeviceLabel, targetDeviceId: activePeerDeviceId || null });
+  ErrorLogger.logAction("SIGNAL", "connect_request_sent", { to: peerEmail, targetDeviceId: activePeerDeviceId });
   if (sent) {
     startOutgoingRequestTimer(peerEmail, "connect", sentAt, false);
     addSystemMessage(`${getDisplayName(peerEmail)} is connected — waiting up to 10s for them to accept...`);
@@ -3912,6 +3937,26 @@ $("consentDenyBtn").addEventListener("click", () => {
 });
 
 async function handleSignal(msg) {
+  if (msg.type === "device-hello" || msg.type === "device-list") {
+    if (currentUser && msg.email && msg.email.toLowerCase() === currentUser.email.toLowerCase()) {
+      const list = Array.isArray(msg.devices) ? msg.devices : [msg];
+      list.forEach((d) => {
+        if (d && d.deviceId && d.deviceId !== myDeviceId) {
+          knownSameAccountDevices.set(d.deviceId, { deviceId: d.deviceId, label: d.deviceLabel || d.label || "Other Device", lastSeen: Date.now() });
+        }
+      });
+      renderMyDevicesBar();
+      if (msg.type === "device-hello" && msg.deviceId !== myDeviceId) {
+        sendSignal({ type: "device-list", to: msg.from || msg.email, email: currentUser.email, deviceId: myDeviceId, deviceLabel: myDeviceLabel });
+      }
+    }
+    return;
+  }
+  if (msg.type === "device-bye") {
+    if (msg.deviceId) knownSameAccountDevices.delete(msg.deviceId);
+    renderMyDevicesBar();
+    return;
+  }
   if (msg.type === "presence-ping") {
     sendSignal({
       type: "presence-pong",
@@ -5895,3 +5940,99 @@ $("confirmMediaPermPromptBtn").addEventListener("click", async () => {
     chrome.tabs.create({ url: chrome.runtime.getURL("permissions.html") });
   }
 });
+
+
+function renderMyDevicesBar() {
+  const bar = $("myDevicesBar");
+  const chips = $("myDevicesChips");
+  const badge = $("myDeviceBadge");
+  if (!bar || !chips) return;
+  if (badge) badge.textContent = `${myDeviceLabel} (${myDeviceId.slice(-6)})`;
+  const now = Date.now();
+  for (const [id, info] of knownSameAccountDevices.entries()) {
+    if (now - info.lastSeen > 120000) knownSameAccountDevices.delete(id);
+  }
+  const others = Array.from(knownSameAccountDevices.values()).filter(d => d.deviceId !== myDeviceId);
+  if (others.length === 0) { bar.classList.add("hidden"); chips.innerHTML = ""; return; }
+  bar.classList.remove("hidden");
+  chips.innerHTML = "";
+  others.forEach((d) => {
+    const chip = document.createElement("span");
+    chip.className = "chip device-chip";
+    chip.textContent = `📱 ${d.label || d.deviceId}`;
+    chip.title = `Same account on ${d.label || d.deviceId} — click to select`;
+    chip.onclick = () => {
+      selectedContactChipEmail = currentUser?.email || "";
+      activePeerDeviceId = d.deviceId;
+      $("peerEmailInput").value = currentUser?.email || "";
+      renderHistoryChips();
+      showToast(`Selected your ${d.label || "other"} device — click Connect`);
+      ErrorLogger.logAction("DEVICE", "selected_same_account_device", { targetDeviceId: d.deviceId, label: d.label });
+    };
+    chips.appendChild(chip);
+  });
+}
+
+async function saveVerboseLogToFile() {
+  const report = ErrorLogger.formatVerboseReport({ ...getDiagnosticContext?.() || {}, deviceId: myDeviceId, deviceLabel: myDeviceLabel });
+  const filename = `secure-comm-verbose-log-v${EXTENSION_VERSION}.txt`;
+  try {
+    if (typeof window.showSaveFilePicker === "function") {
+      const handle = await window.showSaveFilePicker({ suggestedName: filename });
+      const writable = await handle.createWritable();
+      await writable.write(report);
+      await writable.close();
+      showToast(`Saved ${filename}`);
+      return;
+    }
+  } catch (err) {
+    if (err && err.name === "AbortError") { showToast("Save cancelled."); return; }
+  }
+  const blob = new Blob([report], { type: "text/plain;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = filename; a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+  showToast(`Saved ${filename}`);
+}
+
+async function submitReportByKind(kind) {
+  const isVerbose = kind === "verbose";
+  const report = isVerbose
+    ? ErrorLogger.formatVerboseReport({ ...getDiagnosticContext?.() || {}, deviceId: myDeviceId, deviceLabel: myDeviceLabel })
+    : (typeof ErrorLogger.formatReport === "function" ? ErrorLogger.formatReport({}) : "");
+  const label = isVerbose ? "Verbose Action Log" : "Diagnostic Error Report";
+  const title = encodeURIComponent(`[v${EXTENSION_VERSION}] ${label}`);
+  try { await navigator.clipboard.writeText(report); } catch {}
+  const issueUrl = `${GITHUB_ISSUES_NEW_URL}?title=${title}&body=${encodeURIComponent("Report copied to clipboard (paste below if needed):\n\n```text\n" + report.slice(0, 4500) + "\n```")}`;
+  chrome.tabs.create({ url: issueUrl });
+  showToast(`${label} ready — copied & opened report page.`);
+}
+
+if ($("verboseDebugChk")) {
+  $("verboseDebugChk").addEventListener("change", (e) => {
+    const on = Boolean(e.target.checked);
+    ErrorLogger.setVerboseEnabled(on);
+    showToast(on ? "Verbose plaintext logging ENABLED." : "Verbose plaintext logging DISABLED.");
+    if (!on && ErrorLogger.getVerboseEntries().length > 0) {
+      if (confirm("Verbose debug mode disabled. Save the plaintext action log to a file now?")) {
+        saveVerboseLogToFile();
+      }
+    }
+  });
+}
+if ($("saveVerboseBtn")) $("saveVerboseBtn").addEventListener("click", saveVerboseLogToFile);
+if ($("sendVerboseBtn")) {
+  $("sendVerboseBtn").addEventListener("click", () => {
+    reportKindPending = "verbose";
+    if ($("sendConsentModal")) $("sendConsentModal").classList.remove("hidden");
+  });
+}
+if ($("sendErrorsBtn")) {
+  $("sendErrorsBtn").addEventListener("click", () => { reportKindPending = "errors"; });
+}
+if ($("confirmSendConsentBtn")) {
+  $("confirmSendConsentBtn").addEventListener("click", () => {
+    submitReportByKind(reportKindPending || "errors");
+  });
+}

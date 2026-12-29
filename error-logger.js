@@ -97,6 +97,7 @@ function pushEntry({ level = "ERROR", source = "APP", message = "", details = ""
     }
     scheduleSaveEntries();
     emitChange();
+    if (verboseEnabled) { verboseEntries.push({ ts: entry.ts, level: entry.level, source: entry.source, action: entry.message, detail: entry.details }); if (verboseEntries.length > MAX_VERBOSE_ENTRIES) verboseEntries = verboseEntries.slice(-MAX_VERBOSE_ENTRIES); emitVerboseChange(); }
     if (entry.level === "ERROR") {
       emitNewError(entry);
     }
@@ -294,6 +295,102 @@ function formatReport(context = {}) {
   return lines.join("\n");
 }
 
+
+// --- Verbose Plaintext Action Debug Mode (opt-in, never auto-sent) ---
+const MAX_VERBOSE_ENTRIES = 1000;
+let verboseEnabled = false;
+let verboseEntries = [];
+let verboseListeners = [];
+
+function emitVerboseChange() {
+  for (const fn of verboseListeners) {
+    try { fn({ enabled: verboseEnabled, count: verboseEntries.length }); } catch {}
+  }
+}
+
+function setVerboseEnabled(enabled) {
+  verboseEnabled = Boolean(enabled);
+  const ts = new Date().toISOString();
+  verboseEntries.push({
+    ts,
+    level: "INFO",
+    source: "VERBOSE",
+    action: verboseEnabled ? "verbose_enabled" : "verbose_disabled",
+    detail: `Verbose plaintext logging ${verboseEnabled ? "ENABLED" : "DISABLED"}`
+  });
+  if (verboseEntries.length > MAX_VERBOSE_ENTRIES) {
+    verboseEntries = verboseEntries.slice(-MAX_VERBOSE_ENTRIES);
+  }
+  emitVerboseChange();
+}
+
+function isVerboseEnabled() {
+  return verboseEnabled;
+}
+
+function logAction(source, action, details = "") {
+  if (!verboseEnabled) return;
+  const ts = new Date().toISOString();
+  const cleanAction = redactSensitiveText(action || "action");
+  const cleanDetail = serializeDetails(details);
+  verboseEntries.push({
+    ts,
+    level: "INFO",
+    source: String(source || "ACTION").toUpperCase().slice(0, 20),
+    action: cleanAction,
+    detail: cleanDetail
+  });
+  if (verboseEntries.length > MAX_VERBOSE_ENTRIES) {
+    verboseEntries = verboseEntries.slice(-MAX_VERBOSE_ENTRIES);
+  }
+  emitVerboseChange();
+}
+
+function getVerboseEntries() {
+  return verboseEntries.slice();
+}
+
+function clearVerbose() {
+  verboseEntries = [];
+  emitVerboseChange();
+}
+
+function onVerboseChange(fn) {
+  if (typeof fn === "function") verboseListeners.push(fn);
+}
+
+function formatVerboseReport(context = {}) {
+  const lines = [
+    "Secure Comm Verbose Plaintext Action Log",
+    `Version: v${EXTENSION_VERSION}`,
+    `Generated: ${new Date().toISOString()}`,
+    `Platform: ${navigator.platform || "unknown"}`,
+    `Mode: ${context.mode || "unknown"}`,
+    `Device ID: ${context.deviceId || "unknown"}`,
+    `Device Label: ${context.deviceLabel || "unknown"}`,
+    `Signaling State: ${context.wsState || "unknown"}`,
+    `WebRTC State: pc=${context.pcState || "none"}, ice=${context.iceState || "none"}, sig=${context.sigState || "none"}`,
+    `DataChannel State: dc=${context.dcState || "none"}, buffered=${context.dcBuffered ?? "n/a"}`,
+    `Crypto Suite: ${context.cryptoSuite || "None"}`,
+    "Note: Sensitive tokens/keys are redacted; plaintext actions are only kept while Verbose Mode is enabled.",
+    `Total Action Entries: ${verboseEntries.length}`,
+    "",
+    "--- ACTION LOG ---"
+  ];
+  if (verboseEntries.length === 0) {
+    lines.push("(No verbose action entries recorded.)");
+  } else {
+    verboseEntries.forEach((e, idx) => {
+      lines.push(`[${idx + 1}] ${e.ts} | ${e.level} | ${e.source} | ${e.action}`);
+      if (e.detail) {
+        const indented = String(e.detail).split("\n").map(l => `    ${l}`).join("\n");
+        lines.push(indented);
+      }
+    });
+  }
+  return lines.join("\n");
+}
+
 export const ErrorLogger = {
   init,
   attachPersistence,
@@ -309,5 +406,12 @@ export const ErrorLogger = {
   onChange,
   onNewError,
   formatReport,
-  redactSensitiveText
+  redactSensitiveText,
+  setVerboseEnabled,
+  isVerboseEnabled,
+  logAction,
+  getVerboseEntries,
+  clearVerbose,
+  onVerboseChange,
+  formatVerboseReport
 };
