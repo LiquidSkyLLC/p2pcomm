@@ -1301,21 +1301,22 @@ function setPqcRekeying(active, labelText = "rekeying...") {
   }
 }
 
-function syncCipherSelectUI() {
+function syncCipherSelectUI(overrideCipher = null) {
   const sel = $("cipherSelect");
   const note = $("cipherSafetyNote");
   const ind = $("pqcStatusIndicator");
   if (!sel) return;
   sel.disabled = false;
-  const active = CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : "AES-GCM-256";
-  if (active && Array.from(sel.options).some(o => o.value === active)) {
-    sel.value = active;
+  const active = overrideCipher || (CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : "ML-KEM-768+AES-GCM-256");
+  const matchedOpt = Array.from(sel.options).find(o => o.value === active);
+  if (matchedOpt) {
+    sel.value = matchedOpt.value;
   }
   const pqSafe = Boolean(CryptoLayer.isQuantumSafeCipher && CryptoLayer.isQuantumSafeCipher(active));
   const tier = CryptoLayer.getCipherTier ? CryptoLayer.getCipherTier(active) : (pqSafe ? "pq" : "good");
   if (note) {
     note.textContent = pqSafe ? "quantum safe" : "not quantum safe";
-    note.style.color = tier === "pq" ? "#86efac" : tier === "yellow" || tier === "good" ? "#facc15" : "#fca5a5";
+    note.style.color = tier === "pq" ? "#86efac" : tier === "good" ? "#facc15" : "#fca5a5";
   }
   if (ind && !ind.classList.contains("rekeying")) {
     ind.classList.remove("tier-green", "tier-yellow", "tier-red", "secured");
@@ -6638,8 +6639,8 @@ if ($("confirmSendConsentBtn")) {
 if ($("cipherSelect")) {
   $("cipherSelect").addEventListener("change", async (e) => {
     const targetCipher = e.target.value;
-    await CryptoLayer.setFileCipher(targetCipher);
-    syncCipherSelectUI();
+    const applied = await CryptoLayer.setFileCipher(targetCipher);
+    syncCipherSelectUI(applied || targetCipher);
     if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) {
       addSystemMessage(`Local cipher preference set to ${targetCipher} (${CryptoLayer.isQuantumSafeCipher(targetCipher) ? "quantum safe" : "not quantum safe"}).`);
       return;
@@ -6653,20 +6654,20 @@ if ($("cipherSelect")) {
       await new Promise((resolve) => {
         const timer = setTimeout(() => {
           setPqcRekeying(false);
-          syncCipherSelectUI();
+          syncCipherSelectUI(targetCipher);
           resolve();
         }, 4000);
         window.__scCipherAckResolver = (ackCipher) => {
           clearTimeout(timer);
           setPqcRekeying(false);
-          syncCipherSelectUI();
-          addSystemMessage(`Encryption updated and verified with peer: ${ackCipher}`);
+          syncCipherSelectUI(ackCipher || targetCipher);
+          addSystemMessage(`Encryption updated and verified with peer: ${ackCipher || targetCipher}`);
           resolve(ackCipher);
         };
       });
     } catch (err) {
       setPqcRekeying(false);
-      syncCipherSelectUI();
+      syncCipherSelectUI(targetCipher);
       addSystemMessage(`Cipher switch failed: ${err.message}`);
     } finally {
       window.__scCipherAckResolver = null;
