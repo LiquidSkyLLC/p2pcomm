@@ -1281,9 +1281,41 @@ function updateActiveConnectionBanner() {
   renderHistoryChips();
 }
 
+function setPqcRekeying(active, labelText = "rekeying...") {
+  const el = $("pqcStatusIndicator");
+  const label = $("pqcStatusLabel");
+  if (!el || !label) return;
+  if (active) {
+    el.classList.remove("secured");
+    el.classList.add("rekeying");
+    label.textContent = labelText;
+  } else {
+    el.classList.remove("rekeying");
+    if (currentUser && CryptoLayer.isReady() && activePeerEmail) {
+      el.classList.add("secured");
+      label.textContent = "secured";
+    } else {
+      el.classList.remove("secured");
+      label.textContent = "unsecured";
+    }
+  }
+}
+
+function syncCipherSelectUI() {
+  const sel = $("cipherSelect");
+  if (!sel) return;
+  const ready = Boolean(currentUser && CryptoLayer.isReady() && dataChannel && dataChannel.readyState === "open");
+  sel.disabled = !ready;
+  const active = CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : "AES-GCM-256";
+  if (active && Array.from(sel.options).some(o => o.value === active)) {
+    sel.value = active;
+  }
+}
+
 function updatePqcIndicator(peerAuthenticated) {
   const el = $("pqcStatusIndicator");
   const label = $("pqcStatusLabel");
+  el.classList.remove("rekeying");
   if (currentUser && peerAuthenticated && CryptoLayer.isReady()) {
     el.classList.add("secured");
     label.textContent = "secured";
@@ -1291,6 +1323,7 @@ function updatePqcIndicator(peerAuthenticated) {
     el.classList.remove("secured");
     label.textContent = "unsecured";
   }
+  syncCipherSelectUI();
   updateActiveConnectionBanner();
 }
 
@@ -1836,6 +1869,8 @@ function attachSenderTransferControls(batchId, ui) {
       b.lastSampleTs = Date.now();
       setPauseButtonState(ui, true);
       updateFileCardStats(ui, { speedLabel: "↑", bytesPerSec: 0, remainingBytes: Math.max(0, b.totalSize - (b.sentBytes || 0)), cipher: CryptoLayer.getFileCipher(), route: b.routeLabel });
+      const pNames = Array.from(b.files.values()).map(f => f.name).join(", ");
+      addSystemMessage(`Transfer of file "${pNames}" paused at ${formatDateTime(new Date())}.`);
       ui.statusEl.textContent = "Paused — click Resume (peer approval required) to continue";
       await sendEncryptedControl({ kind: "file-pause", batchId }).catch(() => {});
     } else {
@@ -1873,6 +1908,8 @@ function attachReceiverTransferControls(batchId, ui) {
       b.lastSampleTs = Date.now();
       setPauseButtonState(ui, true);
       updateFileCardStats(ui, { speedLabel: "↓", bytesPerSec: 0, remainingBytes: Math.max(0, b.totalSize - (b.totalReceived || 0)), cipher: b.activeCipher || CryptoLayer.getFileCipher(), route: b.routeLabel });
+      const pNames = Array.from(b.files.values()).map(f => f.name).join(", ");
+      addSystemMessage(`Transfer of file "${pNames}" paused at ${formatDateTime(new Date())}.`);
       ui.statusEl.textContent = "Paused — click Resume (sender approval required) to continue";
       await sendEncryptedControl({ kind: "file-pause", batchId }).catch(() => {});
     } else {
@@ -2618,7 +2655,7 @@ async function handleIncomingFileComplete(msg) {
 
     st.handedToSave = true;
     const saveName = st.saveName || st.name;
-    await sendEncryptedControl({ kind: "file-received", batchId, fileId, ok: true }).catch(() => {});
+    await sendEncryptedControl({ kind: "file-received", batchId, fileId, ok: true, verified: true, cipher: batch.activeCipher || CryptoLayer.getFileCipher() }).catch(() => {});
     addSystemMessage(`Received ${saveName} (${formatBytes(st.size)}) | Cipher: ${batch.activeCipher || CryptoLayer.getFileCipher()} | Route: ${batch.routeLabel || "Direct P2P"}`);
     batch.ui.statusEl.textContent = `Choose where to save ${saveName}...`;
 
@@ -3554,7 +3591,18 @@ function setupDataChannel(dc, modeLabel = "Chat") {
             b.ui.statusEl.textContent = "Declined by peer";
             outgoingBatches.delete(data.batchId);
           }
+        } else if (data.kind === "file-cipher-switch") {
+          if (data.cipher) {
+            setPqcRekeying(true, "verifying");
+            addSystemMessage(`Peer requested encryption switch to ${data.cipher} — verifying...`);
+            const activeCipher = await CryptoLayer.setFileCipher(data.cipher);
+            await sendEncryptedControl({ kind: "file-cipher-answer", cipher: activeCipher }).catch(() => {});
+            setPqcRekeying(false);
+            syncCipherSelectUI();
+            addSystemMessage(`Encryption updated to: ${activeCipher}`);
+          }
         } else if (data.kind === "file-cipher-offer") {
+          setPqcRekeying(true, "negotiating");
           const myScores = await CryptoLayer.benchmarkFileCiphers();
           let bestCipher = "AES-GCM-256";
           let bestScore = -1;
@@ -3567,10 +3615,14 @@ function setupDataChannel(dc, modeLabel = "Chat") {
           }
           await CryptoLayer.setFileCipher(bestCipher);
           await sendEncryptedControl({ kind: "file-cipher-answer", cipher: bestCipher }).catch(() => {});
+          setPqcRekeying(false);
+          syncCipherSelectUI();
           addSystemMessage(`File encryption negotiated: ${bestCipher}`);
         } else if (data.kind === "file-cipher-answer") {
           if (data.cipher) {
             const activeCipher = await CryptoLayer.setFileCipher(data.cipher);
+            setPqcRekeying(false);
+            syncCipherSelectUI();
             addSystemMessage(`File encryption switched to: ${activeCipher}`);
           }
           if (typeof window.__scCipherAckResolver === "function") {
@@ -3627,7 +3679,14 @@ function setupDataChannel(dc, modeLabel = "Chat") {
               setPauseButtonState(outB.ui, false);
               outB.ui.statusEl.textContent = "Resume approved — continuing upload...";
             } else {
-              outB.ui.statusEl.textContent = "Peer declined resume request";
+              outB.cancelled = true;
+              outB.paused = false;
+              outB.ui.actionsEl.innerHTML = "";
+              outB.ui.statusEl.textContent = "Cancelled (resume declined by peer)";
+              const rNames = Array.from(outB.files.values()).map(f => f.name).join(", ");
+              addSystemMessage(`Transfer of file "${rNames}" cancelled at ${formatDateTime(new Date())} (resume declined).`);
+              await sendEncryptedControl({ kind: "file-cancel", batchId: data.batchId }).catch(() => {});
+              outgoingBatches.delete(data.batchId);
             }
           }
           const inB = incomingBatches.get(data.batchId);
@@ -3639,7 +3698,16 @@ function setupDataChannel(dc, modeLabel = "Chat") {
               setPauseButtonState(inB.ui, false);
               inB.ui.statusEl.textContent = "Resume approved — continuing download...";
             } else {
-              inB.ui.statusEl.textContent = "Sender declined resume request";
+              inB.ui.actionsEl.innerHTML = "";
+              inB.ui.statusEl.textContent = "Cancelled (resume declined by sender)";
+              const rNames = Array.from(inB.files.values()).map(f => f.name).join(", ");
+              addSystemMessage(`Transfer of file "${rNames}" cancelled at ${formatDateTime(new Date())} (resume declined).`);
+              await sendEncryptedControl({ kind: "file-cancel", batchId: data.batchId }).catch(() => {});
+              for (const [, st] of inB.files.entries()) {
+                if (st.writable) { try { await st.writable.abort(); } catch {} }
+                st.chunks = [];
+              }
+              incomingBatches.delete(data.batchId);
             }
           }
         } else if (data.kind === "file-cancel") {
@@ -3670,7 +3738,25 @@ function setupDataChannel(dc, modeLabel = "Chat") {
         } else if (data.kind === "file-received") {
           const b = outgoingBatches.get(data.batchId);
           if (b) {
-            b.ui.statusEl.textContent = "Received by peer — waiting for Save-As dialog...";
+            const entry = b.files.get(data.fileId);
+            if (entry) entry.receivedVerified = true;
+            const allVerified = Array.from(b.files.values()).every(f => f.receivedVerified || f.savedConfirmed);
+            if (allVerified) {
+              if (b.saveAckTimer) clearTimeout(b.saveAckTimer);
+              b.ui.actionsEl.innerHTML = "";
+              b.ui.statusEl.textContent = "Received & verified by peer ✓";
+              updateFileCardStats(b.ui, {
+                speedLabel: "↑",
+                bytesPerSec: 0,
+                remainingBytes: 0,
+                cipher: data.cipher || CryptoLayer.getFileCipher(),
+                route: b.routeLabel
+              });
+              addSystemMessage(`Confirmed received & verified by peer (${data.cipher || CryptoLayer.getFileCipher()}).`);
+              outgoingBatches.delete(data.batchId);
+            } else {
+              b.ui.statusEl.textContent = "File received & verified by peer...";
+            }
           }
         } else if (data.kind === "file-saved") {
           const b = outgoingBatches.get(data.batchId);
@@ -6484,5 +6570,42 @@ if ($("sendErrorsBtn")) {
 if ($("confirmSendConsentBtn")) {
   $("confirmSendConsentBtn").addEventListener("click", () => {
     submitReportByKind(reportKindPending || "errors");
+  });
+}
+
+
+if ($("cipherSelect")) {
+  $("cipherSelect").addEventListener("change", async (e) => {
+    const targetCipher = e.target.value;
+    if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) {
+      showToast("Connect to a peer first to change encryption.");
+      syncCipherSelectUI();
+      return;
+    }
+    setPqcRekeying(true, "rekeying");
+    addSystemMessage(`Requesting encryption change to ${targetCipher}...`);
+    try {
+      await sendEncryptedControl({ kind: "file-cipher-switch", cipher: targetCipher });
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          setPqcRekeying(false);
+          syncCipherSelectUI();
+          resolve();
+        }, 4000);
+        window.__scCipherAckResolver = (ackCipher) => {
+          clearTimeout(timer);
+          setPqcRekeying(false);
+          syncCipherSelectUI();
+          addSystemMessage(`Encryption updated and verified with peer: ${ackCipher}`);
+          resolve(ackCipher);
+        };
+      });
+    } catch (err) {
+      setPqcRekeying(false);
+      syncCipherSelectUI();
+      addSystemMessage(`Cipher switch failed: ${err.message}`);
+    } finally {
+      window.__scCipherAckResolver = null;
+    }
   });
 }

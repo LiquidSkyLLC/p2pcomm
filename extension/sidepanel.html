@@ -215,6 +215,41 @@
     #pqcStatusIndicator.secured .pqc-label {
       color: #60a5fa;
     }
+
+    #pqcStatusIndicator.rekeying .pqc-dot {
+      background: #eab308;
+      box-shadow: 0 0 8px rgba(234, 179, 8, 0.9);
+      animation: yellowBlink 0.7s infinite ease-in-out;
+    }
+    #pqcStatusIndicator.rekeying .pqc-label {
+      color: #facc15;
+    }
+    @keyframes yellowBlink {
+      0%, 100% { opacity: 1; transform: scale(1); box-shadow: 0 0 10px rgba(234, 179, 8, 0.95); }
+      50% { opacity: 0.3; transform: scale(0.85); box-shadow: 0 0 2px rgba(234, 179, 8, 0.25); }
+    }
+    #cipherSelect {
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 10px;
+      font-weight: 600;
+      padding: 3px 5px;
+      max-width: 118px;
+      outline: none;
+      cursor: pointer;
+    }
+    #cipherSelect:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+    .pqc-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
     @keyframes blueBlink {
       0%, 100% { opacity: 1; transform: scale(1); box-shadow: 0 0 10px rgba(59, 130, 246, 0.95); }
       50% { opacity: 0.35; transform: scale(0.85); box-shadow: 0 0 2px rgba(59, 130, 246, 0.3); }
@@ -1400,7 +1435,7 @@
     <div class="menu-toggle-bar">
       <div class="brand-title">
         <span>Secure Comm</span>
-        <span class="ver-pill" id="topVersion">v2.7.30</span>
+        <span class="ver-pill" id="topVersion">v2.7.32</span>
       </div>
       <div id="borderAccountInfo" class="border-account hidden" title="Signed-in account">
         <span id="connDot" class="dot"></span>
@@ -1465,10 +1500,17 @@
   <!-- Main Messenger View -->
   <div id="appSection" class="hidden">
     <header>
-      <button id="pqcStatusIndicator" title="Click to view encryption fingerprint">
-        <span class="pqc-dot"></span>
-        <span id="pqcStatusLabel" class="pqc-label">unsecured</span>
-      </button>
+      <div class="pqc-group">
+        <button id="pqcStatusIndicator" title="Click to view encryption fingerprint">
+          <span class="pqc-dot"></span>
+          <span id="pqcStatusLabel" class="pqc-label">unsecured</span>
+        </button>
+        <select id="cipherSelect" title="Active file encryption cipher (change to re-negotiate with peer)" disabled>
+          <option value="AES-GCM-256">AES-GCM-256</option>
+          <option value="AES-GCM-128">AES-GCM-128</option>
+          <option value="AES-CTR-256">AES-CTR-256</option>
+        </select>
+      </div>
       <div class="row">
         <button id="dndBtn" class="secondary icon-btn" title="Toggle Do Not Disturb (blocks calls/connects for 60 min)">DND</button>
         <button id="logoutBtn" class="secondary icon-btn">Sign Out</button>
@@ -1644,7 +1686,7 @@
     <div class="modal-card" style="text-align: center;">
       <h3>About</h3>
       <p style="font-size: 14px; color: var(--text); font-weight: 600;">Secure Comm by LiquidSky LLC</p>
-      <p id="aboutVersionText">Version 2.7.30</p>
+      <p id="aboutVersionText">Version 2.7.32</p>
       <button id="closeAboutModalBtn" class="secondary">Close</button>
     </div>
   </div>
