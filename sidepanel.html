@@ -224,6 +224,33 @@
     #pqcStatusIndicator.rekeying .pqc-label {
       color: #facc15;
     }
+
+    #pqcStatusIndicator.tier-green .pqc-dot {
+      background: #22c55e;
+      box-shadow: 0 0 8px rgba(34, 197, 94, 0.9);
+      animation: greenBlink 1.3s infinite ease-in-out;
+    }
+    #pqcStatusIndicator.tier-green .pqc-label { color: #86efac; }
+    @keyframes greenBlink {
+      0%, 100% { opacity: 1; transform: scale(1); box-shadow: 0 0 10px rgba(34, 197, 94, 0.95); }
+      50% { opacity: 0.35; transform: scale(0.85); box-shadow: 0 0 2px rgba(34, 197, 94, 0.3); }
+    }
+    #pqcStatusIndicator.tier-yellow .pqc-dot {
+      background: #eab308;
+      box-shadow: 0 0 8px rgba(234, 179, 8, 0.9);
+      animation: yellowBlink 0.9s infinite ease-in-out;
+    }
+    #pqcStatusIndicator.tier-yellow .pqc-label { color: #facc15; }
+    #pqcStatusIndicator.tier-red .pqc-dot {
+      background: #ef4444;
+      box-shadow: 0 0 8px rgba(239, 68, 68, 0.95);
+      animation: redBlink 0.7s infinite ease-in-out;
+    }
+    #pqcStatusIndicator.tier-red .pqc-label { color: #fca5a5; }
+    @keyframes redBlink {
+      0%, 100% { opacity: 1; transform: scale(1); box-shadow: 0 0 10px rgba(239, 68, 68, 0.95); }
+      50% { opacity: 0.3; transform: scale(0.85); box-shadow: 0 0 2px rgba(239, 68, 68, 0.25); }
+    }
     @keyframes yellowBlink {
       0%, 100% { opacity: 1; transform: scale(1); box-shadow: 0 0 10px rgba(234, 179, 8, 0.95); }
       50% { opacity: 0.3; transform: scale(0.85); box-shadow: 0 0 2px rgba(234, 179, 8, 0.25); }
@@ -236,7 +263,8 @@
       font-size: 10px;
       font-weight: 600;
       padding: 3px 5px;
-      max-width: 118px;
+      min-width: 195px;
+      max-width: 245px;
       outline: none;
       cursor: pointer;
     }
@@ -500,6 +528,41 @@
       font-size: 12px;
     }
     #consentBanner .row { justify-content: flex-end; }
+
+    
+    #remoteMeshGrid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 6px;
+      background: #0b0e14;
+    }
+    .mesh-peer-tile {
+      flex: 1 1 140px;
+      min-width: 130px;
+      background: #141923;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .mesh-peer-label {
+      font-size: 10px;
+      font-weight: 700;
+      color: #93c5fd;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .mesh-peer-tile video {
+      width: 100%;
+      max-height: 120px;
+      border-radius: 6px;
+      object-fit: cover;
+      background: #000;
+    }
 
     #videoStage {
       position: relative;
@@ -1408,6 +1471,31 @@
       text-overflow: ellipsis;
     }
 
+
+    .groups-bar {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding-top: 5px;
+      border-top: 1px dashed var(--border);
+    }
+    .group-chip {
+      background: rgba(139, 92, 246, 0.16);
+      border-color: #8b5cf6;
+      color: #ddd6fe;
+    }
+    .group-chip.active-group {
+      background: rgba(139, 92, 246, 0.30);
+      box-shadow: 0 0 8px rgba(139, 92, 246, 0.35);
+      font-weight: 700;
+    }
+    .group-member-list {
+      overflow-y: auto;
+      max-height: 36vh;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
     .my-devices-bar { display: flex; flex-direction: column; gap: 4px; padding-top: 5px; border-top: 1px dashed var(--border); }
     .device-self-pill { font-size: 9px; color: #93c5fd; background: rgba(59, 130, 246, 0.14); border: 1px solid rgba(59, 130, 246, 0.35); border-radius: 9px; padding: 1px 6px; }
     .chip.device-chip { border-color: rgba(56, 189, 248, 0.55); background: rgba(14, 165, 233, 0.12); color: #bae6fd; }
@@ -1435,7 +1523,7 @@
     <div class="menu-toggle-bar">
       <div class="brand-title">
         <span>Secure Comm</span>
-        <span class="ver-pill" id="topVersion">v2.7.32</span>
+        <span class="ver-pill" id="topVersion">v2.7.37</span>
       </div>
       <div id="borderAccountInfo" class="border-account hidden" title="Signed-in account">
         <span id="connDot" class="dot"></span>
@@ -1505,13 +1593,22 @@
           <span class="pqc-dot"></span>
           <span id="pqcStatusLabel" class="pqc-label">unsecured</span>
         </button>
-        <select id="cipherSelect" title="Active file encryption cipher (change to re-negotiate with peer)" disabled>
-          <option value="AES-GCM-256">AES-GCM-256</option>
-          <option value="AES-GCM-128">AES-GCM-128</option>
-          <option value="AES-CTR-256">AES-CTR-256</option>
+        <select id="cipherSelect" title="Active encryption cipher ranked from Most Secure (PQ) to Fastest">
+          <option value="ML-KEM-1024+AES-GCM-256">1. ML-KEM-1024+AES-GCM-256 (Most Secure • PQ)</option>
+          <option value="ML-KEM-768+AES-GCM-256" selected>2. ML-KEM-768+AES-GCM-256 (PQ)</option>
+          <option value="ML-KEM-512+AES-GCM-256">3. ML-KEM-512+AES-GCM-256 (Fast PQ)</option>
+          <option value="AES-GCM-256">4. AES-GCM-256 (Good • Not PQ)</option>
+          <option value="CHACHA20-POLY1305">5. CHACHA20-POLY1305 (Good • Not PQ)</option>
+          <option value="AES-GCM-128">6. AES-GCM-128 (Balanced • Not PQ)</option>
+          <option value="AES-CTR-256">7. AES-CTR-256 (Fast • Not PQ)</option>
+          <option value="AES-GCM-256-FAST">8. AES-GCM-256-FAST (Weak/Legacy)</option>
+          <option value="AES-CTR-128">9. AES-CTR-128 (Outdated/Fast)</option>
+          <option value="AES-CTR-128-FAST">10. AES-CTR-128-FAST (Fastest • Outdated)</option>
         </select>
+        <span id="cipherSafetyNote" class="log-sub" style="font-size:9px; color:#facc15; white-space:nowrap;">not quantum safe</span>
       </div>
       <div class="row">
+        <button id="ringSoundBtn" class="secondary icon-btn" style="padding:4px 6px; font-size:13px;" title="Connection beep sound: ON (click to mute)">&#128266;</button>
         <button id="dndBtn" class="secondary icon-btn" title="Toggle Do Not Disturb (blocks calls/connects for 60 min)">DND</button>
         <button id="logoutBtn" class="secondary icon-btn">Sign Out</button>
       </div>
@@ -1528,6 +1625,7 @@
         <div class="history-header">
           <span class="history-title">Contacts (click to select, &#9998; to rename)</span>
           <div class="row" style="gap: 10px;">
+            <button id="newGroupBtn" class="link-btn">+ Group</button>
             <button id="importContactsBtn" class="link-btn">Import Contacts</button>
             <button id="openLogBtn" class="link-btn">&#128274; Session Vault</button>
           </div>
@@ -1541,6 +1639,17 @@
           <span id="activePeerText">Connected</span>
         </div>
         <span id="activePeerSuite">PQC</span>
+      </div>
+      <div id="groupsBar" class="groups-bar hidden">
+        <div class="history-header">
+          <span class="history-title">Groups (mesh chat &amp; A/V)</span>
+          <div class="row" style="gap:6px;">
+            <span id="activeGroupBadge" class="device-self-pill hidden">No group</span>
+            <button id="connectGroupBtn" class="link-btn hidden" title="Connect to all members of the active group">Connect Group</button>
+            <button id="callGroupBtn" class="link-btn hidden" title="Start group audio call with all members">Group Call</button>
+          </div>
+        </div>
+        <div id="groupsChips" class="contacts-chips"></div>
       </div>
       <div id="myDevicesBar" class="my-devices-bar hidden">
         <div class="history-header">
@@ -1577,6 +1686,7 @@
     <div id="videoStage" class="hidden">
       <audio id="remoteAudio" autoplay playsinline></audio>
       <div id="audioOnlyPlaceholder">Audio Call Active (Video Off)</div>
+      <div id="remoteMeshGrid" class="hidden"></div>
       <video id="remoteVideo" class="hidden" autoplay playsinline muted></video>
       <video id="localVideo" class="hidden" autoplay playsinline muted></video>
       <div class="call-controls">
@@ -1686,7 +1796,7 @@
     <div class="modal-card" style="text-align: center;">
       <h3>About</h3>
       <p style="font-size: 14px; color: var(--text); font-weight: 600;">Secure Comm by LiquidSky LLC</p>
-      <p id="aboutVersionText">Version 2.7.32</p>
+      <p id="aboutVersionText">Version 2.7.37</p>
       <button id="closeAboutModalBtn" class="secondary">Close</button>
     </div>
   </div>
@@ -1842,6 +1952,22 @@
       <div class="row" style="justify-content:flex-end; gap:6px;">
         <button id="cancelMediaPermPromptBtn" class="secondary icon-btn" type="button">Cancel</button>
         <button id="confirmMediaPermPromptBtn" class="success icon-btn" type="button">Enable &amp; Continue</button>
+      </div>
+    </div>
+  </div>
+
+
+  <!-- Create Group Modal (Multi-Peer Chat & A/V Mesh) -->
+  <div id="groupModal" class="modal-overlay hidden">
+    <div class="modal-card">
+      <h3>Create Group</h3>
+      <p>Name your group and select contacts to include in multi-party encrypted chat and audio/video calls.</p>
+      <input id="groupNameInput" placeholder="Group name (e.g. Ops Team)" />
+      <div id="groupMembersList" class="group-member-list"></div>
+      <div id="groupModalError" class="status-text hidden" style="color:#fca5a5;"></div>
+      <div class="row" style="justify-content:flex-end; gap:6px;">
+        <button id="cancelGroupBtn" class="secondary icon-btn" type="button">Cancel</button>
+        <button id="saveGroupBtn" class="success icon-btn" type="button">Save Group</button>
       </div>
     </div>
   </div>

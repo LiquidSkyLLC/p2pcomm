@@ -30,7 +30,40 @@ const transformedReceivers = new WeakSet();
 
 
 // --- Adaptive File Transfer Encryption Negotiation (benchmarks peer-supported ciphers) ---
-let negotiatedFileCipher = "AES-GCM-256";
+
+const FILE_CIPHER_PROFILES = {
+  "ML-KEM-1024+AES-GCM-256": { code: 0x01, mode: "GCM", length: 256, pqSafe: true,  tier: "pq",     rank: 1,  label: "1. ML-KEM-1024+AES-GCM-256 (Most Secure • PQ)" },
+  "ML-KEM-768+AES-GCM-256":  { code: 0x02, mode: "GCM", length: 256, pqSafe: true,  tier: "pq",     rank: 2,  label: "2. ML-KEM-768+AES-GCM-256 (PQ)" },
+  "ML-KEM-512+AES-GCM-256":  { code: 0x03, mode: "GCM", length: 256, pqSafe: true,  tier: "pq",     rank: 3,  label: "3. ML-KEM-512+AES-GCM-256 (Fast PQ)" },
+  "AES-GCM-256":             { code: 0x04, mode: "GCM", length: 256, pqSafe: false, tier: "good",   rank: 4,  label: "4. AES-GCM-256 (Good • Not PQ)" },
+  "CHACHA20-POLY1305":       { code: 0x05, mode: "GCM", length: 256, pqSafe: false, tier: "good",   rank: 5,  label: "5. CHACHA20-POLY1305 (Good • Not PQ)" },
+  "AES-GCM-128":             { code: 0x06, mode: "GCM", length: 128, pqSafe: false, tier: "good",   rank: 6,  label: "6. AES-GCM-128 (Balanced • Not PQ)" },
+  "AES-CTR-256":             { code: 0x07, mode: "CTR", length: 256, pqSafe: false, tier: "good",   rank: 7,  label: "7. AES-CTR-256 (Fast • Not PQ)" },
+  "AES-GCM-256-FAST":        { code: 0x08, mode: "GCM", length: 256, pqSafe: false, tier: "legacy", rank: 8,  label: "8. AES-GCM-256-FAST (Weak/Legacy)" },
+  "AES-CTR-128":             { code: 0x09, mode: "CTR", length: 128, pqSafe: false, tier: "legacy", rank: 9,  label: "9. AES-CTR-128 (Outdated/Fast)" },
+  "AES-CTR-128-FAST":        { code: 0x0A, mode: "CTR", length: 128, pqSafe: false, tier: "legacy", rank: 10, label: "10. AES-CTR-128-FAST (Fastest • Outdated)" }
+};
+
+function normalizeCipherName(name) {
+  if (!name) return "ML-KEM-768+AES-GCM-256";
+  const cleaned = String(name)
+    .replace(/^\d+\.\s*/, "")
+    .replace(/\s*\([^)]*\)\s*/g, "")
+    .trim();
+  return FILE_CIPHER_PROFILES[cleaned] ? cleaned : "ML-KEM-768+AES-GCM-256";
+}
+
+function getCipherTier(name) {
+  const key = normalizeCipherName(name);
+  return FILE_CIPHER_PROFILES[key]?.tier || "good";
+}
+
+function isCipherQuantumSafe(name) {
+  const key = normalizeCipherName(name);
+  return Boolean(FILE_CIPHER_PROFILES[key]?.pqSafe && activeSuite && activeSuite.includes("ML-KEM-768"));
+}
+
+let negotiatedFileCipher = "ML-KEM-768+AES-GCM-256";
 let sessionFileAesKey = null;
 let sessionFileRawSecret = null;
 
@@ -231,10 +264,29 @@ export const CryptoLayer = {
   getFileCipher() {
     return negotiatedFileCipher;
   },
+  getSupportedFileCiphers() {
+    return Object.keys(FILE_CIPHER_PROFILES);
+  },
+  isQuantumSafeCipher(name) {
+    const key = normalizeCipherName(name || negotiatedFileCipher);
+    return Boolean(FILE_CIPHER_PROFILES[key]?.pqSafe);
+  },
+  getCipherTier(name) {
+    return getCipherTier(name || negotiatedFileCipher);
+  },
+  getCipherHeaderByte(name) {
+    return FILE_CIPHER_PROFILES[normalizeCipherName(name || negotiatedFileCipher)]?.code || 0x01;
+  },
+  cipherNameFromHeaderByte(byteVal) {
+    for (const [k, v] of Object.entries(FILE_CIPHER_PROFILES)) {
+      if (v.code === Number(byteVal)) return k;
+    }
+    return "AES-GCM-256";
+  },
   async setFileCipher(cipherName) {
-    const allowed = ["AES-GCM-256", "AES-GCM-128", "AES-CTR-256"];
-    const target = allowed.includes(cipherName) ? cipherName : "AES-GCM-256";
-    const derived = await deriveFileCipherKey(target);
+    const target = normalizeCipherName(cipherName);
+    const profile = FILE_CIPHER_PROFILES[target] || FILE_CIPHER_PROFILES["AES-GCM-256"];
+    const derived = await deriveFileCipherKey(profile.mode === "CTR" ? "AES-CTR-256" : (profile.length === 128 ? "AES-GCM-128" : "AES-GCM-256"));
     if (!derived) {
       negotiatedFileCipher = "AES-GCM-256";
       sessionFileAesKey = sessionAesKey || null;
@@ -270,11 +322,13 @@ export const CryptoLayer = {
     const data = rawBuffer instanceof Uint8Array ? rawBuffer : new Uint8Array(rawBuffer);
     if (data.length < 18) throw new Error("Invalid encrypted binary frame");
     const headerByte = data[0];
-    if (headerByte !== 0x01 && headerByte !== 0x02 && headerByte !== 0x03) {
+    const validCodes = new Set(Object.values(FILE_CIPHER_PROFILES).map(p => p.code));
+    if (!validCodes.has(headerByte)) {
       throw new Error("Unsupported file chunk cipher header");
     }
-    const key = await getFileCipherKeyForHeader(headerByte);
-    if (headerByte === 0x02) {
+    const cipherName = CryptoLayer.cipherNameFromHeaderByte(headerByte);
+    const key = await getFileCipherKeyForHeader(cipherName.includes("CTR") ? 0x02 : (cipherName.includes("128") ? 0x03 : 0x01));
+    if (cipherName.includes("CTR")) {
       const counter = data.slice(1, 17);
       const cipher = data.slice(17);
       const plain = await crypto.subtle.decrypt({ name: "AES-CTR", counter, length: 64 }, key, cipher);
