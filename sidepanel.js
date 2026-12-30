@@ -1,4 +1,5 @@
 import { CryptoLayer, CryptoEncoding } from "./crypto-hook.js";
+import { packAndSignFiles, verifyAndUnpackArchive } from "./sc-archive.js";
 import { Vault } from "./vault.js";
 import { ErrorLogger } from "./error-logger.js";
 import {
@@ -2070,12 +2071,42 @@ async function handleSelectedFilesToSend(fileList) {
   outgoingBatches.set(batchId, { files: filesMap, offerFiles, totalSize, cancelled: false, ui });
 
   try {
+    let packedArchive = null;
+    try {
+      const secretBytes = CryptoLayer.getRawSecret ? CryptoLayer.getRawSecret() : null;
+      const res = await packAndSignFiles(
+        offerFiles.map(f => ({ ...f, file: filesMap.get(f.fileId).file })),
+        secretBytes
+      );
+      if (res.packed) {
+        packedArchive = res;
+        const pkgFileId = `pkg-${batchId}`;
+        const pkgName = `secure-comm-${batchId.slice(0, 8)}.scpak`;
+        const pkgFile = new File([res.archiveBytes], pkgName, { type: "application/octet-stream" });
+        outgoingBatches.set(batchId, {
+          files: new Map([[pkgFileId, { file: pkgFile, name: pkgName, size: pkgFile.size, type: "application/octet-stream", sha256: null }]]),
+          offerFiles: [{ fileId: pkgFileId, name: pkgName, size: pkgFile.size, type: "application/octet-stream", sha256: null }],
+          originalFiles: offerFiles,
+          archived: true,
+          totalSize: pkgFile.size,
+          cancelled: false,
+          ui
+        });
+        addSystemMessage(`Packed & HMAC-signed ${offerFiles.length} file(s) (${formatBytes(totalSize)} -> ${formatBytes(pkgFile.size)}) for safe transfer.`);
+      }
+    } catch (packErr) {
+      ErrorLogger.warn("FILE", "Archive pack/sign skipped; falling back to raw chunked files", packErr);
+    }
+
+    const activeBatch = outgoingBatches.get(batchId);
     await sendEncryptedControl({
       kind: "file-offer",
       batchId,
       sender: currentUser.email,
-      files: offerFiles,
-      totalSize
+      files: activeBatch ? activeBatch.offerFiles : offerFiles,
+      originalFiles: activeBatch?.archived ? offerFiles : undefined,
+      archived: Boolean(activeBatch?.archived),
+      totalSize: activeBatch ? activeBatch.totalSize : totalSize
     });
     recordTranscriptFile({
       direction: "outgoing-offer",
@@ -2584,6 +2615,8 @@ async function handleIncomingFileOffer(msg) {
   incomingBatches.set(batchId, {
     sender,
     files: fileStates,
+    archived: Boolean(msg.archived),
+    originalFiles: Array.isArray(msg.originalFiles) ? msg.originalFiles : null,
     totalSize: Number(totalSize) || 0,
     totalReceived: 0,
     ui
@@ -2778,42 +2811,58 @@ async function handleIncomingFileComplete(msg) {
       return;
     }
 
-    // Buffer into Blob, verify SHA-256 BEFORE presenting OS Save-As dialog
+    // Buffer into Blob, verify SHA-256, and if .scpak archive, verify HMAC signature & unpack to original files
     const blob = new Blob(st.chunks, { type: st.type || "application/octet-stream" });
     st.chunks = [];
-    if (sha256 && blob.size <= FILE_HASH_MAX_BYTES) {
-      const actualHash = await computeSha256Hex(await blob.arrayBuffer());
+    const rawBuf = new Uint8Array(await blob.arrayBuffer());
+    if (sha256 && rawBuf.byteLength <= FILE_HASH_MAX_BYTES) {
+      const actualHash = await computeSha256Hex(rawBuf);
       if (actualHash !== sha256) {
         throw new Error("SHA-256 integrity mismatch — file rejected.");
       }
     }
 
+    let targetsToSave = [{ blob, saveName: st.saveName || st.name, isPackage: false }];
+    if (batch.archived || (st.name && st.name.endsWith(".scpak"))) {
+      const secretBytes = CryptoLayer.getRawSecret ? CryptoLayer.getRawSecret() : null;
+      const unpacked = await verifyAndUnpackArchive(rawBuf, secretBytes);
+      if (!unpacked.verified || !Array.isArray(unpacked.files) || unpacked.files.length === 0) {
+        throw new Error("Archive signature verification failed or empty archive.");
+      }
+      targetsToSave = unpacked.files.map(uf => ({
+        blob: new Blob([uf.bytes], { type: uf.type || "application/octet-stream" }),
+        saveName: sanitizeFileName(uf.name),
+        isPackage: true
+      }));
+      addSystemMessage(`Authenticated HMAC-SHA256 signature & unpacked ${targetsToSave.length} original file(s).`);
+    }
+
     st.handedToSave = true;
-    const saveName = st.saveName || st.name;
+    const saveName = targetsToSave[0].saveName;
     await sendEncryptedControl({ kind: "file-received", batchId, fileId, ok: true, verified: true, cipher: batch.activeCipher || CryptoLayer.getFileCipher() }).catch(() => {});
-    addSystemMessage(`Received ${saveName} (${formatBytes(st.size)}) | Cipher: ${batch.activeCipher || CryptoLayer.getFileCipher()} | Route: ${batch.routeLabel || "Direct P2P"}`);
+    addSystemMessage(`Received ${targetsToSave.map(t => t.saveName).join(", ")} (${formatBytes(st.size)}) | Cipher: ${batch.activeCipher || CryptoLayer.getFileCipher()} | Route: ${batch.routeLabel || "Direct P2P"}`);
     batch.ui.statusEl.textContent = `Choose where to save ${saveName}...`;
 
     // Queue OS Save-As dialogs separately from dcMessageQueue so P2P heartbeats & chat keep flowing!
     saveDialogQueue = saveDialogQueue
       .then(async () => {
         try {
-          if (chrome.downloads && typeof chrome.downloads.download === "function") {
-            const dlId = await saveBlobWithChromeDownloads(blob, saveName);
-            st.downloadId = dlId;
-            st.saved = true;
-            markFileRowOpenable(batch, st, dlId);
-            await sendEncryptedControl({ kind: "file-saved", batchId, fileId, ok: true }).catch(() => {});
-          } else {
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement("a");
-            a.href = url;
-            a.download = saveName;
-            a.click();
-            setTimeout(() => URL.revokeObjectURL(url), 15000);
-            st.saved = true;
-            await sendEncryptedControl({ kind: "file-saved", batchId, fileId, ok: true }).catch(() => {});
+          for (const tgt of targetsToSave) {
+            if (chrome.downloads && typeof chrome.downloads.download === "function") {
+              const dlId = await saveBlobWithChromeDownloads(tgt.blob, tgt.saveName);
+              st.downloadId = dlId;
+              markFileRowOpenable(batch, { ...st, saveName: tgt.saveName }, dlId);
+            } else {
+              const url = URL.createObjectURL(tgt.blob);
+              const a = document.createElement("a");
+              a.href = url;
+              a.download = tgt.saveName;
+              a.click();
+              setTimeout(() => URL.revokeObjectURL(url), 15000);
+            }
           }
+          st.saved = true;
+          await sendEncryptedControl({ kind: "file-saved", batchId, fileId, ok: true }).catch(() => {});
         } catch (saveErr) {
           st.saveFailed = true;
           ErrorLogger.capture("FILE", `Receiver save failed for ${saveName}: ${saveErr.message}`, {

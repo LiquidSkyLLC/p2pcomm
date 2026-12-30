@@ -157,6 +157,9 @@ export const CryptoLayer = {
   getSuite() {
     return activeSuite;
   },
+  getRawSecret() {
+    return sessionFileRawSecret ? sessionFileRawSecret.slice() : null;
+  },
   reset() {
     myKeys = null;
     myEcdhKeyPair = null;
