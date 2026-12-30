@@ -179,6 +179,9 @@ async function attachPersistence(adapter) {
         if (!s.version && s.source === "WEBRTC" && (det.includes('"sctpCauseCode": 12') || det.includes("User-Initiated Abort"))) {
           continue;
         }
+        if (s.version && ["2.7.49", "2.7.50"].includes(s.version) && s.source === "WEBRTC" && s.message.includes("1798576240341ms")) {
+          continue;
+        }
         seen.add(s.id);
         merged.push(s);
       }

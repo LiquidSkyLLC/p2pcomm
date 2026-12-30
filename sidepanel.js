@@ -2569,6 +2569,8 @@ async function handleIncomingFileOffer(msg) {
 
 let decryptErrSuppressedCount = 0;
 let lastDecryptErrLogTs = 0;
+let consecutiveDecryptErrs = 0;
+let consecutiveDecryptErrEpoch = -1;
 
 async function handleIncomingBinaryFrame(arrayBuffer) {
   const frameEpoch = dcEpoch;
@@ -2597,8 +2599,27 @@ async function handleIncomingBinaryFrame(arrayBuffer) {
     } else {
       decryptErrSuppressedCount++;
     }
+    if (consecutiveDecryptErrEpoch !== frameEpoch) {
+      consecutiveDecryptErrEpoch = frameEpoch;
+      consecutiveDecryptErrs = 0;
+    }
+    consecutiveDecryptErrs++;
+    if (consecutiveDecryptErrs >= 10) {
+      for (const [bId, b] of incomingBatches.entries()) {
+        b.ui.actionsEl.innerHTML = "";
+        b.ui.statusEl.textContent = "Transfer failed: repeated chunk decryption errors (reconnect and retry)";
+        for (const [, st] of b.files.entries()) {
+          st.failedError = "Repeated chunk decryption errors";
+          if (st.writable) { try { await st.writable.abort(); } catch {} st.writable = null; }
+          st.chunks = [];
+        }
+        incomingBatches.delete(bId);
+      }
+      consecutiveDecryptErrs = 0;
+    }
     return;
   }
+  consecutiveDecryptErrs = 0;
   if (plainEnv.length < 4) {
     ErrorLogger.warn("FILE", `Malformed decrypted file frame (len=${plainEnv.length})`);
     return;
@@ -2997,9 +3018,10 @@ function startP2pWatchdog() {
 
     // Do not falsely time out while saturating a slow uplink during active encrypted file transfer
     const sendingLargeFile = activeOutgoingSending && watchPc && watchPc.iceConnectionState === "connected";
-    if (!sendingLargeFile && Date.now() - lastPeerActivityTs > P2P_TIMEOUT_MS) {
+    const elapsedSinceActivity = lastPeerActivityTs > 0 ? (Date.now() - lastPeerActivityTs) : 0;
+    if (!sendingLargeFile && lastPeerActivityTs > 0 && elapsedSinceActivity > P2P_TIMEOUT_MS) {
       stopP2pWatchdog();
-      ErrorLogger.warn("WEBRTC", `Peer heartbeat timeout after ${Date.now() - lastPeerActivityTs}ms`);
+      ErrorLogger.warn("WEBRTC", `Peer heartbeat timeout after ${elapsedSinceActivity}ms`);
       await terminateAllConnections(false, true);
       addSystemMessage("Peer unresponsive (heartbeat timeout). Connection torn down.");
       showToast("Peer disconnected — secure session ended.");
