@@ -1414,10 +1414,34 @@ function addChatMessage({ id, sender, text, isMe, status = "sent" }) {
     statusEl.textContent = MSG_STATUS_DISPLAY[initStatus].text;
     statusEl.title = MSG_STATUS_DISPLAY[initStatus].title;
     footer.appendChild(statusEl);
+  }
 
-    const actions = document.createElement("span");
-    actions.className = "msg-actions";
+  const actions = document.createElement("span");
+  actions.className = "msg-actions";
 
+  const copyBtn = document.createElement("button");
+  copyBtn.className = "msg-action-link";
+  copyBtn.textContent = "Copy";
+  copyBtn.title = "Copy message text to clipboard";
+  copyBtn.onclick = async () => {
+    const currentText = wrap.dataset.rawText ?? (wrap.querySelector(".msg-text")?.textContent || "");
+    try {
+      await navigator.clipboard.writeText(currentText);
+      showToast("Message copied to clipboard!");
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = currentText;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand("copy"); showToast("Message copied to clipboard!"); } catch { showToast("Could not copy message."); }
+      document.body.removeChild(ta);
+    }
+  };
+  actions.appendChild(copyBtn);
+
+  if (isMe) {
     const editBtn = document.createElement("button");
     editBtn.className = "msg-action-link";
     editBtn.textContent = "Edit";
@@ -1431,8 +1455,8 @@ function addChatMessage({ id, sender, text, isMe, status = "sent" }) {
     recallBtn.onclick = () => recallMessage(id);
 
     actions.append(editBtn, recallBtn);
-    footer.appendChild(actions);
   }
+  footer.appendChild(actions);
 
   wrap.append(senderEl, bubble, footer);
   $("chatLog").appendChild(wrap);
@@ -2567,6 +2591,7 @@ async function handleIncomingFileOffer(msg) {
   showToast(`${getDisplayName(sender)} wants to send ${safeFiles.length} encrypted file(s).`, 4000);
 }
 
+const unknownBatchWarnMap = new Map(); // batchId -> { lastLogTs, suppressed, cancelSent }
 let decryptErrSuppressedCount = 0;
 let lastDecryptErrLogTs = 0;
 let consecutiveDecryptErrs = 0;
@@ -2608,6 +2633,7 @@ async function handleIncomingBinaryFrame(arrayBuffer) {
       for (const [bId, b] of incomingBatches.entries()) {
         b.ui.actionsEl.innerHTML = "";
         b.ui.statusEl.textContent = "Transfer failed: repeated chunk decryption errors (reconnect and retry)";
+        ErrorLogger.warn("FILE", `Closing incoming batch ${bId} (reason=decrypt-error-cutoff)`);
         for (const [, st] of b.files.entries()) {
           st.failedError = "Repeated chunk decryption errors";
           if (st.writable) { try { await st.writable.abort(); } catch {} st.writable = null; }
@@ -2642,7 +2668,22 @@ async function handleIncomingBinaryFrame(arrayBuffer) {
 
   const batch = incomingBatches.get(header.batchId);
   if (!batch) {
-    ErrorLogger.warn("FILE", `Received chunk for unknown/closed batch ${header.batchId}`);
+    const nowTs = Date.now();
+    const uKey = String(header.batchId || "unknown");
+    const rec = unknownBatchWarnMap.get(uKey) || { lastLogTs: 0, suppressed: 0, cancelSent: false };
+    if (nowTs - rec.lastLogTs > 5000) {
+      const sup = rec.suppressed;
+      rec.suppressed = 0;
+      rec.lastLogTs = nowTs;
+      ErrorLogger.warn("FILE", `Received chunk for unknown/closed batch ${header.batchId}` + (sup > 0 ? ` (${sup} suppressed)` : ""));
+    } else {
+      rec.suppressed++;
+    }
+    if (!rec.cancelSent && header.batchId) {
+      rec.cancelSent = true;
+      sendEncryptedControl({ kind: "file-cancel", batchId: header.batchId }).catch(() => {});
+    }
+    unknownBatchWarnMap.set(uKey, rec);
     return;
   }
   const st = batch.files.get(header.fileId);
@@ -2812,7 +2853,10 @@ async function handleIncomingFileComplete(msg) {
   }
 }
 
-function clearPendingTransfers() {
+function clearPendingTransfers(reason = "connection-closed") {
+  if (outgoingBatches.size > 0 || incomingBatches.size > 0) {
+    ErrorLogger.warn("FILE", `Clearing pending transfers (reason=${reason}, out=${outgoingBatches.size}, in=${incomingBatches.size})`);
+  }
   for (const [batchId, batch] of outgoingBatches.entries()) {
     if (!batch.cancelled && activePeerEmail) {
       persistInterruptedTransferState({
