@@ -2054,7 +2054,35 @@ async function handleSelectedFilesToSend(fileList) {
     offerFiles.push({ fileId, name: safeName, size: file.size, type: file.type || "application/octet-stream", sha256 });
   }
 
-  const ui = createFileCard({ batchId, sender: currentUser.email, files: offerFiles, isMe: true, totalSize });
+  // Step 1: Compress & HMAC-sign before notifying peer
+  let activeFilesMap = filesMap;
+  let activeOfferFiles = offerFiles;
+  let activeTotalSize = totalSize;
+  let isArchived = false;
+  let pkgSha256 = null;
+
+  try {
+    const secretBytes = CryptoLayer.getRawSecret ? CryptoLayer.getRawSecret() : null;
+    const res = await packAndSignFiles(
+      offerFiles.map(f => ({ ...f, file: filesMap.get(f.fileId).file })),
+      secretBytes
+    );
+    if (res.packed) {
+      const pkgFileId = `pkg-${batchId}`;
+      const pkgName = `secure-comm-${batchId.slice(0, 8)}.scpak`;
+      const pkgFile = new File([res.archiveBytes], pkgName, { type: "application/octet-stream" });
+      pkgSha256 = await computeSha256Hex(res.archiveBytes);
+      activeFilesMap = new Map([[pkgFileId, { file: pkgFile, name: pkgName, size: pkgFile.size, type: "application/octet-stream", sha256: pkgSha256 }]]);
+      activeOfferFiles = [{ fileId: pkgFileId, name: pkgName, size: pkgFile.size, type: "application/octet-stream", sha256: pkgSha256 }];
+      activeTotalSize = pkgFile.size;
+      isArchived = true;
+      addSystemMessage(`Step 1/3: Compressed & HMAC-signed ${offerFiles.length} file(s) (${formatBytes(totalSize)} -> ${formatBytes(pkgFile.size)}).`);
+    }
+  } catch (packErr) {
+    ErrorLogger.warn("FILE", "Archive pack/sign skipped; falling back to raw chunked files", packErr);
+  }
+
+  const ui = createFileCard({ batchId, sender: currentUser.email, files: isArchived ? offerFiles : activeOfferFiles, isMe: true, totalSize: isArchived ? totalSize : activeTotalSize });
   const cancelBtn = document.createElement("button");
   cancelBtn.className = "danger icon-btn";
   cancelBtn.textContent = "Cancel";
@@ -2068,45 +2096,29 @@ async function handleSelectedFilesToSend(fileList) {
   };
   ui.actionsEl.appendChild(cancelBtn);
 
-  outgoingBatches.set(batchId, { files: filesMap, offerFiles, totalSize, cancelled: false, ui });
+  outgoingBatches.set(batchId, {
+    files: activeFilesMap,
+    offerFiles: activeOfferFiles,
+    originalFiles: isArchived ? offerFiles : null,
+    archived: isArchived,
+    totalSize: activeTotalSize,
+    cancelled: false,
+    ui
+  });
 
   try {
-    let packedArchive = null;
-    try {
-      const secretBytes = CryptoLayer.getRawSecret ? CryptoLayer.getRawSecret() : null;
-      const res = await packAndSignFiles(
-        offerFiles.map(f => ({ ...f, file: filesMap.get(f.fileId).file })),
-        secretBytes
-      );
-      if (res.packed) {
-        packedArchive = res;
-        const pkgFileId = `pkg-${batchId}`;
-        const pkgName = `secure-comm-${batchId.slice(0, 8)}.scpak`;
-        const pkgFile = new File([res.archiveBytes], pkgName, { type: "application/octet-stream" });
-        outgoingBatches.set(batchId, {
-          files: new Map([[pkgFileId, { file: pkgFile, name: pkgName, size: pkgFile.size, type: "application/octet-stream", sha256: null }]]),
-          offerFiles: [{ fileId: pkgFileId, name: pkgName, size: pkgFile.size, type: "application/octet-stream", sha256: null }],
-          originalFiles: offerFiles,
-          archived: true,
-          totalSize: pkgFile.size,
-          cancelled: false,
-          ui
-        });
-        addSystemMessage(`Packed & HMAC-signed ${offerFiles.length} file(s) (${formatBytes(totalSize)} -> ${formatBytes(pkgFile.size)}) for safe transfer.`);
-      }
-    } catch (packErr) {
-      ErrorLogger.warn("FILE", "Archive pack/sign skipped; falling back to raw chunked files", packErr);
-    }
-
-    const activeBatch = outgoingBatches.get(batchId);
+    // Step 2: Notify peer of pending compressed file & wait for approval
+    ui.statusEl.textContent = isArchived
+      ? "Compressed & signed — waiting for peer approval..."
+      : "Waiting for peer to accept...";
     await sendEncryptedControl({
       kind: "file-offer",
       batchId,
       sender: currentUser.email,
-      files: activeBatch ? activeBatch.offerFiles : offerFiles,
-      originalFiles: activeBatch?.archived ? offerFiles : undefined,
-      archived: Boolean(activeBatch?.archived),
-      totalSize: activeBatch ? activeBatch.totalSize : totalSize
+      files: activeOfferFiles,
+      originalFiles: isArchived ? offerFiles : undefined,
+      archived: isArchived,
+      totalSize: activeTotalSize
     });
     recordTranscriptFile({
       direction: "outgoing-offer",
@@ -2491,7 +2503,10 @@ async function handleIncomingFileOffer(msg) {
     sha256: f.sha256 || null
   }));
 
-  const ui = createFileCard({ batchId, sender, files: safeFiles, isMe: false, totalSize: Number(totalSize) || 0 });
+  const displayFiles = (msg.archived && Array.isArray(msg.originalFiles) && msg.originalFiles.length > 0)
+    ? msg.originalFiles.map(f => ({ fileId: f.fileId, name: sanitizeFileName(f.name), size: Number(f.size) || 0, type: f.type || "application/octet-stream" }))
+    : safeFiles;
+  const ui = createFileCard({ batchId, sender, files: displayFiles, isMe: false, totalSize: Number(totalSize) || 0 });
   const fileStates = new Map();
   safeFiles.forEach(f => {
     fileStates.set(f.fileId, {
@@ -2519,66 +2534,12 @@ async function handleIncomingFileOffer(msg) {
 
   acceptBtn.onclick = async () => {
     acceptBtn.disabled = true;
-    const hasDownloadsApi = Boolean(chrome.downloads && typeof chrome.downloads.download === "function");
-    const needsDiskStream = safeFiles.some(f => f.size > DOWNLOAD_OPEN_MAX_BYTES) || !hasDownloadsApi;
-
-    if (!needsDiskStream) {
-      // Save via chrome.downloads Save-As prompt so EVERY saved file gets a downloadId
-      // and can be double-clicked right from chat to open in the default system program.
-      for (const f of safeFiles) {
-        fileStates.get(f.fileId).mode = "download";
-      }
-    } else {
-      try {
-        if (safeFiles.length === 1 && typeof window.showSaveFilePicker === "function") {
-          const f = safeFiles[0];
-          const handle = await window.showSaveFilePicker({ suggestedName: f.name });
-          const writable = await handle.createWritable();
-          const st = fileStates.get(f.fileId);
-          st.writable = writable;
-          st.mode = "fs";
-        } else if (safeFiles.length > 1 && typeof window.showDirectoryPicker === "function") {
-          const dirHandle = await window.showDirectoryPicker({ mode: "readwrite" });
-          const usedNames = new Set();
-          for (const f of safeFiles) {
-            let targetName = f.name;
-            if (usedNames.has(targetName.toLowerCase())) {
-              const dot = targetName.lastIndexOf(".");
-              const stem = dot > 0 ? targetName.slice(0, dot) : targetName;
-              const ext = dot > 0 ? targetName.slice(dot) : "";
-              let n = 1;
-              while (usedNames.has(`${stem} (${n})${ext}`.toLowerCase())) n++;
-              targetName = `${stem} (${n})${ext}`;
-            }
-            usedNames.add(targetName.toLowerCase());
-            const fh = await dirHandle.getFileHandle(targetName, { create: true });
-            const st = fileStates.get(f.fileId);
-            st.saveName = targetName;
-            st.writable = await fh.createWritable();
-            st.mode = "fs";
-          }
-        } else {
-          for (const f of safeFiles) {
-            fileStates.get(f.fileId).mode = "download";
-          }
-        }
-      } catch (err) {
-        acceptBtn.disabled = false;
-        if (err && err.name === "AbortError") {
-          showToast("Save dialog cancelled — file transfer not accepted.");
-          return;
-        }
-        ErrorLogger.warn("FILE", `File System picker failed (${err?.name}): falling back to Save-As download`, err);
-        showToast("Using browser Save-As prompt for received file(s).");
-        for (const f of safeFiles) {
-          const st = fileStates.get(f.fileId);
-          if (st.writable) {
-            try { await st.writable.abort(); } catch {}
-            st.writable = null;
-          }
-          st.mode = "download";
-        }
-      }
+    // Step 3: On approval, first download the compressed package into memory (no OS file-picker on .dmg/archives)
+    for (const f of safeFiles) {
+      const st = fileStates.get(f.fileId);
+      st.writable = null;
+      st.chunks = [];
+      st.mode = "download";
     }
 
     attachReceiverTransferControls(batchId, ui);
