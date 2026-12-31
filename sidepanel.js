@@ -2287,10 +2287,19 @@ async function performSelectedFilesSend(fileList, securityTier = "secure") {
     ui.statusEl.textContent = isArchived
       ? "Compressed & signed — waiting for peer approval..."
       : "Waiting for peer to accept...";
+    const senderAttest = await CryptoLayer.createCipherAttestation(batchId, chosenCipher);
+    const outBatch = outgoingBatches.get(batchId);
+    if (outBatch) {
+      outBatch.cipher = chosenCipher;
+      outBatch.cipherVerified = false;
+      outBatch.attestation = senderAttest;
+    }
     await sendEncryptedControl({
       kind: "file-offer",
       batchId,
       sender: currentUser.email,
+      cipher: chosenCipher,
+      cipherAttest: senderAttest,
       files: activeOfferFiles,
       originalFiles: isArchived ? offerFiles : undefined,
       archived: isArchived,
@@ -2726,9 +2735,24 @@ async function handleIncomingFileOffer(msg) {
     addSystemMessage(`Receiving ${safeFiles.length} file(s): ${rNames} | Cipher: ${rCipher} | Route: ${rRoute}`);
     ui.statusEl.textContent = "Accepted — waiting for encrypted chunks...";
     try {
+      const offeredCipher = msg.cipher || CryptoLayer.getFileCipher();
+      const senderSigOk = msg.cipherAttest
+        ? await CryptoLayer.verifyCipherAttestation(batchId, offeredCipher, msg.cipherAttest.sigB64)
+        : false;
+      await CryptoLayer.setFileCipher(offeredCipher);
+      syncCipherSelectUI(offeredCipher);
+      const rxBatch = incomingBatches.get(batchId);
+      if (rxBatch) {
+        rxBatch.offeredCipher = offeredCipher;
+        rxBatch.activeCipher = offeredCipher;
+      }
+      const rxAttest = await CryptoLayer.createCipherAttestation(batchId, offeredCipher);
       await sendEncryptedControl({
         kind: "file-accept",
         batchId,
+        cipher: offeredCipher,
+        senderSigOk,
+        cipherAttest: rxAttest,
         acceptedFileIds: safeFiles.map(f => f.fileId)
       });
     } catch (err) {
@@ -2902,7 +2926,7 @@ async function handleIncomingBinaryFrame(arrayBuffer) {
   const pct = batch.totalSize > 0 ? Math.min(100, Math.round((batch.totalReceived / batch.totalSize) * 100)) : 100;
   batch.ui.fill.style.width = `${pct}%`;
   const hdrByte = new Uint8Array(arrayBuffer instanceof ArrayBuffer ? arrayBuffer : arrayBuffer.buffer, 0, 1)[0];
-  batch.activeCipher = hdrByte === 0x02 ? "AES-CTR-256" : hdrByte === 0x03 ? "AES-GCM-128" : "AES-GCM-256";
+  batch.activeCipher = batch.verifiedCipher || (CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : (hdrByte === 0x02 ? "AES-CTR-256" : hdrByte === 0x03 ? "AES-GCM-128" : "AES-GCM-256"));
   if (!batch.recvStartTs) { batch.recvStartTs = Date.now(); batch.lastSampleTs = batch.recvStartTs; batch.lastSampleBytes = 0; }
   if (!batch.routeLabel || batch.routeLabel === "Detecting...") {
     detectConnectionRoute(pc).then(r => { batch.routeLabel = r; }).catch(() => {});
@@ -4052,11 +4076,67 @@ function setupDataChannel(dc, modeLabel = "Chat") {
         } else if (data.kind === "file-offer") {
           await handleIncomingFileOffer(data);
         } else if (data.kind === "file-accept") {
-          // IMPORTANT: do NOT await outgoing transfer inside dcMessageQueue,
-          // otherwise heartbeats, chat, and file-cancel would stall until transfer finishes!
-          sendAcceptedOutgoingBatch(data.batchId).catch((err) => {
-            ErrorLogger.capture("FILE", "Outgoing batch rejected", err);
-          });
+          const outB = outgoingBatches.get(data.batchId);
+          const expectedCipher = outB?.cipher || CryptoLayer.getFileCipher();
+          const rxCipher = data.cipher || "";
+          const rxSigOk = data.cipherAttest
+            ? await CryptoLayer.verifyCipherAttestation(data.batchId, rxCipher, data.cipherAttest.sigB64)
+            : false;
+          if (outB && rxCipher === expectedCipher && rxSigOk) {
+            outB.cipherVerified = true;
+            await CryptoLayer.setFileCipher(expectedCipher);
+            syncCipherSelectUI(expectedCipher);
+            const finalAttest = await CryptoLayer.createCipherAttestation(data.batchId, expectedCipher);
+            await sendEncryptedControl({
+              kind: "file-cipher-verified",
+              batchId: data.batchId,
+              cipher: expectedCipher,
+              cipherAttest: finalAttest
+            }).catch(() => {});
+            addSystemMessage("send/receive cipher verified");
+            sendAcceptedOutgoingBatch(data.batchId).catch((err) => {
+              ErrorLogger.capture("FILE", "Outgoing batch rejected", err);
+            });
+          } else {
+            if (outB) {
+              outB.cancelled = true;
+              outB.ui.actionsEl.innerHTML = "";
+              outB.ui.statusEl.textContent = `Blocked: cipher mismatch or invalid signature (sender=${expectedCipher}, receiver=${rxCipher || "none"})`;
+              outgoingBatches.delete(data.batchId);
+            }
+            await sendEncryptedControl({
+              kind: "file-cipher-mismatch",
+              batchId: data.batchId,
+              senderCipher: expectedCipher,
+              receiverCipher: rxCipher
+            }).catch(() => {});
+            addSystemMessage(`Transfer blocked: cipher mismatch (sender=${expectedCipher}, receiver=${rxCipher || "none"}).`);
+          }
+        } else if (data.kind === "file-cipher-verified") {
+          const inB = incomingBatches.get(data.batchId);
+          const sigOk = data.cipherAttest
+            ? await CryptoLayer.verifyCipherAttestation(data.batchId, data.cipher, data.cipherAttest.sigB64)
+            : false;
+          if (inB && data.cipher === inB.offeredCipher && sigOk) {
+            inB.verifiedCipher = data.cipher;
+            inB.activeCipher = data.cipher;
+            await CryptoLayer.setFileCipher(data.cipher);
+            syncCipherSelectUI(data.cipher);
+            inB.ui.statusEl.textContent = "send/receive cipher verified — receiving...";
+            addSystemMessage("send/receive cipher verified");
+          } else if (inB) {
+            inB.ui.actionsEl.innerHTML = "";
+            inB.ui.statusEl.textContent = "Blocked: cipher verification failed";
+            incomingBatches.delete(data.batchId);
+          }
+        } else if (data.kind === "file-cipher-mismatch") {
+          const inB = incomingBatches.get(data.batchId);
+          if (inB) {
+            inB.ui.actionsEl.innerHTML = "";
+            inB.ui.statusEl.textContent = `Blocked: cipher mismatch (${data.senderCipher} vs ${data.receiverCipher})`;
+            incomingBatches.delete(data.batchId);
+          }
+          addSystemMessage(`Transfer blocked: cipher mismatch (${data.senderCipher} vs ${data.receiverCipher}).`);
         } else if (data.kind === "file-decline") {
           const b = outgoingBatches.get(data.batchId);
           if (b) {
@@ -5282,6 +5362,30 @@ async function handleSignal(msg) {
       ErrorLogger.capture("CALL", `Answer failed (state=${localPc.signalingState})`, err);
       addSystemMessage(`Answer failed (${localPc.signalingState}): ${err?.name || "Error"}`);
     }
+  } else if (msg.type === "group-call-roster") {
+    activeGroupCallId = msg.groupId || activeGroupCallId || "active-group-call";
+    activeGroupCallParticipants = new Set(Array.isArray(msg.participants) ? msg.participants : []);
+    renderGroupRosterAndHighlight();
+    return;
+  } else if (msg.type === "call-recording-state") {
+    if ($("recordingFlashBanner")) $("recordingFlashBanner").classList.toggle("hidden", !msg.recording);
+    addSystemMessage(msg.recording ? "recording" : "Recording stopped.");
+    return;
+  } else if (msg.type === "call-recording-offer") {
+    if (confirm(`${getDisplayName(msg.from)} shared call recording "${msg.fileName}". Accept and save?`)) {
+      const bytes = fromB64(msg.b64);
+      const blob = new Blob([bytes], { type: msg.mime || "audio/webm" });
+      if (chrome.downloads && typeof chrome.downloads.download === "function") {
+        await saveBlobWithChromeDownloads(blob, sanitizeFileName(msg.fileName)).catch(() => {});
+      }
+      showToast("Saved shared call recording.");
+    }
+    return;
+  } else if (msg.type === "conference-leave") {
+    if (msg.from) activeGroupCallParticipants.delete(String(msg.from).toLowerCase());
+    renderGroupRosterAndHighlight();
+    addSystemMessage(`${getDisplayName(msg.from)} left the conference call.`);
+    return;
   } else if (msg.type === "ice") {
     if (!msg.candidate || !msg.candidate.candidate) return;
     const localPc = pc;
@@ -6768,7 +6872,12 @@ function dismissMissedIncomingConsent(fromEmail, reqType, sentAt) {
   const kindText = reqType === "connect" ? "connection request" : "call";
   renderMissedCallCard(fromEmail, reqType, sentAt);
   addSystemMessage(`Missed ${kindText} from ${getDisplayName(fromEmail)} on ${tsStr}.`);
-  showToast(`Missed ${kindText} from ${getDisplayName(fromEmail)}`, 4000);
+  if (activeGroupCallId && confirm(`Missed group call from ${getDisplayName(fromEmail)}. Join active call now?`)) {
+    $("peerEmailInput").value = fromEmail;
+    requestAudioCall();
+  } else {
+    showToast(`Missed ${kindText} from ${getDisplayName(fromEmail)}`, 4000);
+  }
 }
 
 
@@ -7480,9 +7589,8 @@ async function startActiveGroupAudioCall() {
 const baseRenderGroupsBar = renderGroupsBar;
 renderGroupsBar = async function () {
   baseRenderGroupsBar();
-  const hasGrp = Boolean(savedGroups.find(g => g.id === activeGroupId));
-  if ($("connectGroupBtn")) $("connectGroupBtn").classList.toggle("hidden", !hasGrp);
-  if ($("callGroupBtn")) $("callGroupBtn").classList.toggle("hidden", !hasGrp);
+  renderGroupRosterAndHighlight();
+  if (getSelectedGroup()) syncTargetDisplayForGroup();
 };
 if ($("connectGroupBtn")) $("connectGroupBtn").addEventListener("click", connectActiveGroupMesh);
 if ($("callGroupBtn")) $("callGroupBtn").addEventListener("click", startActiveGroupAudioCall);
@@ -7912,5 +8020,189 @@ if ($("relayVideoStopBtn")) {
     }
     $("relayVideoRecBtn")?.classList.remove("hidden");
     $("relayVideoStopBtn").classList.add("hidden");
+  });
+}
+
+// --- v2.7.80: Group Management, Group Call Roster, Recording & Leave Conference ---
+let activeGroupCallParticipants = new Set();
+let activeGroupCallId = null;
+let callMediaRecorder = null;
+let callRecordingChunks = [];
+let callRecordingMime = "audio/webm";
+let callRecordingBlob = null;
+let isCallRecordingActive = false;
+
+function getSelectedGroup() {
+  return savedGroups.find(g => g.id === activeGroupId) || null;
+}
+
+function updateConferenceDisconnectGuard() {
+  const inConf = Boolean(inCall && activeGroupCallId && activeGroupCallParticipants.size > 0);
+  if ($("leaveConferenceBtn")) $("leaveConferenceBtn").classList.toggle("hidden", !inConf);
+  if ($("disconnectBtn")) {
+    $("disconnectBtn").disabled = inConf;
+    $("disconnectBtn").title = inConf
+      ? "Disabled while in a conference call — use Leave Conference first"
+      : "Terminate the entire secure connection (text, files, audio, and video)";
+  }
+}
+
+function renderGroupRosterAndHighlight() {
+  const rosterEl = $("groupConnectedPeers");
+  const grp = getSelectedGroup();
+  const callBtn = $("callGroupBtn");
+  const hasGrp = Boolean(grp);
+  if ($("viewGroupMembersBtn")) $("viewGroupMembersBtn").classList.toggle("hidden", !hasGrp);
+  if ($("renameGroupBtn")) $("renameGroupBtn").classList.toggle("hidden", !hasGrp);
+  if ($("connectGroupBtn")) $("connectGroupBtn").classList.toggle("hidden", !hasGrp);
+  if (callBtn) {
+    callBtn.classList.toggle("hidden", !hasGrp);
+    callBtn.classList.toggle("group-call-active-highlight", Boolean(inCall && activeGroupCallId));
+  }
+  if (!rosterEl) return;
+  rosterEl.innerHTML = "";
+  const names = Array.from(activeGroupCallParticipants);
+  if (names.length === 0 && grp) {
+    (grp.members || []).forEach((m) => {
+      if (isPeerConnected(m)) names.push(m);
+    });
+  }
+  names.forEach((email) => {
+    const pill = document.createElement("span");
+    pill.className = "peer-flash-pill";
+    pill.textContent = `● ${getDisplayName(email)}`;
+    rosterEl.appendChild(pill);
+  });
+  if (grp && (grp.members || []).length > 0 && names.length >= (grp.members || []).length) {
+    addSystemMessage(`All users are connected to group "${grp.name}".`);
+  }
+  updateConferenceDisconnectGuard();
+}
+
+function syncTargetDisplayForGroup() {
+  const grp = getSelectedGroup();
+  if (!grp) return;
+  if ($("peerEmailInput")) $("peerEmailInput").value = grp.name;
+  if ($("activePeerBanner")) {
+    $("activePeerBanner").classList.remove("hidden");
+    if ($("activePeerText")) $("activePeerText").textContent = `Group: ${grp.name} (${(grp.members || []).length})`;
+  }
+}
+
+if ($("viewGroupMembersBtn")) {
+  $("viewGroupMembersBtn").addEventListener("click", () => {
+    const grp = getSelectedGroup();
+    if (!grp) return showToast("Select a group first.");
+    const members = (grp.members || []).map(m => `${getDisplayName(m)} (${m})`).join("\n") || "No members";
+    alert(`Group: ${grp.name}\n\nMembers:\n${members}`);
+  });
+}
+
+if ($("renameGroupBtn")) {
+  $("renameGroupBtn").addEventListener("click", async () => {
+    const grp = getSelectedGroup();
+    if (!grp) return showToast("Select a group first.");
+    const nextName = prompt("Enter new group name:", grp.name);
+    if (!nextName || !nextName.trim()) return;
+    grp.name = nextName.trim();
+    await Vault.setLocal("savedGroups", savedGroups).catch(() => {});
+    renderGroupsBar();
+    syncTargetDisplayForGroup();
+    showToast(`Group renamed to "${grp.name}"`);
+  });
+}
+
+async function broadcastGroupControl(payloadObj) {
+  const grp = getSelectedGroup();
+  const targets = grp ? (grp.members || []) : [];
+  for (const member of targets) {
+    if (!currentUser || member.toLowerCase() === currentUser.email.toLowerCase()) continue;
+    sendSignal({ ...payloadObj, to: member, from: currentUser.email });
+  }
+  await broadcastEncryptedControlToPeers(payloadObj).catch(() => {});
+}
+
+if ($("recordCallBtn")) {
+  $("recordCallBtn").addEventListener("click", async () => {
+    if (!inCall) return showToast("Start a call before recording.");
+    if (!isCallRecordingActive) {
+      try {
+        const stream = localStream || (await navigator.mediaDevices.getUserMedia({ audio: true, video: videoEnabled }));
+        const hasVid = stream.getVideoTracks().length > 0;
+        callRecordingMime = hasVid
+          ? (MediaRecorder.isTypeSupported("video/webm;codecs=vp8,opus") ? "video/webm;codecs=vp8,opus" : "video/webm")
+          : (MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "audio/webm");
+        callRecordingChunks = [];
+        const rec = new MediaRecorder(stream, { mimeType: callRecordingMime });
+        callMediaRecorder = rec;
+        rec.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) callRecordingChunks.push(ev.data); };
+        rec.onstop = () => {
+          callRecordingBlob = new Blob(callRecordingChunks, { type: callRecordingMime });
+          const url = URL.createObjectURL(callRecordingBlob);
+          if (hasVid && $("callRecordingVideoPreview")) {
+            $("callRecordingVideoPreview").src = url;
+            $("callRecordingVideoPreview").classList.remove("hidden");
+          } else if ($("callRecordingAudioPreview")) {
+            $("callRecordingAudioPreview").src = url;
+            $("callRecordingAudioPreview").classList.remove("hidden");
+          }
+          $("callRecordingModal")?.classList.remove("hidden");
+        };
+        rec.start();
+        isCallRecordingActive = true;
+        $("recordCallBtn").textContent = "■ Stop Rec";
+        $("recordingFlashBanner")?.classList.remove("hidden");
+        await broadcastGroupControl({ kind: "call-recording-state", recording: true, by: currentUser?.email });
+        addSystemMessage("recording");
+      } catch (err) {
+        showToast("Recording failed: " + err.message);
+      }
+    } else {
+      isCallRecordingActive = false;
+      $("recordCallBtn").textContent = "● Record";
+      $("recordingFlashBanner")?.classList.add("hidden");
+      try { callMediaRecorder?.stop(); } catch {}
+      await broadcastGroupControl({ kind: "call-recording-state", recording: false, by: currentUser?.email });
+    }
+  });
+}
+
+if ($("discardCallRecordingBtn")) {
+  $("discardCallRecordingBtn").addEventListener("click", () => {
+    callRecordingBlob = null;
+    $("callRecordingModal")?.classList.add("hidden");
+    showToast("Call recording discarded.");
+  });
+}
+
+if ($("saveShareCallRecordingBtn")) {
+  $("saveShareCallRecordingBtn").addEventListener("click", async () => {
+    if (!callRecordingBlob) return;
+    const ext = callRecordingMime.includes("video") ? "webm" : "ogg";
+    const fname = `secure-comm-recording-${Date.now()}.${ext}`;
+    if (chrome.downloads && typeof chrome.downloads.download === "function") {
+      await saveBlobWithChromeDownloads(callRecordingBlob, fname).catch(() => {});
+    }
+    const b64 = toB64(new Uint8Array(await callRecordingBlob.arrayBuffer()));
+    await broadcastGroupControl({
+      kind: "call-recording-offer",
+      recordingId: crypto.randomUUID(),
+      fileName: fname,
+      mime: callRecordingMime,
+      b64
+    });
+    $("callRecordingModal")?.classList.add("hidden");
+    showToast("Recording saved and offered to group participants.");
+  });
+}
+
+if ($("leaveConferenceBtn")) {
+  $("leaveConferenceBtn").addEventListener("click", async () => {
+    await broadcastGroupControl({ kind: "conference-leave", deviceId: myDeviceId });
+    activeGroupCallId = null;
+    activeGroupCallParticipants.clear();
+    await endActiveCallMedia(false);
+    renderGroupRosterAndHighlight();
+    showToast("You left the conference call.");
   });
 }

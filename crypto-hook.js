@@ -298,6 +298,29 @@ export const CryptoLayer = {
   },
 
   // Binary AES-256-GCM envelope for encrypted file chunks: [0x01][12-byte IV][ciphertext + 16-byte tag]
+
+  async createCipherAttestation(batchId, cipherName) {
+    const target = normalizeCipherName(cipherName || negotiatedFileCipher);
+    const keyMaterial = sessionFileRawSecret && sessionFileRawSecret.length > 0
+      ? sessionFileRawSecret
+      : encUtf8.encode("SC-CIPHER-ATTEST-FALLBACK");
+    const digest = await crypto.subtle.digest("SHA-256", keyMaterial);
+    const hmacKey = await crypto.subtle.importKey("raw", digest, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const msg = encUtf8.encode(`SC-CIPHER-ATTEST-V1|${batchId}|${target}|${sessionFingerprint || ""}`);
+    const sig = new Uint8Array(await crypto.subtle.sign("HMAC", hmacKey, msg));
+    return { cipher: target, sigB64: toB64(sig), fingerprint: sessionFingerprint || "" };
+  },
+  async verifyCipherAttestation(batchId, cipherName, sigB64) {
+    if (!sigB64) return false;
+    const target = normalizeCipherName(cipherName || negotiatedFileCipher);
+    const keyMaterial = sessionFileRawSecret && sessionFileRawSecret.length > 0
+      ? sessionFileRawSecret
+      : encUtf8.encode("SC-CIPHER-ATTEST-FALLBACK");
+    const digest = await crypto.subtle.digest("SHA-256", keyMaterial);
+    const hmacKey = await crypto.subtle.importKey("raw", digest, { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+    const msg = encUtf8.encode(`SC-CIPHER-ATTEST-V1|${batchId}|${target}|${sessionFingerprint || ""}`);
+    return crypto.subtle.verify("HMAC", hmacKey, fromB64(sigB64), msg);
+  },
   getFileCipher() {
     return negotiatedFileCipher;
   },
