@@ -1932,6 +1932,30 @@ function setPauseButtonState(ui, isPaused) {
   if (btn) btn.textContent = isPaused ? "Resume" : "Pause";
 }
 
+async function forceCancelOutgoingBatch(batchId) {
+  const b = outgoingBatches.get(batchId);
+  if (b) {
+    b.cancelled = true;
+    b.paused = false;
+    if (b.saveAckTimer) clearTimeout(b.saveAckTimer);
+    if (b.ui) {
+      b.ui.actionsEl.innerHTML = "";
+      b.ui.statusEl.textContent = "Cancelled by sender";
+      updateFileCardStats(b.ui, {
+        speedLabel: "↑",
+        bytesPerSec: 0,
+        remainingBytes: 0,
+        cipher: CryptoLayer.getFileCipher(),
+        route: b.routeLabel
+      });
+    }
+  }
+  await sendEncryptedControl({ kind: "file-cancel", batchId, by: "sender" }).catch(() => {});
+  await clearInterruptedTransferState(batchId);
+  outgoingBatches.delete(batchId);
+  addSystemMessage(`Cancelled outgoing file transfer (${batchId.slice(0, 8)}).`);
+}
+
 function attachSenderTransferControls(batchId, ui) {
   ui.actionsEl.innerHTML = "";
   const pauseBtn = document.createElement("button");
@@ -1968,7 +1992,15 @@ function attachSenderTransferControls(batchId, ui) {
     await clearInterruptedTransferState(batchId);
     outgoingBatches.delete(batchId);
   };
-  ui.actionsEl.append(pauseBtn, termBtn);
+  const cancelBtn = document.createElement("button");
+  cancelBtn.className = "danger icon-btn";
+  cancelBtn.textContent = "Cancel";
+  cancelBtn.title = "Cancel transfer immediately (even if stuck) and prompt receiver to delete";
+  cancelBtn.onclick = async () => {
+    cancelBtn.disabled = true;
+    await forceCancelOutgoingBatch(batchId);
+  };
+  ui.actionsEl.append(pauseBtn, cancelBtn, termBtn);
 }
 
 function attachReceiverTransferControls(batchId, ui) {
@@ -2012,7 +2044,36 @@ function attachReceiverTransferControls(batchId, ui) {
     await sendEncryptedControl({ kind: "file-cancel", batchId }).catch(() => {});
     await clearInterruptedTransferState(batchId);
   };
-  ui.actionsEl.append(pauseBtn, stopBtn);
+  const rxCancelBtn = document.createElement("button");
+  rxCancelBtn.className = "danger icon-btn";
+  rxCancelBtn.textContent = "Cancel";
+  rxCancelBtn.title = "Cancel transfer now and notify sender";
+  rxCancelBtn.onclick = async () => {
+    rxCancelBtn.disabled = true;
+    const b = incomingBatches.get(batchId);
+    if (b) {
+      b.paused = false;
+      for (const [, st] of b.files.entries()) {
+        st.failedError = "Cancelled by receiver";
+        if (st.writable) { try { await st.writable.abort(); } catch {} st.writable = null; }
+        st.chunks = [];
+      }
+      incomingBatches.delete(batchId);
+    }
+    ui.actionsEl.innerHTML = "";
+    ui.statusEl.textContent = "Cancelled by receiver";
+    updateFileCardStats(ui, {
+      speedLabel: "↓",
+      bytesPerSec: 0,
+      remainingBytes: 0,
+      cipher: b?.activeCipher || CryptoLayer.getFileCipher(),
+      route: b?.routeLabel
+    });
+    await sendEncryptedControl({ kind: "file-cancel", batchId, by: "receiver" }).catch(() => {});
+    await clearInterruptedTransferState(batchId);
+    addSystemMessage(`Cancelled incoming file transfer (${batchId.slice(0, 8)}) — notified sender.`);
+  };
+  ui.actionsEl.append(pauseBtn, rxCancelBtn, stopBtn);
 }
 
 async function sendEncryptedControl(obj) {
@@ -2687,6 +2748,7 @@ async function handleIncomingFileOffer(msg) {
     totalReceived: 0,
     ui
   });
+  if (ringSoundEnabled) playRingBeepOnce();
   showToast(`${getDisplayName(sender)} wants to send ${safeFiles.length} encrypted file(s).`, 4000);
 }
 
@@ -3725,6 +3787,7 @@ function setupDataChannel(dc, modeLabel = "Chat") {
   dataChannel = dc;
   const localDc = dc;
   const myDcEpoch = ++dcEpoch;
+  decryptCutoffEpoch = -1;
   dcMessageQueue = Promise.resolve();
 
   localDc.binaryType = "arraybuffer";
@@ -3930,7 +3993,7 @@ function setupDataChannel(dc, modeLabel = "Chat") {
           lastLocalCipherScores = myScores || {};
           let bestCipher = "AES-GCM-256";
           let bestScore = -1;
-          for (const name of ["AES-CTR-256", "AES-GCM-128", "AES-GCM-256"]) {
+          for (const name of ["AES-GCM-256", "AES-GCM-128"]) {
             const ls = typeof lastLocalCipherScores[name] === "number" ? lastLocalCipherScores[name] : null;
             const ps = typeof lastPeerCipherScores[name] === "number" ? lastPeerCipherScores[name] : null;
             if (ls !== null && ps !== null) {
@@ -4074,23 +4137,41 @@ function setupDataChannel(dc, modeLabel = "Chat") {
           if (outB) {
             outB.cancelled = true;
             outB.paused = false;
+            if (outB.saveAckTimer) clearTimeout(outB.saveAckTimer);
             outB.ui.actionsEl.innerHTML = "";
-            outB.ui.statusEl.textContent = "Stopped / terminated by receiver";
+            outB.ui.statusEl.textContent = "Cancelled by receiver";
             updateFileCardStats(outB.ui, { speedLabel: "↑", bytesPerSec: 0, remainingBytes: 0, cipher: CryptoLayer.getFileCipher(), route: outB.routeLabel });
             clearInterruptedTransferState(data.batchId);
             outgoingBatches.delete(data.batchId);
+            addSystemMessage(`Receiver cancelled file transfer (${data.batchId.slice(0, 8)}) — transfer ended.`);
+            showToast("Receiver cancelled the file transfer.");
           }
           const b = incomingBatches.get(data.batchId);
           if (b) {
+            const names = Array.from(b.files.values()).map(f => f.name).join(", ") || "file";
+            const dlIds = Array.from(b.files.values()).map(f => f.downloadId).filter(id => typeof id === "number");
             b.ui.actionsEl.innerHTML = "";
-            b.ui.statusEl.textContent = "Cancelled / terminated by sender";
+            b.ui.statusEl.textContent = "Cancelled by sender";
             updateFileCardStats(b.ui, { speedLabel: "↓", bytesPerSec: 0, remainingBytes: 0, cipher: b.activeCipher || CryptoLayer.getFileCipher(), route: b.routeLabel });
             for (const [, st] of b.files.entries()) {
+              st.failedError = "Cancelled by sender";
               if (st.writable) { try { await st.writable.abort(); } catch {} }
               st.chunks = [];
             }
             clearInterruptedTransferState(data.batchId);
             incomingBatches.delete(data.batchId);
+            addSystemMessage(`Sender cancelled transfer of "${names}".`);
+            showToast(`Sender cancelled transfer of "${names}".`, 4500);
+            if (confirm(`Sender cancelled the transfer of "${names}". Remove/delete the partial or downloaded file entry?`)) {
+              for (const id of dlIds) {
+                if (chrome.downloads && typeof chrome.downloads.removeFile === "function") {
+                  chrome.downloads.removeFile(id, () => {});
+                }
+                if (chrome.downloads && typeof chrome.downloads.erase === "function") {
+                  chrome.downloads.erase({ id }, () => {});
+                }
+              }
+            }
           }
         } else if (data.kind === "file-complete") {
           await handleIncomingFileComplete(data);
@@ -4917,6 +4998,7 @@ async function handleSignal(msg) {
       addSystemMessage(`Blocked connection request from ${getDisplayName(msg.from)} (DND active).`);
       return;
     }
+    if (ringSoundEnabled) playRingBeepOnce();
     showConsentPrompt("connect", msg.from, { sentAt: msg.sentAt });
   } else if (msg.type === "connect-response") {
     clearOutgoingRequestTimer();
@@ -4953,6 +5035,7 @@ async function handleSignal(msg) {
       });
       return;
     }
+    if (ringSoundEnabled) playRingBeepOnce();
     showConsentPrompt("audio", msg.from, { hasActiveP2p: Boolean(msg.hasActiveP2p || msg.viaDc), sentAt: msg.sentAt });
   } else if (msg.type === "call-response") {
     clearOutgoingRequestTimer();

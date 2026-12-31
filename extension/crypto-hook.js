@@ -69,15 +69,34 @@ let sessionFileRawSecret = null;
 
 async function deriveFileCipherKey(cipherName = "AES-GCM-256") {
   if (!sessionFileRawSecret) return null;
-  const baseHash = await crypto.subtle.digest("SHA-256", sessionFileRawSecret);
-  const hashBytes = new Uint8Array(baseHash);
+  const baseKey = await crypto.subtle.importKey("raw", sessionFileRawSecret, "HKDF", false, ["deriveKey"]);
+  const info = encUtf8.encode(`SC-FILE-KEY-${cipherName}`);
+  const salt = new Uint8Array(32);
   if (cipherName === "AES-GCM-128") {
-    return crypto.subtle.importKey("raw", hashBytes.slice(0, 16), { name: "AES-GCM", length: 128 }, false, ["encrypt", "decrypt"]);
+    return crypto.subtle.deriveKey(
+      { name: "HKDF", hash: "SHA-256", salt, info },
+      baseKey,
+      { name: "AES-GCM", length: 128 },
+      false,
+      ["encrypt", "decrypt"]
+    );
   }
   if (cipherName === "AES-CTR-256") {
-    return crypto.subtle.importKey("raw", hashBytes, { name: "AES-CTR", length: 256 }, false, ["encrypt", "decrypt"]);
+    return crypto.subtle.deriveKey(
+      { name: "HKDF", hash: "SHA-256", salt, info },
+      baseKey,
+      { name: "AES-CTR", length: 256 },
+      false,
+      ["encrypt", "decrypt"]
+    );
   }
-  return crypto.subtle.importKey("raw", hashBytes, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+  return crypto.subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt, info },
+    baseKey,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"]
+  );
 }
 
 async function getFileCipherKeyForHeader(headerByte) {
@@ -98,7 +117,7 @@ async function getFileCipherKeyForHeader(headerByte) {
 const TIER_CANDIDATES = {
   "ultra": ["ML-KEM-1024+AES-GCM-256", "ML-KEM-768+AES-GCM-256", "ML-KEM-512+AES-GCM-256"],
   "secure": ["AES-GCM-256", "CHACHA20-POLY1305", "AES-GCM-128"],
-  "fast": ["AES-CTR-256", "AES-GCM-128", "AES-GCM-256"]
+  "fast": ["AES-GCM-128", "AES-GCM-256"]
 };
 
 function pickFastestCipherForTier(tier, localScores = {}, peerScores = {}) {
@@ -350,7 +369,7 @@ export const CryptoLayer = {
       throw new Error("Unsupported file chunk cipher header");
     }
     const cipherName = CryptoLayer.cipherNameFromHeaderByte(headerByte);
-    const key = await getFileCipherKeyForHeader(cipherName.includes("CTR") ? 0x02 : (cipherName.includes("128") ? 0x03 : 0x01));
+    const key = await getFileCipherKeyForHeader(headerByte === 0x02 ? 0x02 : (headerByte === 0x03 ? 0x03 : 0x01));
     if (cipherName.includes("CTR")) {
       const counter = data.slice(1, 17);
       const cipher = data.slice(17);
