@@ -417,7 +417,15 @@ $("menuAboutBtn").addEventListener("click", () => {
   $("menuBar").classList.add("hidden");
   $("aboutModal").classList.remove("hidden");
 });
-$("closeAboutModalBtn").addEventListener("click", () => $("aboutModal").classList.add("hidden"));
+$("closeAboutModalBtn").addEventListener("click", () => {
+  $("aboutModal").classList.add("hidden");
+  $("instructionsPanel")?.classList.add("hidden");
+});
+if ($("openInstructionsBtn") && $("instructionsPanel")) {
+  $("openInstructionsBtn").addEventListener("click", () => {
+    $("instructionsPanel").classList.toggle("hidden");
+  });
+}
 
 
 function setUpdateAvailableFlag(available, remoteTag = "") {
@@ -2320,7 +2328,7 @@ async function sendAcceptedOutgoingBatch(batchId) {
   ui.track.classList.remove("hidden");
   ui.statusEl.textContent = "Sending encrypted...";
 
-  await negotiateOptimalFileCipher();
+  if (!String(CryptoLayer.getFileCipher() || "").startsWith("ML-KEM")) { await negotiateOptimalFileCipher(); }
   const transferRoute = await detectConnectionRoute(localPc);
   const transferCipher = CryptoLayer.getFileCipher();
   const transferStartTs = Date.now();
@@ -7847,18 +7855,26 @@ if ($("attachPasscodeMsgBtn")) {
     if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) {
       return showToast("Connect to a peer first.");
     }
-    const secretText = prompt("Enter the secret message to protect with a passcode:");
+    const secretText = prompt("Enter the message to send:");
     if (!secretText) return;
-    const passcode = prompt("Enter a one-time passcode (numbers, letters, or any text):");
-    if (!passcode) return;
+    const passcode = (prompt("Optional passcode (3 tries max; leave blank for normal message):") || "").trim();
     const id = crypto.randomUUID();
-    const passHash = await sha256Text(passcode);
-    const enc = await CryptoLayer.encryptText(JSON.stringify({
-      kind: "passcode-msg", id, sender: currentUser.email, text: secretText, passHash, attemptsLeft: 3
-    }));
-    dataChannel.send(enc);
-    addChatMessage({ id, sender: currentUser.email, text: "[Passcode-protected envelope sent]", isMe: true, status: "sent" });
-    showToast("Sent passcode-protected envelope (3 tries max).");
+    if (passcode) {
+      const passHash = await sha256Text(passcode);
+      const enc = await CryptoLayer.encryptText(JSON.stringify({
+        kind: "passcode-msg", id, sender: currentUser.email, text: secretText, passHash, attemptsLeft: 3
+      }));
+      dataChannel.send(enc);
+      addChatMessage({ id, sender: currentUser.email, text: "[Passcode-protected envelope sent]", isMe: true, status: "sent" });
+      showToast("Sent passcode-protected envelope (3 tries max).");
+    } else {
+      const enc = await CryptoLayer.encryptText(JSON.stringify({
+        kind: "chat", id, sender: currentUser.email, text: secretText
+      }));
+      dataChannel.send(enc);
+      addChatMessage({ id, sender: currentUser.email, text: secretText, isMe: true, status: "sent" });
+      showToast("Sent encrypted message.");
+    }
   });
 }
 

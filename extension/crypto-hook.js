@@ -93,7 +93,7 @@ async function deriveFileCipherKey(cipherName = "AES-GCM-256") {
 }
 
 async function getFileCipherKeyForHeader(headerByte) {
-  const targetAlg = headerByte === 0x02 ? "AES-CTR-256" : headerByte === 0x03 ? "AES-GCM-128" : "AES-GCM-256";
+  const targetAlg = headerByte === 0x02 ? "AES-CTR-256" : headerByte === 0x03 ? "AES-GCM-128" : (negotiatedFileCipher.startsWith("ML-KEM") ? negotiatedFileCipher : "AES-GCM-256");
   if (negotiatedFileCipher === targetAlg && sessionFileAesKey) {
     return sessionFileAesKey;
   }
@@ -130,7 +130,7 @@ function pickFastestCipherForTier(tier, localScores = {}, peerScores = {}) {
 }
 
 async function benchmarkFileCiphers() {
-  const candidates = ["ML-KEM-1024+AES-GCM-256", "ML-KEM-768+AES-GCM-256", "AES-GCM-256"];
+  const candidates = [negotiatedFileCipher, "ML-KEM-1024+AES-GCM-256", "ML-KEM-768+AES-GCM-256", "AES-GCM-256"];
   const sample = new Uint8Array(16384);
   crypto.getRandomValues(sample);
   const scores = {};
