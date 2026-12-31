@@ -5258,6 +5258,13 @@ $("hangupBtn").addEventListener("click", handleEndCallOnly);
 $("disconnectBtn").addEventListener("click", handleDisconnect);
 $("connectBtn").addEventListener("click", requestPqcConnection);
 $("callBtn").addEventListener("click", requestAudioCall);
+if ($("relayBtn")) {
+  $("relayBtn").addEventListener("click", () => {
+    const peerEmail = ($("peerEmailInput")?.value || "").trim();
+    if (!peerEmail) return addSystemMessage("Enter or select a contact's email address first.");
+    openRelayComposerModal(peerEmail);
+  });
+}
 
 // --- Send Message + Typing Indicator ---
 async function sendMessage() {
@@ -6163,6 +6170,22 @@ async function handleIncomingRelayPayload(msg) {
     );
     const body = JSON.parse(decUtf8.decode(plain));
 
+    try {
+      const inbox = (await Vault.getLocal("relayInbox", [])) || [];
+      inbox.unshift({
+        relayId: meta.relayId,
+        kind: body.kind || meta.relayKind,
+        from: meta.from,
+        fromName: meta.fromName,
+        createdAt: meta.createdAt,
+        text: body.text || "",
+        audioB64: body.audioB64 || null,
+        audioMime: body.audioMime || "audio/webm",
+        durationSec: body.durationSec || 0,
+        read: false
+      });
+      await Vault.setLocal("relayInbox", inbox.slice(0, 200));
+    } catch {}
     renderRelayCard({
       relayId: meta.relayId,
       kind: body.kind || meta.relayKind,

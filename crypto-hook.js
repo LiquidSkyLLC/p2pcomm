@@ -340,22 +340,27 @@ export const CryptoLayer = {
   benchmarkFileCiphers,
   pickFastestCipherForTier,
   async encryptFileChunk(plainBytes, aadLabel = "SC-FILE-CHUNK-V1") {
-    const key = sessionFileAesKey || sessionAesKey;
-    if (!key) throw new Error("Encrypted session not established");
     if (negotiatedFileCipher === "AES-CTR-256") {
+      const ctrKey = sessionFileCtrKey || (sessionFileRawSecret ? (sessionFileCtrKey = await deriveFileCipherKey("AES-CTR-256")) : null);
+      if (!ctrKey) throw new Error("Encrypted CTR session not established");
       const counter = crypto.getRandomValues(new Uint8Array(16));
-      const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-CTR", counter, length: 64 }, key, plainBytes));
+      const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-CTR", counter, length: 64 }, ctrKey, plainBytes));
       const out = new Uint8Array(1 + counter.length + cipher.length);
       out[0] = 0x02;
       out.set(counter, 1);
       out.set(cipher, 1 + counter.length);
       return out;
     }
+    const is128 = negotiatedFileCipher === "AES-GCM-128";
+    const key = is128
+      ? (sessionFileGcm128Key || (sessionFileRawSecret ? (sessionFileGcm128Key = await deriveFileCipherKey("AES-GCM-128")) : null))
+      : (sessionFileAesKey || sessionAesKey);
+    if (!key) throw new Error("Encrypted session not established");
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const aad = encUtf8.encode(aadLabel);
     const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad }, key, plainBytes));
     const out = new Uint8Array(1 + iv.length + cipher.length);
-    out[0] = negotiatedFileCipher === "AES-GCM-128" ? 0x03 : 0x01;
+    out[0] = is128 ? 0x03 : 0x01;
     out.set(iv, 1);
     out.set(cipher, 1 + iv.length);
     return out;
