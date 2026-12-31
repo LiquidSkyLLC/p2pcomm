@@ -96,7 +96,7 @@ async function getFileCipherKeyForHeader(headerByte) {
 }
 
 async function benchmarkFileCiphers() {
-  const candidates = ["AES-GCM-256", "AES-GCM-128"];
+  const candidates = ["AES-GCM-256"];
   const sample = new Uint8Array(16384);
   crypto.getRandomValues(sample);
   const scores = {};

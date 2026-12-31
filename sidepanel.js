@@ -2594,9 +2594,13 @@ let decryptErrSuppressedCount = 0;
 let lastDecryptErrLogTs = 0;
 let consecutiveDecryptErrs = 0;
 let consecutiveDecryptErrEpoch = -1;
+let decryptCutoffEpoch = -1;
 
 async function handleIncomingBinaryFrame(arrayBuffer) {
   const frameEpoch = dcEpoch;
+  if (decryptCutoffEpoch === frameEpoch) {
+    return;
+  }
   let plainEnv;
   try {
     plainEnv = await CryptoLayer.decryptFileChunk(arrayBuffer, "SC-FILE-CHUNK-V1");
@@ -2628,10 +2632,12 @@ async function handleIncomingBinaryFrame(arrayBuffer) {
     }
     consecutiveDecryptErrs++;
     if (consecutiveDecryptErrs >= 10) {
+      decryptCutoffEpoch = frameEpoch;
       for (const [bId, b] of incomingBatches.entries()) {
         b.ui.actionsEl.innerHTML = "";
         b.ui.statusEl.textContent = "Transfer failed: repeated chunk decryption errors (reconnect and retry)";
         ErrorLogger.warn("FILE", `Closing incoming batch ${bId} (reason=decrypt-error-cutoff)`);
+        sendEncryptedControl({ kind: "file-cancel", batchId: bId }).catch(() => {});
         for (const [, st] of b.files.entries()) {
           st.failedError = "Repeated chunk decryption errors";
           if (st.writable) { try { await st.writable.abort(); } catch {} st.writable = null; }
