@@ -2294,17 +2294,88 @@ async function performSelectedFilesSend(fileList, securityTier = "secure") {
       outBatch.cipherVerified = false;
       outBatch.attestation = senderAttest;
     }
-    await sendEncryptedControl({
-      kind: "file-offer",
-      batchId,
-      sender: currentUser.email,
-      cipher: chosenCipher,
-      cipherAttest: senderAttest,
-      files: activeOfferFiles,
-      originalFiles: isArchived ? offerFiles : undefined,
-      archived: isArchived,
-      totalSize: activeTotalSize
-    });
+    const activeGrpForFiles = getSelectedGroup();
+    const grpMemberTargets = activeGrpForFiles && Array.isArray(activeGrpForFiles.members)
+      ? Array.from(new Set(
+          activeGrpForFiles.members
+            .map(m => String(m || "").trim().toLowerCase())
+            .filter(m => m && m !== currentUser.email.toLowerCase())
+        ))
+      : [];
+
+    if (grpMemberTargets.length > 0) {
+      addSystemMessage(`Pinging ${grpMemberTargets.length} group member(s) before file transfer...`);
+      const pingRes = await Promise.all(grpMemberTargets.map(async (em) => ({ em, pres: await checkPeerPresence(em) })));
+      const reachable = pingRes.filter(r => r.pres.online).map(r => r.em);
+      const unreachable = pingRes.filter(r => !r.pres.online).map(r => r.em);
+      if (unreachable.length > 0) {
+        addSystemMessage(`File transfer skip (offline): ${unreachable.map(getDisplayName).join(", ")}.`);
+      }
+      if (reachable.length === 0) {
+        ui.statusEl.textContent = "No group members reachable for file transfer";
+        outgoingBatches.delete(batchId);
+        return;
+      }
+      addSystemMessage(`Awaiting file acceptance from: ${reachable.map(getDisplayName).join(", ")}...`);
+      const approvalPromise = new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          const rec = pendingGroupFileApprovals.get(batchId);
+          pendingGroupFileApprovals.delete(batchId);
+          resolve(Array.from(rec?.accepted || []));
+        }, 25000);
+        pendingGroupFileApprovals.set(batchId, {
+          members: new Set(reachable),
+          accepted: new Set(),
+          declined: new Set(),
+          timer,
+          resolve
+        });
+      });
+
+      const offerPayload = {
+        kind: "file-offer",
+        batchId,
+        sender: currentUser.email,
+        groupId: activeGrpForFiles.id,
+        groupName: activeGrpForFiles.name,
+        cipher: chosenCipher,
+        cipherAttest: senderAttest,
+        files: activeOfferFiles,
+        originalFiles: isArchived ? offerFiles : undefined,
+        archived: isArchived,
+        totalSize: activeTotalSize
+      };
+      const encOffer = await CryptoLayer.encryptText(JSON.stringify(offerPayload));
+      for (const mEmail of reachable) {
+        const sess = peerSessions.get(mEmail);
+        if (sess && sess.dc && sess.dc.readyState === "open") {
+          try { sess.dc.send(encOffer); } catch {}
+        }
+        sendSignal({ type: "group-file-offer", to: mEmail, from: currentUser.email, offer: offerPayload });
+      }
+      if (dataChannel && dataChannel.readyState === "open") {
+        try { dataChannel.send(encOffer); } catch {}
+      }
+      const acceptedPeers = await approvalPromise;
+      if (!acceptedPeers || acceptedPeers.length === 0) {
+        ui.statusEl.textContent = "No group members accepted the file transfer";
+        outgoingBatches.delete(batchId);
+        return;
+      }
+      addSystemMessage(`File accepted by: ${acceptedPeers.map(getDisplayName).join(", ")} — starting transfer.`);
+    } else {
+      await sendEncryptedControl({
+        kind: "file-offer",
+        batchId,
+        sender: currentUser.email,
+        cipher: chosenCipher,
+        cipherAttest: senderAttest,
+        files: activeOfferFiles,
+        originalFiles: isArchived ? offerFiles : undefined,
+        archived: isArchived,
+        totalSize: activeTotalSize
+      });
+    }
     recordTranscriptFile({
       direction: "outgoing-offer",
       summary: `${offerFiles.map(f => `${f.name} (${formatBytes(f.size)})`).join(", ")}`
@@ -4079,6 +4150,17 @@ function setupDataChannel(dc, modeLabel = "Chat") {
         } else if (data.kind === "file-offer") {
           await handleIncomingFileOffer(data);
         } else if (data.kind === "file-accept") {
+          const gApproval = pendingGroupFileApprovals.get(data.batchId);
+          if (gApproval) {
+            const accPeer = String(data.from || activePeerEmail || "").toLowerCase();
+            if (accPeer) gApproval.accepted.add(accPeer);
+            addSystemMessage(`File approved by ${getDisplayName(accPeer || "peer")} (${gApproval.accepted.size}/${gApproval.members.size} accepted).`);
+            if (gApproval.accepted.size + gApproval.declined.size >= gApproval.members.size) {
+              clearTimeout(gApproval.timer);
+              pendingGroupFileApprovals.delete(data.batchId);
+              gApproval.resolve(Array.from(gApproval.accepted));
+            }
+          }
           const outB = outgoingBatches.get(data.batchId);
           const expectedCipher = outB?.cipher || CryptoLayer.getFileCipher();
           const rxCipher = data.cipher || "";
@@ -4964,9 +5046,17 @@ $("consentAllowBtn").addEventListener("click", async () => {
   $("consentBanner").classList.add("hidden");
 
   if (type === "connect") {
-    $("peerEmailInput").value = from;
+    if (!activeGroupCallId) $("peerEmailInput").value = from;
     activePeerEmail = from;
-    sendSignal({ type: "connect-response", to: from, from: currentUser.email, accepted: true });
+    const fromLower = String(from || "").toLowerCase();
+    const meLower = (currentUser?.email || "").toLowerCase();
+    if (activeGroupCallId) {
+      activeGroupCallParticipants.add(meLower);
+      if (fromLower) activeGroupCallParticipants.add(fromLower);
+      renderGroupRosterAndHighlight();
+      sendSignal({ type: "group-call-join", to: activeGroupOriginator || fromLower, from: currentUser.email, callId: activeGroupCallId, groupId: activeGroupRosterGroupId });
+    }
+    sendSignal({ type: "connect-response", to: from, from: currentUser.email, accepted: true, callId: activeGroupCallId || null });
     addSystemMessage(`Approved Secure PQC connection with ${getDisplayName(from)}...`);
   } else if (type === "audio") {
     $("peerEmailInput").value = from;
@@ -5111,6 +5201,10 @@ async function handleSignal(msg) {
   if (msg.type === "device-bye") {
     if (msg.deviceId) knownSameAccountDevices.delete(msg.deviceId);
     renderMyDevicesBar();
+    return;
+  }
+  if (msg.type === "group-file-offer" && msg.offer) {
+    await handleIncomingFileOffer(msg.offer);
     return;
   }
   if (msg.type === "group-invite" && msg.group) {
@@ -5388,10 +5482,40 @@ async function handleSignal(msg) {
       ErrorLogger.capture("CALL", `Answer failed (state=${localPc.signalingState})`, err);
       addSystemMessage(`Answer failed (${localPc.signalingState}): ${err?.name || "Error"}`);
     }
+  } else if (msg.type === "group-call-join") {
+    const joiner = String(msg.from || "").trim().toLowerCase();
+    if (joiner) {
+      activeGroupCallParticipants.add(joiner);
+      if (currentUser?.email) activeGroupCallParticipants.add(currentUser.email.toLowerCase());
+      renderGroupRosterAndHighlight();
+      addSystemMessage(`${getDisplayName(joiner)} joined the multi-party call.`);
+      if (isGroupOriginator()) {
+        broadcastGroupRosterSync(msg.groupId || activeGroupRosterGroupId || activeGroupId);
+      }
+    }
+    return;
   } else if (msg.type === "group-call-roster") {
-    activeGroupCallId = msg.groupId || activeGroupCallId || "active-group-call";
-    activeGroupCallParticipants = new Set(Array.isArray(msg.participants) ? msg.participants : []);
+    activeGroupCallId = msg.callId || msg.groupId || activeGroupCallId || "active-group-call";
+    if (msg.originator) activeGroupOriginator = String(msg.originator).trim().toLowerCase();
+    if (msg.groupId) activeGroupRosterGroupId = msg.groupId;
+    activeGroupCallParticipants = new Set(
+      (Array.isArray(msg.participants) ? msg.participants : []).map(e => String(e || "").trim().toLowerCase()).filter(Boolean)
+    );
     renderGroupRosterAndHighlight();
+    return;
+  } else if (msg.type === "group-call-terminate") {
+    const senderLower = String(msg.from || "").trim().toLowerCase();
+    if (activeGroupOriginator && senderLower && senderLower !== activeGroupOriginator) {
+      addSystemMessage(`Ignored termination from non-originator ${getDisplayName(senderLower)}.`);
+      return;
+    }
+    activeGroupCallId = null;
+    activeGroupOriginator = null;
+    activeGroupCallParticipants.clear();
+    stopGroupLivenessLoop();
+    renderGroupRosterAndHighlight();
+    await terminateAllConnections(false, true);
+    addSystemMessage(`Multi-party call terminated by originator ${getDisplayName(senderLower)}.`);
     return;
   } else if (msg.type === "call-recording-state") {
     if ($("recordingFlashBanner")) $("recordingFlashBanner").classList.toggle("hidden", !msg.recording);
@@ -5408,9 +5532,16 @@ async function handleSignal(msg) {
     }
     return;
   } else if (msg.type === "conference-leave") {
-    if (msg.from) activeGroupCallParticipants.delete(String(msg.from).toLowerCase());
+    const leaver = String(msg.from || "").trim().toLowerCase();
+    if (leaver) {
+      activeGroupCallParticipants.delete(leaver);
+      peerSessions.delete(leaver);
+    }
     renderGroupRosterAndHighlight();
-    addSystemMessage(`${getDisplayName(msg.from)} left the conference call.`);
+    addSystemMessage(`${getDisplayName(leaver)} left the conference call.`);
+    if (isGroupOriginator() && activeGroupCallId) {
+      broadcastGroupRosterSync(msg.groupId || activeGroupRosterGroupId || activeGroupId);
+    }
     return;
   } else if (msg.type === "ice") {
     if (!msg.candidate || !msg.candidate.candidate) return;
@@ -7635,18 +7766,47 @@ async function connectActiveGroupMesh() {
   if (!grp || !Array.isArray(grp.members) || grp.members.length === 0) {
     return showToast("Select a group first.");
   }
-  addSystemMessage(`Connecting to group "${grp.name}" (${grp.members.length} member(s))...`);
-  for (const member of grp.members) {
-    if (!currentUser || member.toLowerCase() === currentUser.email.toLowerCase()) continue;
-    sendSignal({ type: "group-invite", to: member, from: currentUser.email, group: grp });
+  // Step 1: Ping all members and verify who is online & connected to the server
+  const { online, offline } = await pingGroupMembers(grp);
+  if (online.length === 0) {
+    addSystemMessage(`Group Connect "${grp.name}": no members are online right now.`);
+    showToast("No group members are online to connect.", 4000);
+    return;
+  }
+  const meLower = currentUser.email.toLowerCase();
+  activeGroupCallId = `grp-${grp.id}-${Date.now().toString(36)}`;
+  activeGroupOriginator = meLower;
+  activeGroupRosterGroupId = grp.id;
+  activeGroupCallParticipants = new Set([meLower]);
+  renderGroupRosterAndHighlight();
+
+  // Step 2: Send all connected members a request to join the multi-party call/connect
+  addSystemMessage(`Group Connect "${grp.name}": sending join requests to ${online.length} online member(s)...`);
+  for (const member of online) {
+    const mLower = member.toLowerCase();
+    sendSignal({ type: "group-invite", to: mLower, from: currentUser.email, group: grp });
+    sendSignal({
+      type: "group-call-roster",
+      to: mLower,
+      from: currentUser.email,
+      groupId: grp.id,
+      callId: activeGroupCallId,
+      originator: activeGroupOriginator,
+      participants: Array.from(activeGroupCallParticipants)
+    });
     sendSignal({
       type: "connect-request",
-      to: member,
+      to: mLower,
       from: currentUser.email,
       fromDeviceId: myDeviceId,
       fromDeviceLabel: myDeviceLabel,
-      groupId: grp.id
+      groupId: grp.id,
+      callId: activeGroupCallId,
+      originator: activeGroupOriginator
     });
+  }
+  if (offline.length > 0) {
+    addSystemMessage(`Group Connect "${grp.name}": offline members skipped: ${offline.map(getDisplayName).join(", ")}.`);
   }
 }
 
@@ -7699,32 +7859,44 @@ async function startActiveGroupAudioCall() {
   if (!grp || !Array.isArray(grp.members) || grp.members.length === 0) {
     return showToast("Select a group first.");
   }
+  // Step 1: Ping all members and verify who is online & connected to the server
   const { online, offline } = await pingGroupMembers(grp);
   if (online.length === 0) {
     addSystemMessage(`Group Call "${grp.name}": no members are online right now.`);
     showToast("No group members are online to start a group call.", 4000);
     return;
   }
+  const meLower = currentUser.email.toLowerCase();
   activeGroupCallId = `grp-${grp.id}-${Date.now().toString(36)}`;
-  activeGroupCallParticipants = new Set([currentUser.email.toLowerCase(), ...online.map(e => e.toLowerCase())]);
+  activeGroupOriginator = meLower;
+  activeGroupRosterGroupId = grp.id;
+  activeGroupCallParticipants = new Set([meLower]);
+  inCall = true;
+  syncCallButtonsUI();
   renderGroupRosterAndHighlight();
-  addSystemMessage(`Group Call "${grp.name}": dialing ${online.length} online member(s)...`);
+
+  // Step 2: Send all connected members a request to join the multi-party call
+  addSystemMessage(`Group Call "${grp.name}": sending join requests to ${online.length} online member(s)...`);
   const sentAt = new Date().toISOString();
   for (const member of online) {
+    const mLower = member.toLowerCase();
     sendSignal({
       type: "group-call-roster",
-      to: member,
+      to: mLower,
       from: currentUser.email,
       groupId: grp.id,
       callId: activeGroupCallId,
+      originator: activeGroupOriginator,
       participants: Array.from(activeGroupCallParticipants)
     });
     sendSignal({
       type: "call-request",
-      to: member,
+      to: mLower,
       from: currentUser.email,
       groupId: grp.id,
       groupName: grp.name,
+      callId: activeGroupCallId,
+      originator: activeGroupOriginator,
       hasActiveP2p: false,
       sentAt
     });
@@ -8175,6 +8347,11 @@ if ($("relayVideoStopBtn")) {
 // --- v2.7.80: Group Management, Group Call Roster, Recording & Leave Conference ---
 let activeGroupCallParticipants = new Set();
 let activeGroupCallId = null;
+let activeGroupOriginator = null; // emailLower of the user who originated the multi-party call/connect
+let activeGroupRosterGroupId = null;
+let groupLivenessTimer = null;
+const GROUP_LIVENESS_INTERVAL_MS = 8000;
+const pendingGroupFileApprovals = new Map(); // batchId -> { members: Set, accepted: Set, declined: Set, timer, resolve }
 let callMediaRecorder = null;
 let callRecordingChunks = [];
 let callRecordingMime = "audio/webm";
@@ -8185,14 +8362,85 @@ function getSelectedGroup() {
   return savedGroups.find(g => g.id === activeGroupId) || null;
 }
 
+function isGroupOriginator() {
+  if (!currentUser?.email || !activeGroupOriginator) return false;
+  return String(currentUser.email).trim().toLowerCase() === String(activeGroupOriginator).trim().toLowerCase();
+}
+
 function updateConferenceDisconnectGuard() {
-  const inConf = Boolean(inCall && activeGroupCallId && activeGroupCallParticipants.size > 0);
+  const inConf = Boolean(activeGroupCallId && activeGroupCallParticipants.size > 0);
+  const canKillConf = !inConf || isGroupOriginator();
   if ($("leaveConferenceBtn")) $("leaveConferenceBtn").classList.toggle("hidden", !inConf);
   if ($("disconnectBtn")) {
-    $("disconnectBtn").disabled = inConf;
-    $("disconnectBtn").title = inConf
-      ? "Disabled while in a conference call — use Leave Conference first"
+    $("disconnectBtn").disabled = !canKillConf;
+    $("disconnectBtn").title = !canKillConf
+      ? `Only the originator (${getDisplayName(activeGroupOriginator)}) can terminate the multi-party call — use Leave Conference`
       : "Terminate the entire secure connection (text, files, audio, and video)";
+  }
+}
+
+function stopGroupLivenessLoop() {
+  if (groupLivenessTimer) {
+    clearInterval(groupLivenessTimer);
+    groupLivenessTimer = null;
+  }
+}
+
+function startGroupLivenessLoop() {
+  stopGroupLivenessLoop();
+  groupLivenessTimer = setInterval(async () => {
+    if (!activeGroupCallId || activeGroupCallParticipants.size === 0) {
+      stopGroupLivenessLoop();
+      return;
+    }
+    const meLower = (currentUser?.email || "").toLowerCase();
+    const peers = Array.from(activeGroupCallParticipants).filter(e => e !== meLower);
+    if (peers.length === 0) return;
+
+    const results = await Promise.all(peers.map(async (email) => {
+      const pres = await checkPeerPresence(email);
+      const hasSession = peerSessions.has(email) && peerSessions.get(email)?.dc?.readyState === "open";
+      const isActivePeer = activePeerEmail && activePeerEmail.toLowerCase() === email && isPeerConnected(email);
+      return { email, alive: Boolean(pres.online || hasSession || isActivePeer) };
+    }));
+
+    let changed = false;
+    for (const r of results) {
+      if (!r.alive && activeGroupCallParticipants.has(r.email)) {
+        activeGroupCallParticipants.delete(r.email);
+        peerSessions.delete(r.email);
+        addSystemMessage(`Removed ${getDisplayName(r.email)} from multi-party roster (ping timeout / left).`);
+        changed = true;
+      }
+    }
+    if (changed) {
+      renderGroupRosterAndHighlight();
+      if (isGroupOriginator() && activeGroupCallId) {
+        broadcastGroupRosterSync(activeGroupRosterGroupId || activeGroupId);
+      }
+    }
+  }, GROUP_LIVENESS_INTERVAL_MS);
+}
+
+function broadcastGroupRosterSync(groupId) {
+  const grp = savedGroups.find(g => g.id === groupId) || getSelectedGroup();
+  const participants = Array.from(activeGroupCallParticipants);
+  const targets = new Set(participants);
+  if (grp && Array.isArray(grp.members)) {
+    grp.members.forEach(m => targets.add(String(m).toLowerCase()));
+  }
+  const meLower = (currentUser?.email || "").toLowerCase();
+  for (const member of targets) {
+    if (!member || member === meLower) continue;
+    sendSignal({
+      type: "group-call-roster",
+      to: member,
+      from: currentUser?.email,
+      groupId: grp?.id || groupId || null,
+      callId: activeGroupCallId,
+      originator: activeGroupOriginator,
+      participants
+    });
   }
 }
 
@@ -8212,33 +8460,47 @@ function renderGroupRosterAndHighlight() {
   }
   if (!rosterEl) return;
   rosterEl.innerHTML = "";
-  const names = Array.from(activeGroupCallParticipants);
-  if (names.length === 0 && grp) {
-    (grp.members || []).forEach((m) => {
-      if (isPeerConnected(m)) names.push(m);
-    });
+
+  const meLower = (currentUser?.email || "").toLowerCase();
+  const candidateSet = new Set(
+    Array.from(activeGroupCallParticipants).map(e => String(e || "").trim().toLowerCase()).filter(Boolean)
+  );
+  // Also include any peer with an open mesh/P2P session
+  for (const [email, info] of peerSessions.entries()) {
+    if (info && info.dc && info.dc.readyState === "open") {
+      candidateSet.add(email.toLowerCase());
+    }
   }
-  const activeNames = names.filter((email) => {
-    const em = String(email || "").trim().toLowerCase();
-    if (!em) return false;
-    if (currentUser && em === currentUser.email.toLowerCase()) return inCall;
-    if (isPeerConnected(em)) return true;
+  if (activePeerEmail && isPeerConnected(activePeerEmail)) {
+    candidateSet.add(activePeerEmail.toLowerCase());
+  }
+
+  const activeNames = Array.from(candidateSet).filter((em) => {
+    if (em === meLower) return Boolean(inCall || activeGroupCallId);
+    const hasSession = peerSessions.has(em) && peerSessions.get(em)?.dc?.readyState === "open";
+    const isActivePeer = activePeerEmail && activePeerEmail.toLowerCase() === em && isPeerConnected(em);
     const pres = onlineContacts.get(em);
     const isOnline = Boolean(pres && pres.online && (Date.now() - pres.ts) < PRESENCE_STALE_MS);
-    return Boolean(inCall && activeGroupCallId && isOnline);
+    return Boolean(hasSession || isActivePeer || (activeGroupCallId && isOnline));
   });
+
   activeGroupCallParticipants = new Set(activeNames);
-  if (!inCall && activeNames.length === 0) {
+  if (!inCall && activeNames.length <= 1) {
     activeGroupCallId = null;
+    activeGroupOriginator = null;
+    stopGroupLivenessLoop();
   }
+
   activeNames.forEach((email) => {
     const pill = document.createElement("span");
     pill.className = "peer-flash-pill";
-    pill.textContent = `● ${getDisplayName(email)}`;
+    const isOrig = activeGroupOriginator && email === activeGroupOriginator.toLowerCase();
+    pill.textContent = `● ${getDisplayName(email)}${isOrig ? " (Host)" : ""}`;
     rosterEl.appendChild(pill);
   });
-  if (grp && (grp.members || []).length > 0 && names.length >= (grp.members || []).length) {
-    addSystemMessage(`All users are connected to group "${grp.name}".`);
+
+  if (activeGroupCallId && activeNames.length > 0) {
+    startGroupLivenessLoop();
   }
   updateConferenceDisconnectGuard();
 }
@@ -8362,11 +8624,36 @@ if ($("saveShareCallRecordingBtn")) {
 
 if ($("leaveConferenceBtn")) {
   $("leaveConferenceBtn").addEventListener("click", async () => {
-    await broadcastGroupControl({ kind: "conference-leave", deviceId: myDeviceId });
-    activeGroupCallId = null;
-    activeGroupCallParticipants.clear();
-    await endActiveCallMedia(false);
-    renderGroupRosterAndHighlight();
-    showToast("You left the conference call.");
+    const meLower = (currentUser?.email || "").toLowerCase();
+    const targets = new Set(Array.from(activeGroupCallParticipants));
+    const grp = getSelectedGroup();
+    if (grp && Array.isArray(grp.members)) grp.members.forEach(m => targets.add(String(m).toLowerCase()));
+    for (const member of targets) {
+      if (!member || member === meLower) continue;
+      sendSignal({ type: "conference-leave", to: member, from: currentUser?.email, deviceId: myDeviceId, groupId: grp?.id || activeGroupRosterGroupId });
+    }
+    if (isGroupOriginator()) {
+      // Originator terminating the multi-party call notifies all participants
+      for (const member of targets) {
+        if (!member || member === meLower) continue;
+        sendSignal({ type: "group-call-terminate", to: member, from: currentUser?.email, callId: activeGroupCallId, groupId: grp?.id || activeGroupRosterGroupId });
+      }
+      stopGroupLivenessLoop();
+      activeGroupCallId = null;
+      activeGroupOriginator = null;
+      activeGroupCallParticipants.clear();
+      await terminateAllConnections(false, true);
+      renderGroupRosterAndHighlight();
+      showToast("Multi-party call terminated.");
+    } else {
+      // Non-originator leaves only themselves; conference stays alive for others
+      stopGroupLivenessLoop();
+      activeGroupCallId = null;
+      activeGroupOriginator = null;
+      activeGroupCallParticipants.clear();
+      await endActiveCallMedia(false);
+      renderGroupRosterAndHighlight();
+      showToast("You left the conference call.");
+    }
   });
 }
