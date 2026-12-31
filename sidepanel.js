@@ -3078,14 +3078,7 @@ function clearPendingTransfers(reason = "connection-closed") {
   activeOutgoingSending = false;
 }
 
-// Attach button & file input listeners
-$("attachFileBtn").addEventListener("click", () => {
-  if (!isPeerConnected(activePeerEmail)) {
-    return showToast("Connect to a peer first to send encrypted files.");
-  }
-  $("fileInput").value = "";
-  $("fileInput").click();
-});
+// Attach menu popover handles #attachFileBtn clicks
 
 $("fileInput").addEventListener("change", (e) => {
   handleSelectedFilesToSend(e.target.files);
@@ -3964,6 +3957,53 @@ function setupDataChannel(dc, modeLabel = "Chat") {
           markLocalEditSynced(data.id, data.editedAt || null);
         } else if (data.kind === "recall") {
           applyMessageRecall(data.id);
+        } else if (data.kind === "snippet") {
+          renderSnippetCard({
+            id: data.id,
+            snippetKind: data.snippetKind || "audio",
+            sender: data.sender || activePeerEmail,
+            mime: data.mime,
+            b64: data.b64,
+            isMe: false
+          });
+        } else if (data.kind === "snippet-chunk") {
+          if (!window.__scIncomingSnippets) window.__scIncomingSnippets = new Map();
+          const map = window.__scIncomingSnippets;
+          let rec = map.get(data.id);
+          if (!rec) {
+            rec = {
+              id: data.id,
+              snippetKind: data.snippetKind || "audio",
+              sender: data.sender || activePeerEmail,
+              mime: data.mime,
+              total: Number(data.total) || 1,
+              parts: new Array(Number(data.total) || 1),
+              received: 0
+            };
+            map.set(data.id, rec);
+          }
+          if (typeof data.idx === "number" && rec.parts[data.idx] === undefined) {
+            rec.parts[data.idx] = data.data || "";
+            rec.received++;
+          }
+          if (rec.received >= rec.total) {
+            map.delete(data.id);
+            renderSnippetCard({
+              id: rec.id,
+              snippetKind: rec.snippetKind,
+              sender: rec.sender,
+              mime: rec.mime,
+              b64: rec.parts.join(""),
+              isMe: false
+            });
+          }
+        } else if (data.kind === "passcode-msg") {
+          renderSealedEnvelopeCard({
+            id: data.id,
+            sender: data.sender || activePeerEmail,
+            passHash: data.passHash,
+            payload: { kind: "chat", text: data.text }
+          });
         } else if (data.kind === "file-offer") {
           await handleIncomingFileOffer(data);
         } else if (data.kind === "file-accept") {
@@ -6181,7 +6221,8 @@ async function handleIncomingRelayResponse(msg) {
         size: item.attachment.size,
         type: item.attachment.type,
         dataB64: item.attachment.dataB64
-      } : null
+      } : null,
+      passHash: item.passHash || null
     }));
     const ct = new Uint8Array(
       await crypto.subtle.encrypt(
@@ -6238,22 +6279,44 @@ async function handleIncomingRelayPayload(msg) {
       });
       await Vault.setLocal("relayInbox", inbox.slice(0, 200));
     } catch {}
-    renderRelayCard({
-      relayId: meta.relayId,
-      kind: body.kind || meta.relayKind,
-      from: meta.from,
-      fromName: meta.fromName,
-      to: currentUser.email,
-      createdAt: meta.createdAt,
-      text: body.text,
-      audioB64: body.audioB64,
-      audioMime: body.audioMime,
-      durationSec: body.durationSec,
-      attachment: body.attachment || null,
-      isMe: false,
-      statusText: "Received & Archived ✓",
-      statusClass: "delivered"
-    });
+    if (body.passHash) {
+      renderSealedEnvelopeCard({
+        id: meta.relayId,
+        sender: meta.fromName || meta.from,
+        passHash: body.passHash,
+        payload: {
+          kind: "relay",
+          relayId: meta.relayId,
+          relayKind: body.kind || meta.relayKind,
+          from: meta.from,
+          fromName: meta.fromName,
+          to: currentUser.email,
+          createdAt: meta.createdAt,
+          text: body.text,
+          audioB64: body.audioB64,
+          audioMime: body.audioMime,
+          durationSec: body.durationSec,
+          attachment: body.attachment || null
+        }
+      });
+    } else {
+      renderRelayCard({
+        relayId: meta.relayId,
+        kind: body.kind || meta.relayKind,
+        from: meta.from,
+        fromName: meta.fromName,
+        to: currentUser.email,
+        createdAt: meta.createdAt,
+        text: body.text,
+        audioB64: body.audioB64,
+        audioMime: body.audioMime,
+        durationSec: body.durationSec,
+        attachment: body.attachment || null,
+        isMe: false,
+        statusText: "Received & Archived ✓",
+        statusClass: "delivered"
+      });
+    }
 
     // Automatically archive into the user's encrypted Google Drive Session Vault
     const now = new Date();
@@ -6469,6 +6532,8 @@ $("queueRelaySendBtn").addEventListener("click", async () => {
   }
   const relayId = generateRelayId();
   const createdAt = new Date().toISOString();
+  const rawPasscode = ($("relayPasscodeInput")?.value || "").trim();
+  const passHash = rawPasscode ? await sha256Text(rawPasscode) : null;
   const item = {
     relayId,
     to: relayComposerTargetEmail,
@@ -6481,6 +6546,7 @@ $("queueRelaySendBtn").addEventListener("click", async () => {
     durationSec: hasAudio ? (relayRecordedDurationSec || 1) : 0,
     attachment: hasFile ? { ...relayAttachedFile } : null,
     createdAt,
+    passHash,
     offerInFlight: false
   };
   pendingRelayMessages.push(item);
@@ -7467,36 +7533,200 @@ if ($("attachFilesOptBtn")) {
   });
 }
 
-async function recordAndSendSnippet(kind) {
+let activeSnippetKind = "audio";
+let activeSnippetRecorder = null;
+let activeSnippetChunks = [];
+let activeSnippetBlob = null;
+let activeSnippetMime = "audio/webm";
+let activeSnippetTimerId = null;
+let activeSnippetStartTs = 0;
+
+function renderSealedEnvelopeCard({ id, sender, passHash, payload }) {
+  const wrap = document.createElement("div");
+  wrap.className = "msg-wrap peer";
+  const card = document.createElement("div");
+  card.className = "relay-card";
+
+  const hdr = document.createElement("div");
+  hdr.className = "relay-card-header";
+  hdr.textContent = `✉️ SEALED ENVELOPE • ${getDisplayName(sender)}`;
+  card.appendChild(hdr);
+
+  const info = document.createElement("div");
+  info.className = "relay-meta";
+  info.textContent = "Passcode required to open envelope (3 attempts max, then revoked).";
+  card.appendChild(info);
+
+  const btn = document.createElement("button");
+  btn.className = "success icon-btn";
+  btn.textContent = "Enter Passcode to Open";
+  btn.onclick = async () => {
+    if (revokedPasscodeIds.has(id)) {
+      info.textContent = "Envelope revoked after 3 failed passcode attempts.";
+      btn.disabled = true;
+      return;
+    }
+    const tries = passcodeAttempts.get(id) || 0;
+    const guess = prompt(`Enter one-time passcode (${3 - tries} attempt(s) left):`);
+    if (guess === null) return;
+    const h = await sha256Text(guess);
+    if (h !== passHash) {
+      const nextTries = tries + 1;
+      passcodeAttempts.set(id, nextTries);
+      if (nextTries >= 3) {
+        revokedPasscodeIds.add(id);
+        info.textContent = "Envelope revoked after 3 failed passcode attempts.";
+        btn.disabled = true;
+        showToast("Passcode failed 3 times — envelope revoked.");
+      } else {
+        info.textContent = `Incorrect passcode (${3 - nextTries} attempt(s) left).`;
+        showToast(`Incorrect passcode (${3 - nextTries} attempt(s) left).`);
+      }
+      return;
+    }
+    passcodeAttempts.delete(id);
+    card.innerHTML = "";
+    card.appendChild(hdr);
+    if (payload.kind === "relay") {
+      if (payload.text) {
+        const body = document.createElement("div");
+        body.className = "relay-body-text";
+        body.textContent = payload.text;
+        card.appendChild(body);
+      }
+      if (payload.audioB64) {
+        const aud = document.createElement("audio");
+        aud.className = "relay-audio-player";
+        aud.controls = true;
+        aud.src = `data:${payload.audioMime || "audio/webm"};base64,${payload.audioB64}`;
+        card.appendChild(aud);
+      }
+      if (payload.attachment && payload.attachment.dataB64) {
+        const saveBtn = document.createElement("button");
+        saveBtn.className = "success icon-btn";
+        saveBtn.textContent = `Save As: ${payload.attachment.name}`;
+        saveBtn.onclick = async () => {
+          const bytes = fromB64(payload.attachment.dataB64);
+          const blob = new Blob([bytes], { type: payload.attachment.type || "application/octet-stream" });
+          if (chrome.downloads && typeof chrome.downloads.download === "function") {
+            await saveBlobWithChromeDownloads(blob, sanitizeFileName(payload.attachment.name)).catch(() => {});
+          }
+        };
+        card.appendChild(saveBtn);
+      }
+    } else {
+      const body = document.createElement("div");
+      body.className = "relay-body-text";
+      body.textContent = payload.text || "";
+      card.appendChild(body);
+    }
+  };
+  card.appendChild(btn);
+  wrap.appendChild(card);
+  $("chatLog").appendChild(wrap);
+  $("chatLog").scrollTop = $("chatLog").scrollHeight;
+}
+
+function openSnippetRecorderModal(kind) {
   if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) {
     return showToast("Connect to a peer first.");
   }
-  const isVideo = kind === "video";
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: isVideo });
-    const mime = isVideo
-      ? (MediaRecorder.isTypeSupported("video/webm;codecs=vp8,opus") ? "video/webm;codecs=vp8,opus" : "video/webm")
-      : (MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "audio/webm");
-    const rec = new MediaRecorder(stream, { mimeType: mime });
-    const chunks = [];
-    rec.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
-    rec.onstop = async () => {
-      stream.getTracks().forEach(t => t.stop());
-      const blob = new Blob(chunks, { type: mime });
-      const b64 = toB64(new Uint8Array(await blob.arrayBuffer()));
-      const id = crypto.randomUUID();
-      const payload = { kind: "snippet", snippetKind: kind, id, sender: currentUser.email, mime, b64 };
-      const enc = await CryptoLayer.encryptText(JSON.stringify(payload));
-      if (dataChannel && dataChannel.readyState === "open") dataChannel.send(enc);
-      renderSnippetCard({ id, snippetKind: kind, sender: currentUser.email, mime, b64, isMe: true });
-      showToast(`Sent encrypted ${kind} snippet (no accept required).`);
-    };
-    rec.start();
-    showToast(`Recording ${kind} snippet for 5s...`, 5000);
-    setTimeout(() => { if (rec.state !== "inactive") rec.stop(); }, 5000);
-  } catch (err) {
-    showToast(`Snippet recording failed: ${err.message}`);
+  activeSnippetKind = kind;
+  activeSnippetBlob = null;
+  if ($("snippetModalTitle")) $("snippetModalTitle").textContent = kind === "video" ? "Record Video Snippet" : "Record Audio Snippet";
+  if ($("snippetTimer")) $("snippetTimer").textContent = "00:00";
+  if ($("snippetRecStartBtn")) $("snippetRecStartBtn").classList.remove("hidden");
+  if ($("snippetRecStopBtn")) $("snippetRecStopBtn").classList.add("hidden");
+  if ($("snippetVideoPreview")) { $("snippetVideoPreview").classList.add("hidden"); $("snippetVideoPreview").src = ""; }
+  if ($("snippetAudioPreview")) { $("snippetAudioPreview").classList.add("hidden"); $("snippetAudioPreview").src = ""; }
+  if ($("snippetSendBtn")) $("snippetSendBtn").disabled = true;
+  $("snippetRecorderModal")?.classList.remove("hidden");
+}
+
+function stopSnippetRecorder() {
+  if (activeSnippetTimerId) { clearInterval(activeSnippetTimerId); activeSnippetTimerId = null; }
+  if (activeSnippetRecorder && activeSnippetRecorder.state !== "inactive") {
+    try { activeSnippetRecorder.stop(); } catch {}
   }
+  if ($("snippetRecStartBtn")) $("snippetRecStartBtn").classList.remove("hidden");
+  if ($("snippetRecStopBtn")) $("snippetRecStopBtn").classList.add("hidden");
+}
+
+if ($("snippetRecStartBtn")) {
+  $("snippetRecStartBtn").addEventListener("click", async () => {
+    try {
+      const isVideo = activeSnippetKind === "video";
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: isVideo });
+      activeSnippetMime = isVideo
+        ? (MediaRecorder.isTypeSupported("video/webm;codecs=vp8,opus") ? "video/webm;codecs=vp8,opus" : "video/webm")
+        : (MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "audio/webm");
+      activeSnippetChunks = [];
+      activeSnippetBlob = null;
+      const rec = new MediaRecorder(stream, { mimeType: activeSnippetMime });
+      activeSnippetRecorder = rec;
+      rec.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) activeSnippetChunks.push(ev.data); };
+      rec.onstop = () => {
+        stream.getTracks().forEach(t => t.stop());
+        const blob = new Blob(activeSnippetChunks, { type: activeSnippetMime });
+        activeSnippetBlob = blob;
+        const url = URL.createObjectURL(blob);
+        if (isVideo && $("snippetVideoPreview")) {
+          $("snippetVideoPreview").src = url;
+          $("snippetVideoPreview").classList.remove("hidden");
+        } else if ($("snippetAudioPreview")) {
+          $("snippetAudioPreview").src = url;
+          $("snippetAudioPreview").classList.remove("hidden");
+        }
+        if ($("snippetSendBtn")) $("snippetSendBtn").disabled = false;
+      };
+      activeSnippetStartTs = Date.now();
+      if ($("snippetTimer")) $("snippetTimer").textContent = "00:00";
+      $("snippetRecStartBtn").classList.add("hidden");
+      $("snippetRecStopBtn")?.classList.remove("hidden");
+      rec.start();
+      activeSnippetTimerId = setInterval(() => {
+        const sec = Math.floor((Date.now() - activeSnippetStartTs) / 1000);
+        if ($("snippetTimer")) $("snippetTimer").textContent = formatDuration(sec);
+      }, 250);
+    } catch (err) {
+      showToast("Recording failed: " + err.message);
+    }
+  });
+}
+
+if ($("snippetRecStopBtn")) $("snippetRecStopBtn").addEventListener("click", stopSnippetRecorder);
+if ($("snippetCancelBtn")) {
+  $("snippetCancelBtn").addEventListener("click", () => {
+    stopSnippetRecorder();
+    $("snippetRecorderModal")?.classList.add("hidden");
+  });
+}
+if ($("snippetSendBtn")) {
+  $("snippetSendBtn").addEventListener("click", async () => {
+    if (!activeSnippetBlob || !dataChannel || dataChannel.readyState !== "open") return;
+    const b64 = toB64(new Uint8Array(await activeSnippetBlob.arrayBuffer()));
+    const id = crypto.randomUUID();
+    const SNIPPET_CHUNK_LEN = 32768;
+    const total = Math.max(1, Math.ceil(b64.length / SNIPPET_CHUNK_LEN));
+    for (let idx = 0; idx < total; idx++) {
+      if (!dataChannel || dataChannel.readyState !== "open") break;
+      await waitForBufferDrain(dataChannel);
+      const enc = await CryptoLayer.encryptText(JSON.stringify({
+        kind: "snippet-chunk",
+        id,
+        snippetKind: activeSnippetKind,
+        sender: currentUser.email,
+        mime: activeSnippetMime,
+        idx,
+        total,
+        data: b64.slice(idx * SNIPPET_CHUNK_LEN, (idx + 1) * SNIPPET_CHUNK_LEN)
+      }));
+      dataChannel.send(enc);
+    }
+    renderSnippetCard({ id, snippetKind: activeSnippetKind, sender: currentUser.email, mime: activeSnippetMime, b64, isMe: true });
+    $("snippetRecorderModal")?.classList.add("hidden");
+    showToast(`Sent encrypted ${activeSnippetKind} snippet.`);
+  });
 }
 
 function renderSnippetCard({ id, snippetKind, sender, mime, b64, isMe }) {
@@ -7531,13 +7761,13 @@ function renderSnippetCard({ id, snippetKind, sender, mime, b64, isMe }) {
 if ($("attachAudioSnippetBtn")) {
   $("attachAudioSnippetBtn").addEventListener("click", () => {
     $("attachMenuPopover").classList.add("hidden");
-    recordAndSendSnippet("audio");
+    openSnippetRecorderModal("audio");
   });
 }
 if ($("attachVideoSnippetBtn")) {
   $("attachVideoSnippetBtn").addEventListener("click", () => {
     $("attachMenuPopover").classList.add("hidden");
-    recordAndSendSnippet("video");
+    openSnippetRecorderModal("video");
   });
 }
 if ($("attachPasscodeMsgBtn")) {
@@ -7556,8 +7786,8 @@ if ($("attachPasscodeMsgBtn")) {
       kind: "passcode-msg", id, sender: currentUser.email, text: secretText, passHash, attemptsLeft: 3
     }));
     dataChannel.send(enc);
-    addChatMessage({ id, sender: currentUser.email, text: "[Passcode-protected message sent]", isMe: true, status: "sent" });
-    showToast("Sent passcode-protected message (3 tries max).");
+    addChatMessage({ id, sender: currentUser.email, text: "[Passcode-protected envelope sent]", isMe: true, status: "sent" });
+    showToast("Sent passcode-protected envelope (3 tries max).");
   });
 }
 

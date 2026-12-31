@@ -1571,7 +1571,7 @@
     <div class="menu-toggle-bar">
       <div class="brand-title">
         <span>Secure Comm</span>
-        <span class="ver-pill" id="topVersion">v2.7.66</span>
+        <span class="ver-pill" id="topVersion">v2.7.68</span>
       </div>
       <div id="borderAccountInfo" class="border-account hidden" title="Signed-in account">
         <span id="connDot" class="dot"></span>
@@ -1844,7 +1844,7 @@
     <div class="modal-card" style="text-align: center;">
       <h3>About</h3>
       <p style="font-size: 14px; color: var(--text); font-weight: 600;">Secure Comm<br>Created and Maintained by LiquidSky LLC</p>
-      <p id="aboutVersionText">Version 2.7.66</p>
+      <p id="aboutVersionText">Version 2.7.68</p>
       <button id="closeAboutModalBtn" class="secondary">Close</button>
     </div>
   </div>
@@ -2074,6 +2074,25 @@
       </div>
       <div class="row" style="justify-content:flex-end;">
         <button id="cancelFileTierBtn" class="secondary icon-btn" type="button">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Snippet Recorder Modal (Audio/Video Preview Before Send) -->
+  <div id="snippetRecorderModal" class="modal-overlay hidden">
+    <div class="modal-card">
+      <h3 id="snippetModalTitle">Record Snippet</h3>
+      <p id="snippetModalHint">Record as long as you need, then preview before sending.</p>
+      <div id="snippetTimer" class="relay-rec-timer" style="text-align:center;">00:00</div>
+      <div class="row" style="justify-content:center; gap:8px;">
+        <button id="snippetRecStartBtn" class="danger icon-btn" type="button">&#9679; Record</button>
+        <button id="snippetRecStopBtn" class="secondary icon-btn hidden" type="button">&#9632; Stop</button>
+      </div>
+      <video id="snippetVideoPreview" class="relay-audio-player hidden" style="height:150px;" controls playsinline></video>
+      <audio id="snippetAudioPreview" class="relay-audio-player hidden" controls></audio>
+      <div class="row" style="justify-content:flex-end; gap:6px;">
+        <button id="snippetCancelBtn" class="secondary icon-btn" type="button">Cancel</button>
+        <button id="snippetSendBtn" class="success icon-btn" type="button" disabled>Send Snippet</button>
       </div>
     </div>
   </div>
