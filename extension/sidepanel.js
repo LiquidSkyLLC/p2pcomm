@@ -2287,10 +2287,19 @@ async function performSelectedFilesSend(fileList, securityTier = "secure") {
     ui.statusEl.textContent = isArchived
       ? "Compressed & signed — waiting for peer approval..."
       : "Waiting for peer to accept...";
+    const senderAttest = await CryptoLayer.createCipherAttestation(batchId, chosenCipher);
+    const outBatch = outgoingBatches.get(batchId);
+    if (outBatch) {
+      outBatch.cipher = chosenCipher;
+      outBatch.cipherVerified = false;
+      outBatch.attestation = senderAttest;
+    }
     await sendEncryptedControl({
       kind: "file-offer",
       batchId,
       sender: currentUser.email,
+      cipher: chosenCipher,
+      cipherAttest: senderAttest,
       files: activeOfferFiles,
       originalFiles: isArchived ? offerFiles : undefined,
       archived: isArchived,
@@ -2726,9 +2735,24 @@ async function handleIncomingFileOffer(msg) {
     addSystemMessage(`Receiving ${safeFiles.length} file(s): ${rNames} | Cipher: ${rCipher} | Route: ${rRoute}`);
     ui.statusEl.textContent = "Accepted — waiting for encrypted chunks...";
     try {
+      const offeredCipher = msg.cipher || CryptoLayer.getFileCipher();
+      const senderSigOk = msg.cipherAttest
+        ? await CryptoLayer.verifyCipherAttestation(batchId, offeredCipher, msg.cipherAttest.sigB64)
+        : false;
+      await CryptoLayer.setFileCipher(offeredCipher);
+      syncCipherSelectUI(offeredCipher);
+      const rxBatch = incomingBatches.get(batchId);
+      if (rxBatch) {
+        rxBatch.offeredCipher = offeredCipher;
+        rxBatch.activeCipher = offeredCipher;
+      }
+      const rxAttest = await CryptoLayer.createCipherAttestation(batchId, offeredCipher);
       await sendEncryptedControl({
         kind: "file-accept",
         batchId,
+        cipher: offeredCipher,
+        senderSigOk,
+        cipherAttest: rxAttest,
         acceptedFileIds: safeFiles.map(f => f.fileId)
       });
     } catch (err) {
@@ -2902,7 +2926,7 @@ async function handleIncomingBinaryFrame(arrayBuffer) {
   const pct = batch.totalSize > 0 ? Math.min(100, Math.round((batch.totalReceived / batch.totalSize) * 100)) : 100;
   batch.ui.fill.style.width = `${pct}%`;
   const hdrByte = new Uint8Array(arrayBuffer instanceof ArrayBuffer ? arrayBuffer : arrayBuffer.buffer, 0, 1)[0];
-  batch.activeCipher = hdrByte === 0x02 ? "AES-CTR-256" : hdrByte === 0x03 ? "AES-GCM-128" : "AES-GCM-256";
+  batch.activeCipher = batch.verifiedCipher || (CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : (hdrByte === 0x02 ? "AES-CTR-256" : hdrByte === 0x03 ? "AES-GCM-128" : "AES-GCM-256"));
   if (!batch.recvStartTs) { batch.recvStartTs = Date.now(); batch.lastSampleTs = batch.recvStartTs; batch.lastSampleBytes = 0; }
   if (!batch.routeLabel || batch.routeLabel === "Detecting...") {
     detectConnectionRoute(pc).then(r => { batch.routeLabel = r; }).catch(() => {});
@@ -4052,11 +4076,67 @@ function setupDataChannel(dc, modeLabel = "Chat") {
         } else if (data.kind === "file-offer") {
           await handleIncomingFileOffer(data);
         } else if (data.kind === "file-accept") {
-          // IMPORTANT: do NOT await outgoing transfer inside dcMessageQueue,
-          // otherwise heartbeats, chat, and file-cancel would stall until transfer finishes!
-          sendAcceptedOutgoingBatch(data.batchId).catch((err) => {
-            ErrorLogger.capture("FILE", "Outgoing batch rejected", err);
-          });
+          const outB = outgoingBatches.get(data.batchId);
+          const expectedCipher = outB?.cipher || CryptoLayer.getFileCipher();
+          const rxCipher = data.cipher || "";
+          const rxSigOk = data.cipherAttest
+            ? await CryptoLayer.verifyCipherAttestation(data.batchId, rxCipher, data.cipherAttest.sigB64)
+            : false;
+          if (outB && rxCipher === expectedCipher && rxSigOk) {
+            outB.cipherVerified = true;
+            await CryptoLayer.setFileCipher(expectedCipher);
+            syncCipherSelectUI(expectedCipher);
+            const finalAttest = await CryptoLayer.createCipherAttestation(data.batchId, expectedCipher);
+            await sendEncryptedControl({
+              kind: "file-cipher-verified",
+              batchId: data.batchId,
+              cipher: expectedCipher,
+              cipherAttest: finalAttest
+            }).catch(() => {});
+            addSystemMessage("send/receive cipher verified");
+            sendAcceptedOutgoingBatch(data.batchId).catch((err) => {
+              ErrorLogger.capture("FILE", "Outgoing batch rejected", err);
+            });
+          } else {
+            if (outB) {
+              outB.cancelled = true;
+              outB.ui.actionsEl.innerHTML = "";
+              outB.ui.statusEl.textContent = `Blocked: cipher mismatch or invalid signature (sender=${expectedCipher}, receiver=${rxCipher || "none"})`;
+              outgoingBatches.delete(data.batchId);
+            }
+            await sendEncryptedControl({
+              kind: "file-cipher-mismatch",
+              batchId: data.batchId,
+              senderCipher: expectedCipher,
+              receiverCipher: rxCipher
+            }).catch(() => {});
+            addSystemMessage(`Transfer blocked: cipher mismatch (sender=${expectedCipher}, receiver=${rxCipher || "none"}).`);
+          }
+        } else if (data.kind === "file-cipher-verified") {
+          const inB = incomingBatches.get(data.batchId);
+          const sigOk = data.cipherAttest
+            ? await CryptoLayer.verifyCipherAttestation(data.batchId, data.cipher, data.cipherAttest.sigB64)
+            : false;
+          if (inB && data.cipher === inB.offeredCipher && sigOk) {
+            inB.verifiedCipher = data.cipher;
+            inB.activeCipher = data.cipher;
+            await CryptoLayer.setFileCipher(data.cipher);
+            syncCipherSelectUI(data.cipher);
+            inB.ui.statusEl.textContent = "send/receive cipher verified — receiving...";
+            addSystemMessage("send/receive cipher verified");
+          } else if (inB) {
+            inB.ui.actionsEl.innerHTML = "";
+            inB.ui.statusEl.textContent = "Blocked: cipher verification failed";
+            incomingBatches.delete(data.batchId);
+          }
+        } else if (data.kind === "file-cipher-mismatch") {
+          const inB = incomingBatches.get(data.batchId);
+          if (inB) {
+            inB.ui.actionsEl.innerHTML = "";
+            inB.ui.statusEl.textContent = `Blocked: cipher mismatch (${data.senderCipher} vs ${data.receiverCipher})`;
+            incomingBatches.delete(data.batchId);
+          }
+          addSystemMessage(`Transfer blocked: cipher mismatch (${data.senderCipher} vs ${data.receiverCipher}).`);
         } else if (data.kind === "file-decline") {
           const b = outgoingBatches.get(data.batchId);
           if (b) {
