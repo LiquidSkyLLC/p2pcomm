@@ -60,6 +60,8 @@ let relayRecStartTs = 0;
 let relayRecordedAudioB64 = null;
 let relayRecordedAudioMime = "audio/webm";
 let relayRecordedDurationSec = 0;
+let relayAttachedFile = null; // { name, size, type, dataB64 }
+const pendingRelayFileTransfers = new Map(); // relayId -> { to, from, file, meta }
 const DND_DURATION_MS = 60 * 60 * 1000; // 60 minutes
 let dndUntil = 0;
 let dndAutoDisableTimer = null;
@@ -5933,17 +5935,60 @@ function renderRelayCard({ relayId, kind, from, fromName, to, createdAt, text, a
 
   card.append(header, meta);
 
-  if (kind === "voice" && audioB64) {
+  if (text) {
+    const body = document.createElement("div");
+    body.className = "relay-body-text";
+    body.textContent = text;
+    card.appendChild(body);
+  }
+  if (audioB64) {
     const audio = document.createElement("audio");
     audio.className = "relay-audio-player";
     audio.controls = true;
     audio.src = `data:${audioMime || "audio/webm"};base64,${audioB64}`;
     card.appendChild(audio);
-  } else if (kind === "text" && text) {
-    const body = document.createElement("div");
-    body.className = "relay-body-text";
-    body.textContent = text;
-    card.appendChild(body);
+  }
+  const att = arguments[0]?.attachment;
+  if (att && att.name) {
+    const fbox = document.createElement("div");
+    fbox.className = "relay-file-box";
+    const flbl = document.createElement("div");
+    flbl.textContent = `📎 Attachment: ${att.name} (${formatBytes(att.size || 0)})`;
+    fbox.appendChild(flbl);
+    if (!isMe && att.dataB64) {
+      const actRow = document.createElement("div");
+      actRow.className = "relay-actions-row";
+      const accBtn = document.createElement("button");
+      accBtn.className = "success icon-btn";
+      accBtn.textContent = "Accept File";
+      accBtn.onclick = async () => {
+        accBtn.disabled = true;
+        const bytes = fromB64(att.dataB64);
+        const blob = new Blob([bytes], { type: att.type || "application/octet-stream" });
+        if (chrome.downloads && typeof chrome.downloads.download === "function") {
+          await saveBlobWithChromeDownloads(blob, sanitizeFileName(att.name)).catch(() => {});
+        }
+        updateRelayCardStatus(relayId, `File "${att.name}" accepted & saved ✓`, "delivered");
+      };
+      const denBtn = document.createElement("button");
+      denBtn.className = "danger icon-btn";
+      denBtn.textContent = "Deny File";
+      denBtn.onclick = () => {
+        updateRelayCardStatus(relayId, `File "${att.name}" declined`, "denied");
+      };
+      const askBtn = document.createElement("button");
+      askBtn.className = "secondary icon-btn";
+      askBtn.textContent = "Relay Back Inquiry";
+      askBtn.onclick = () => {
+        openRelayComposerModal(from);
+        if ($("relayTextInput")) {
+          $("relayTextInput").value = `Regarding [${relayId}] (${att.name}): please send me details about this file before I accept the download.`;
+        }
+      };
+      actRow.append(accBtn, denBtn, askBtn);
+      fbox.appendChild(actRow);
+    }
+    card.appendChild(fbox);
   }
 
   const statusEl = document.createElement("div");
@@ -6130,7 +6175,13 @@ async function handleIncomingRelayResponse(msg) {
       text: item.text || "",
       audioB64: item.audioB64 || null,
       audioMime: item.audioMime || "audio/webm",
-      durationSec: item.durationSec || 0
+      durationSec: item.durationSec || 0,
+      attachment: item.attachment ? {
+        name: item.attachment.name,
+        size: item.attachment.size,
+        type: item.attachment.type,
+        dataB64: item.attachment.dataB64
+      } : null
     }));
     const ct = new Uint8Array(
       await crypto.subtle.encrypt(
@@ -6182,6 +6233,7 @@ async function handleIncomingRelayPayload(msg) {
         audioB64: body.audioB64 || null,
         audioMime: body.audioMime || "audio/webm",
         durationSec: body.durationSec || 0,
+        attachment: body.attachment || null,
         read: false
       });
       await Vault.setLocal("relayInbox", inbox.slice(0, 200));
@@ -6197,6 +6249,7 @@ async function handleIncomingRelayPayload(msg) {
       audioB64: body.audioB64,
       audioMime: body.audioMime,
       durationSec: body.durationSec,
+      attachment: body.attachment || null,
       isMe: false,
       statusText: "Received & Archived ✓",
       statusClass: "delivered"
@@ -6277,22 +6330,52 @@ function setRelayComposerTab(mode) {
   if (mode === "text") {
     $("relayTabTextBtn").classList.add("active");
     $("relayTabVoiceBtn").classList.remove("active");
-    $("relayTextPane").classList.remove("hidden");
-    $("relayVoicePane").classList.add("hidden");
-    stopRelayVoiceRecording();
   } else {
     $("relayTabVoiceBtn").classList.add("active");
     $("relayTabTextBtn").classList.remove("active");
-    $("relayVoicePane").classList.remove("hidden");
-    $("relayTextPane").classList.add("hidden");
   }
+  $("relayTextPane").classList.remove("hidden");
+  $("relayVoicePane").classList.remove("hidden");
   $("relayComposerError").classList.add("hidden");
+}
+
+if ($("relayAttachBtn") && $("relayFileInput")) {
+  $("relayAttachBtn").addEventListener("click", () => {
+    $("relayFileInput").value = "";
+    $("relayFileInput").click();
+  });
+  $("relayFileInput").addEventListener("change", async (e) => {
+    const f = e.target.files && e.target.files[0];
+    if (!f) {
+      relayAttachedFile = null;
+      if ($("relayAttachmentLabel")) $("relayAttachmentLabel").textContent = "No file attached";
+      return;
+    }
+    if (f.size > 25 * 1024 * 1024) {
+      relayAttachedFile = null;
+      if ($("relayAttachmentLabel")) $("relayAttachmentLabel").textContent = "File too large (>25 MB for Relay queue)";
+      return;
+    }
+    const buf = new Uint8Array(await f.arrayBuffer());
+    relayAttachedFile = {
+      name: sanitizeFileName(f.name),
+      size: f.size,
+      type: f.type || "application/octet-stream",
+      dataB64: toB64(buf)
+    };
+    if ($("relayAttachmentLabel")) {
+      $("relayAttachmentLabel").textContent = `${relayAttachedFile.name} (${formatBytes(relayAttachedFile.size)})`;
+    }
+  });
 }
 
 function openRelayComposerModal(peerEmail, opts = {}) {
   relayComposerTargetEmail = peerEmail;
   relayRecordedAudioB64 = null;
   relayRecordedDurationSec = 0;
+  relayAttachedFile = null;
+  if ($("relayFileInput")) $("relayFileInput").value = "";
+  if ($("relayAttachmentLabel")) $("relayAttachmentLabel").textContent = "No file attached";
   $("relayTextInput").value = "";
   $("relayRecTimer").textContent = "00:00";
   $("relayVoicePreview").classList.add("hidden");
@@ -6371,83 +6454,51 @@ $("queueRelaySendBtn").addEventListener("click", async () => {
   errEl.classList.add("hidden");
   if (!relayComposerTargetEmail) return;
 
-  if (relayComposerMode === "text") {
-    const text = $("relayTextInput").value.trim();
-    if (!text) {
-      errEl.textContent = "Enter a message before queueing.";
-      errEl.classList.remove("hidden");
-      return;
-    }
-    const relayId = generateRelayId();
-    const createdAt = new Date().toISOString();
-    const item = {
-      relayId,
-      to: relayComposerTargetEmail,
-      from: currentUser.email,
-      fromName: currentUser.name || currentUser.email,
-      kind: "text",
-      text,
-      createdAt,
-      offerInFlight: false
-    };
-    pendingRelayMessages.push(item);
-    await persistPendingRelays();
-    renderRelayCard({
-      ...item,
-      isMe: true,
-      statusText: `Pending — checking every 1 min for ${getDisplayName(item.to)}...`
-    });
-    startRelayPoller();
-    addSystemMessage(`Text Relay [${relayId}] queued for ${getDisplayName(item.to)}.`);
-    closeRelayComposerModal();
-    showToast(`Relay [${relayId}] queued!`);
-    const pInfo = onlineContacts.get(item.to.toLowerCase());
-    if (pInfo && pInfo.online && !pInfo.dnd && Date.now() - pInfo.ts < PRESENCE_STALE_MS) {
-      offerPendingRelayForRecipient(item.to).catch(() => {});
-    }
-  } else {
-    if (relayMediaRecorder && relayMediaRecorder.state === "recording") {
-      errEl.textContent = "Click Stop before queueing your voice message.";
-      errEl.classList.remove("hidden");
-      return;
-    }
-    if (!relayRecordedAudioB64) {
-      errEl.textContent = "Record a voice message first.";
-      errEl.classList.remove("hidden");
-      return;
-    }
-    const relayId = generateRelayId();
-    const createdAt = new Date().toISOString();
-    const item = {
-      relayId,
-      to: relayComposerTargetEmail,
-      from: currentUser.email,
-      fromName: currentUser.name || currentUser.email,
-      kind: "voice",
-      audioB64: relayRecordedAudioB64,
-      audioMime: relayRecordedAudioMime,
-      durationSec: relayRecordedDurationSec || 1,
-      createdAt,
-      offerInFlight: false
-    };
-    pendingRelayMessages.push(item);
-    await persistPendingRelays();
-    renderRelayCard({
-      ...item,
-      isMe: true,
-      statusText: `Pending — checking every 1 min for ${getDisplayName(item.to)}...`
-    });
-    startRelayPoller();
-    addSystemMessage(`Voice Relay [${relayId}] queued for ${getDisplayName(item.to)}.`);
-    closeRelayComposerModal();
-    showToast(`Voice Relay [${relayId}] queued!`);
-    const pInfo = onlineContacts.get(item.to.toLowerCase());
-    if (pInfo && pInfo.online && !pInfo.dnd && Date.now() - pInfo.ts < PRESENCE_STALE_MS) {
-      offerPendingRelayForRecipient(item.to).catch(() => {});
-    }
+  const text = ($("relayTextInput")?.value || "").trim();
+  if (relayMediaRecorder && relayMediaRecorder.state === "recording") {
+    errEl.textContent = "Click Stop before queueing your voice message.";
+    errEl.classList.remove("hidden");
+    return;
+  }
+  const hasAudio = Boolean(relayRecordedAudioB64);
+  const hasFile = Boolean(relayAttachedFile && relayAttachedFile.dataB64);
+  if (!text && !hasAudio && !hasFile) {
+    errEl.textContent = "Enter a message, record voice, or attach a file before queueing.";
+    errEl.classList.remove("hidden");
+    return;
+  }
+  const relayId = generateRelayId();
+  const createdAt = new Date().toISOString();
+  const item = {
+    relayId,
+    to: relayComposerTargetEmail,
+    from: currentUser.email,
+    fromName: currentUser.name || currentUser.email,
+    kind: hasFile ? "file-relay" : (hasAudio ? "voice" : "text"),
+    text,
+    audioB64: hasAudio ? relayRecordedAudioB64 : null,
+    audioMime: relayRecordedAudioMime,
+    durationSec: hasAudio ? (relayRecordedDurationSec || 1) : 0,
+    attachment: hasFile ? { ...relayAttachedFile } : null,
+    createdAt,
+    offerInFlight: false
+  };
+  pendingRelayMessages.push(item);
+  await persistPendingRelays();
+  renderRelayCard({
+    ...item,
+    isMe: true,
+    statusText: `Pending — checking every 1 min for ${getDisplayName(item.to)}...`
+  });
+  startRelayPoller();
+  addSystemMessage(`Relay [${relayId}] queued for ${getDisplayName(item.to)}.`);
+  closeRelayComposerModal();
+  showToast(`Relay [${relayId}] queued!`);
+  const pInfo = onlineContacts.get(item.to.toLowerCase());
+  if (pInfo && pInfo.online && !pInfo.dnd && Date.now() - pInfo.ts < PRESENCE_STALE_MS) {
+    offerPendingRelayForRecipient(item.to).catch(() => {});
   }
 });
-
 
 // --- Do Not Disturb (DND) Mode (On/Off + 60-Minute Auto-Disable) ---
 function isDndActive() {
