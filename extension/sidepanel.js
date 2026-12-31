@@ -7432,3 +7432,168 @@ if ($("ringSoundBtn")) {
     showToast(ringSoundEnabled ? "Audio: ON" : "Audio muted");
   });
 }
+
+
+// --- v2.7.66: Attachment Snippet Menu, Relay Video, and 3-Strike Passcode Protection ---
+let relayVideoRecorder = null;
+let relayVideoChunks = [];
+let relayVideoB64 = null;
+let relayVideoMime = "video/webm";
+const passcodeAttempts = new Map(); // id -> count
+const revokedPasscodeIds = new Set();
+
+async function sha256Text(str) {
+  const buf = new TextEncoder().encode(String(str));
+  const dig = await crypto.subtle.digest("SHA-256", buf);
+  return Array.from(new Uint8Array(dig)).map(b => b.toString(16).padStart(2, "0")).join("");
+}
+
+if ($("attachFileBtn") && $("attachMenuPopover")) {
+  $("attachFileBtn").addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (!isPeerConnected(activePeerEmail)) {
+      return showToast("Connect to a peer first to send encrypted attachments.");
+    }
+    $("attachMenuPopover").classList.toggle("hidden");
+  });
+  document.addEventListener("click", () => $("attachMenuPopover")?.classList.add("hidden"));
+}
+
+if ($("attachFilesOptBtn")) {
+  $("attachFilesOptBtn").addEventListener("click", () => {
+    $("attachMenuPopover").classList.add("hidden");
+    $("fileInput").value = "";
+    $("fileInput").click();
+  });
+}
+
+async function recordAndSendSnippet(kind) {
+  if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) {
+    return showToast("Connect to a peer first.");
+  }
+  const isVideo = kind === "video";
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: isVideo });
+    const mime = isVideo
+      ? (MediaRecorder.isTypeSupported("video/webm;codecs=vp8,opus") ? "video/webm;codecs=vp8,opus" : "video/webm")
+      : (MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "audio/webm");
+    const rec = new MediaRecorder(stream, { mimeType: mime });
+    const chunks = [];
+    rec.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
+    rec.onstop = async () => {
+      stream.getTracks().forEach(t => t.stop());
+      const blob = new Blob(chunks, { type: mime });
+      const b64 = toB64(new Uint8Array(await blob.arrayBuffer()));
+      const id = crypto.randomUUID();
+      const payload = { kind: "snippet", snippetKind: kind, id, sender: currentUser.email, mime, b64 };
+      const enc = await CryptoLayer.encryptText(JSON.stringify(payload));
+      if (dataChannel && dataChannel.readyState === "open") dataChannel.send(enc);
+      renderSnippetCard({ id, snippetKind: kind, sender: currentUser.email, mime, b64, isMe: true });
+      showToast(`Sent encrypted ${kind} snippet (no accept required).`);
+    };
+    rec.start();
+    showToast(`Recording ${kind} snippet for 5s...`, 5000);
+    setTimeout(() => { if (rec.state !== "inactive") rec.stop(); }, 5000);
+  } catch (err) {
+    showToast(`Snippet recording failed: ${err.message}`);
+  }
+}
+
+function renderSnippetCard({ id, snippetKind, sender, mime, b64, isMe }) {
+  const wrap = document.createElement("div");
+  wrap.className = `msg-wrap ${isMe ? "me" : "peer"}`;
+  const card = document.createElement("div");
+  card.className = "relay-card";
+  const hdr = document.createElement("div");
+  hdr.className = "relay-card-header";
+  hdr.textContent = isMe ? `You • ${snippetKind.toUpperCase()} SNIPPET` : `${getDisplayName(sender)} • ${snippetKind.toUpperCase()} SNIPPET`;
+  card.appendChild(hdr);
+  const src = `data:${mime || (snippetKind === "video" ? "video/webm" : "audio/webm")};base64,${b64}`;
+  if (snippetKind === "video") {
+    const vid = document.createElement("video");
+    vid.className = "relay-audio-player";
+    vid.style.height = "130px";
+    vid.controls = true;
+    vid.src = src;
+    card.appendChild(vid);
+  } else {
+    const aud = document.createElement("audio");
+    aud.className = "relay-audio-player";
+    aud.controls = true;
+    aud.src = src;
+    card.appendChild(aud);
+  }
+  wrap.appendChild(card);
+  $("chatLog").appendChild(wrap);
+  $("chatLog").scrollTop = $("chatLog").scrollHeight;
+}
+
+if ($("attachAudioSnippetBtn")) {
+  $("attachAudioSnippetBtn").addEventListener("click", () => {
+    $("attachMenuPopover").classList.add("hidden");
+    recordAndSendSnippet("audio");
+  });
+}
+if ($("attachVideoSnippetBtn")) {
+  $("attachVideoSnippetBtn").addEventListener("click", () => {
+    $("attachMenuPopover").classList.add("hidden");
+    recordAndSendSnippet("video");
+  });
+}
+if ($("attachPasscodeMsgBtn")) {
+  $("attachPasscodeMsgBtn").addEventListener("click", async () => {
+    $("attachMenuPopover").classList.add("hidden");
+    if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) {
+      return showToast("Connect to a peer first.");
+    }
+    const secretText = prompt("Enter the secret message to protect with a passcode:");
+    if (!secretText) return;
+    const passcode = prompt("Enter a one-time passcode (numbers, letters, or any text):");
+    if (!passcode) return;
+    const id = crypto.randomUUID();
+    const passHash = await sha256Text(passcode);
+    const enc = await CryptoLayer.encryptText(JSON.stringify({
+      kind: "passcode-msg", id, sender: currentUser.email, text: secretText, passHash, attemptsLeft: 3
+    }));
+    dataChannel.send(enc);
+    addChatMessage({ id, sender: currentUser.email, text: "[Passcode-protected message sent]", isMe: true, status: "sent" });
+    showToast("Sent passcode-protected message (3 tries max).");
+  });
+}
+
+if ($("relayVideoRecBtn")) {
+  $("relayVideoRecBtn").addEventListener("click", async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+      relayVideoMime = MediaRecorder.isTypeSupported("video/webm;codecs=vp8,opus") ? "video/webm;codecs=vp8,opus" : "video/webm";
+      relayVideoChunks = [];
+      relayVideoB64 = null;
+      const rec = new MediaRecorder(stream, { mimeType: relayVideoMime });
+      relayVideoRecorder = rec;
+      rec.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) relayVideoChunks.push(ev.data); };
+      rec.onstop = async () => {
+        stream.getTracks().forEach(t => t.stop());
+        const blob = new Blob(relayVideoChunks, { type: relayVideoMime });
+        relayVideoB64 = toB64(new Uint8Array(await blob.arrayBuffer()));
+        if ($("relayVideoPreview")) {
+          $("relayVideoPreview").src = `data:${relayVideoMime};base64,${relayVideoB64}`;
+          $("relayVideoPreview").classList.remove("hidden");
+        }
+      };
+      $("relayVideoRecBtn").classList.add("hidden");
+      $("relayVideoStopBtn")?.classList.remove("hidden");
+      rec.start();
+    } catch (err) {
+      showToast("Video recording failed: " + err.message);
+    }
+  });
+}
+if ($("relayVideoStopBtn")) {
+  $("relayVideoStopBtn").addEventListener("click", () => {
+    if (relayVideoRecorder && relayVideoRecorder.state !== "inactive") {
+      try { relayVideoRecorder.stop(); } catch {}
+    }
+    $("relayVideoRecBtn")?.classList.remove("hidden");
+    $("relayVideoStopBtn").classList.add("hidden");
+  });
+}

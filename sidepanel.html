@@ -1571,7 +1571,7 @@
     <div class="menu-toggle-bar">
       <div class="brand-title">
         <span>Secure Comm</span>
-        <span class="ver-pill" id="topVersion">v2.7.65</span>
+        <span class="ver-pill" id="topVersion">v2.7.66</span>
       </div>
       <div id="borderAccountInfo" class="border-account hidden" title="Signed-in account">
         <span id="connDot" class="dot"></span>
@@ -1641,17 +1641,10 @@
           <span class="pqc-dot"></span>
           <span id="pqcStatusLabel" class="pqc-label">unsecured</span>
         </button>
-        <select id="cipherSelect" title="Active encryption cipher (quantum safe -> safe/not PQ -> not safe/fast)">
-          <option value="ML-KEM-1024+AES-GCM-256">1. ML-KEM-1024+AES-GCM-256 (Quantum Safe)</option>
-          <option value="ML-KEM-768+AES-GCM-256" selected>2. ML-KEM-768+AES-GCM-256 (Quantum Safe)</option>
-          <option value="ML-KEM-512+AES-GCM-256">3. ML-KEM-512+AES-GCM-256 (Fast Quantum Safe)</option>
-          <option value="AES-GCM-256">4. AES-GCM-256 (Safe • Not Quantum Safe)</option>
-          <option value="CHACHA20-POLY1305">5. CHACHA20-POLY1305 (Safe • Not Quantum Safe)</option>
-          <option value="AES-GCM-128">6. AES-GCM-128 (Safe • Not Quantum Safe)</option>
-          <option value="AES-CTR-256">7. AES-CTR-256 (Fast Safe • Not Quantum Safe)</option>
-          <option value="AES-GCM-256-FAST">8. AES-GCM-256-FAST (Not Safe • Fast)</option>
-          <option value="AES-CTR-128">9. AES-CTR-128 (Not Safe • Fast)</option>
-          <option value="AES-CTR-128-FAST">10. AES-CTR-128-FAST (Not Safe • Fastest)</option>
+        <select id="cipherSelect" title="Active encryption cipher (#1 default)">
+          <option value="ML-KEM-1024+AES-GCM-256" selected>1. Most Secure PQ (ML-KEM-1024+AES-GCM-256)</option>
+          <option value="ML-KEM-768+AES-GCM-256">2. Secure PQ (ML-KEM-768+AES-GCM-256)</option>
+          <option value="AES-GCM-256">3. Secure • Not Quantum Safe (AES-GCM-256)</option>
         </select>
         <span id="cipherSafetyNote" class="log-sub" style="font-size:9px; color:#facc15; white-space:nowrap;">not quantum safe</span>
       </div>
@@ -1752,9 +1745,15 @@
       <span class="typing-dots"><span></span><span></span><span></span></span>
     </div>
 
+    <div id="attachMenuPopover" class="hidden" style="position:fixed; bottom:58px; left:12px; background:var(--surface); border:1px solid var(--border); border-radius:8px; padding:6px; display:flex; flex-direction:column; gap:4px; z-index:80; box-shadow:0 6px 20px rgba(0,0,0,0.5);">
+      <button id="attachFilesOptBtn" class="secondary icon-btn" type="button">&#128206; Files (Encrypted)</button>
+      <button id="attachAudioSnippetBtn" class="secondary icon-btn" type="button">&#127908; Audio Snippet (No Accept Needed)</button>
+      <button id="attachVideoSnippetBtn" class="secondary icon-btn" type="button">&#127909; Video Snippet (No Accept Needed)</button>
+      <button id="attachPasscodeMsgBtn" class="secondary icon-btn" type="button">&#128273; Passcode-Protected Message</button>
+    </div>
     <div class="composer">
       <input id="fileInput" type="file" multiple class="hidden" />
-      <button id="attachFileBtn" class="secondary icon-btn" title="Send encrypted files (any type, multiple allowed)" disabled>&#128206;</button>
+      <button id="attachFileBtn" class="secondary icon-btn" title="Attach files, audio/video snippets, or passcode message" disabled>&#128206;</button>
       <input id="msgInput" placeholder="Type a message... (Enter to send)" />
       <button id="sendBtn">Send</button>
     </div>
@@ -1845,7 +1844,7 @@
     <div class="modal-card" style="text-align: center;">
       <h3>About</h3>
       <p style="font-size: 14px; color: var(--text); font-weight: 600;">Secure Comm<br>Created and Maintained by LiquidSky LLC</p>
-      <p id="aboutVersionText">Version 2.7.65</p>
+      <p id="aboutVersionText">Version 2.7.66</p>
       <button id="closeAboutModalBtn" class="secondary">Close</button>
     </div>
   </div>
@@ -1981,6 +1980,18 @@
         <div id="relayAttachmentLabel" class="log-sub">No file attached</div>
       </div>
       <div id="relayComposerError" class="status-text hidden" style="color:#fca5a5;"></div>
+            <div class="relay-voice-box" style="align-items:flex-start;">
+        <div class="log-sub" style="font-weight:600;">Optional Video Snippet (Relay Video)</div>
+        <div class="row" style="gap:8px;">
+          <button id="relayVideoRecBtn" class="danger icon-btn" type="button">&#9679; Record Video</button>
+          <button id="relayVideoStopBtn" class="secondary icon-btn hidden" type="button">&#9632; Stop Video</button>
+        </div>
+        <video id="relayVideoPreview" class="relay-audio-player hidden" style="height:120px;" controls playsinline></video>
+      </div>
+      <div class="relay-voice-box" style="align-items:flex-start;">
+        <label class="log-sub" style="font-weight:600;" for="relayPasscodeInput">Optional One-Time Passcode (3 tries max, then revoked)</label>
+        <input id="relayPasscodeInput" type="text" placeholder="Leave blank for normal relay, or enter secret passcode" autocomplete="off" />
+      </div>
       <div class="row" style="justify-content:flex-end; gap:6px;">
         <button id="cancelRelayComposerBtn" class="secondary icon-btn" type="button">Cancel</button>
         <button id="queueRelaySendBtn" class="success icon-btn" type="button">Queue Relay Message</button>

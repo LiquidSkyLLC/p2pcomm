@@ -32,16 +32,9 @@ const transformedReceivers = new WeakSet();
 // --- Adaptive File Transfer Encryption Negotiation (benchmarks peer-supported ciphers) ---
 
 const FILE_CIPHER_PROFILES = {
-  "ML-KEM-1024+AES-GCM-256": { code: 0x01, mode: "GCM", length: 256, pqSafe: true,  tier: "pq",     rank: 1,  label: "1. ML-KEM-1024+AES-GCM-256 (Quantum Safe)" },
-  "ML-KEM-768+AES-GCM-256":  { code: 0x02, mode: "GCM", length: 256, pqSafe: true,  tier: "pq",     rank: 2,  label: "2. ML-KEM-768+AES-GCM-256 (Quantum Safe)" },
-  "ML-KEM-512+AES-GCM-256":  { code: 0x03, mode: "GCM", length: 256, pqSafe: true,  tier: "pq",     rank: 3,  label: "3. ML-KEM-512+AES-GCM-256 (Fast Quantum Safe)" },
-  "AES-GCM-256":             { code: 0x04, mode: "GCM", length: 256, pqSafe: false, tier: "safe",   rank: 4,  label: "4. AES-GCM-256 (Safe • Not Quantum Safe)" },
-  "CHACHA20-POLY1305":       { code: 0x05, mode: "GCM", length: 256, pqSafe: false, tier: "safe",   rank: 5,  label: "5. CHACHA20-POLY1305 (Safe • Not Quantum Safe)" },
-  "AES-GCM-128":             { code: 0x06, mode: "GCM", length: 128, pqSafe: false, tier: "safe",   rank: 6,  label: "6. AES-GCM-128 (Safe • Not Quantum Safe)" },
-  "AES-CTR-256":             { code: 0x07, mode: "CTR", length: 256, pqSafe: false, tier: "safe",   rank: 7,  label: "7. AES-CTR-256 (Fast Safe • Not Quantum Safe)" },
-  "AES-GCM-256-FAST":        { code: 0x08, mode: "GCM", length: 256, pqSafe: false, tier: "unsafe", rank: 8,  label: "8. AES-GCM-256-FAST (Not Safe • Fast)" },
-  "AES-CTR-128":             { code: 0x09, mode: "CTR", length: 128, pqSafe: false, tier: "unsafe", rank: 9,  label: "9. AES-CTR-128 (Not Safe • Fast)" },
-  "AES-CTR-128-FAST":        { code: 0x0A, mode: "CTR", length: 128, pqSafe: false, tier: "unsafe", rank: 10, label: "10. AES-CTR-128-FAST (Not Safe • Fastest)" }
+  "ML-KEM-1024+AES-GCM-256": { code: 0x01, mode: "GCM", length: 256, pqSafe: true,  tier: "pq",   rank: 1, label: "1. ML-KEM-1024+AES-GCM-256 (Most Secure PQ)" },
+  "ML-KEM-768+AES-GCM-256":  { code: 0x02, mode: "GCM", length: 256, pqSafe: true,  tier: "pq",   rank: 2, label: "2. ML-KEM-768+AES-GCM-256 (Secure PQ)" },
+  "AES-GCM-256":             { code: 0x04, mode: "GCM", length: 256, pqSafe: false, tier: "safe", rank: 3, label: "3. AES-GCM-256 (Secure • Not Quantum Safe)" }
 };
 
 function normalizeCipherName(name) {
@@ -63,7 +56,7 @@ function isCipherQuantumSafe(name) {
   return Boolean(FILE_CIPHER_PROFILES[key]?.pqSafe);
 }
 
-let negotiatedFileCipher = "ML-KEM-768+AES-GCM-256";
+let negotiatedFileCipher = "ML-KEM-1024+AES-GCM-256";
 let sessionFileAesKey = null;
 let sessionFileRawSecret = null;
 
@@ -137,7 +130,7 @@ function pickFastestCipherForTier(tier, localScores = {}, peerScores = {}) {
 }
 
 async function benchmarkFileCiphers() {
-  const candidates = ["AES-GCM-256", "AES-GCM-128", "AES-CTR-256"];
+  const candidates = ["ML-KEM-1024+AES-GCM-256", "ML-KEM-768+AES-GCM-256", "AES-GCM-256"];
   const sample = new Uint8Array(16384);
   crypto.getRandomValues(sample);
   const scores = {};
