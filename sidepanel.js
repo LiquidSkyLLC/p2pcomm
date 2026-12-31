@@ -40,7 +40,7 @@ let wsSuppressedCloses = 0;
 let wsConnectAttemptTs = 0;
 const WS_LOG_THROTTLE_MS = 60000; // Coalesce repeated 1006/readyState=3 logs to 1 per minute
 const WS_KEEPALIVE_INTERVAL_MS = 25000;
-const PRESENCE_TIMEOUT_MS = 2500;
+const PRESENCE_TIMEOUT_MS = 5500;
 const REQUEST_TIMEOUT_MS = 30000; // 30-second timeout for connect/call requests
 const RELAY_POLL_INTERVAL_MS = 60000;
 let pendingOutgoingRequest = null; // { peerEmail, reqType, sentAt, timer }
@@ -5971,21 +5971,27 @@ function checkPeerPresence(peerEmail) {
       resolve({ online: false, dnd: false });
       return;
     }
+    const normEmail = String(peerEmail || "").trim().toLowerCase();
     const probeId = crypto.randomUUID();
     const timer = setTimeout(() => {
       pendingPresenceProbes.delete(probeId);
-      resolve({ online: false, dnd: false });
+      const cached = onlineContacts.get(normEmail);
+      if (cached && cached.online && Date.now() - cached.ts < PRESENCE_STALE_MS) {
+        resolve({ online: true, dnd: Boolean(cached.dnd) });
+      } else {
+        resolve({ online: false, dnd: false });
+      }
     }, PRESENCE_TIMEOUT_MS);
 
     pendingPresenceProbes.set(probeId, {
-      peerEmail: peerEmail.toLowerCase(),
+      peerEmail: normEmail,
       resolve,
       timer
     });
 
     const ok = sendSignal({
       type: "presence-ping",
-      to: peerEmail,
+      to: normEmail,
       from: currentUser.email,
       probeId
     });
@@ -6017,7 +6023,7 @@ function handlePresencePong(msg) {
     pendingPresenceProbes.delete(probeId);
     entry.resolve({ online: true, dnd: peerDnd });
   } else {
-    for (const [id, entry] of pendingPresenceProbes.entries()) {
+    for (const [id, entry] of Array.from(pendingPresenceProbes.entries())) {
       if (entry.peerEmail === senderLower) {
         clearTimeout(entry.timer);
         pendingPresenceProbes.delete(id);
@@ -7624,15 +7630,17 @@ async function pingGroupMembers(grp) {
   }
   const targets = grp.members.filter(m => m && (!currentUser || m.toLowerCase() !== currentUser.email.toLowerCase()));
   addSystemMessage(`Pinging group "${grp.name}" (${targets.length} member(s))...`);
-  const results = await Promise.all(
-    targets.map(async (email) => {
-      const pres = await checkPeerPresence(email);
-      if (pres.online) {
-        onlineContacts.set(email.toLowerCase(), { online: true, dnd: Boolean(pres.dnd), ts: Date.now() });
-      }
-      return { email, online: Boolean(pres.online), dnd: Boolean(pres.dnd) };
-    })
-  );
+  const results = [];
+  for (const rawEmail of targets) {
+    const email = String(rawEmail || "").trim().toLowerCase();
+    if (!email) continue;
+    const pres = await checkPeerPresence(email);
+    if (pres.online) {
+      onlineContacts.set(email, { online: true, dnd: Boolean(pres.dnd), ts: Date.now() });
+    }
+    results.push({ email, online: Boolean(pres.online), dnd: Boolean(pres.dnd) });
+    await new Promise(r => setTimeout(r, 80));
+  }
   renderHistoryChips();
   renderGroupRosterAndHighlight();
   const online = results.filter(r => r.online).map(r => r.email);
