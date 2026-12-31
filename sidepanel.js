@@ -261,13 +261,17 @@ const storageReadyPromise = (async () => {
   });
 
   // Automatic Login: stay signed in and auto-connect unless the user manually signed out
-  const savedUser = await Vault.getLocal("savedUser", null);
-  const autoResumeOnce = await Vault.getLocal("autoResumeOnce", false);
-  const manualLogout = await Vault.getLocal("manualLogout", false);
-  if (savedUser && (shouldAutoLogin || autoResumeOnce || !manualLogout)) {
-    if (autoResumeOnce) await Vault.removeLocal("autoResumeOnce");
-    currentUser = savedUser;
-    enterApp();
+  try {
+    const savedUser = await Vault.getLocal("savedUser", null);
+    const autoResumeOnce = await Vault.getLocal("autoResumeOnce", false);
+    const manualLogout = await Vault.getLocal("manualLogout", false);
+    if (savedUser && savedUser.email && (shouldAutoLogin || autoResumeOnce || !manualLogout)) {
+      if (autoResumeOnce) await Vault.removeLocal("autoResumeOnce").catch(() => {});
+      currentUser = savedUser;
+      await enterApp();
+    }
+  } catch (authErr) {
+    ErrorLogger.warn("AUTH", "Auto-login skipped after storage error", authErr);
   }
 })();
 
@@ -3396,9 +3400,8 @@ async function terminateAllConnections(notifyPeer = true, immediateClose = false
   stopP2pWatchdog();
   clearPendingTransfers();
   clearOutgoingRequestTimer();
-  activeGroupCallId = null;
-  activeGroupCallParticipants.clear();
-  renderGroupRosterAndHighlight();
+  callTerminatedState = true;
+  clearGroupCallStateHard();
 
   const oldPc = pc;
   const oldDc = dataChannel;
@@ -3493,7 +3496,6 @@ $("googleLoginBtn").addEventListener("click", () => {
     await storageReadyPromise;
     currentUser = res.profile;
     await Vault.setLocal("manualLogout", false);
-    await Vault.setLocal("manualLogout", false);
   await Vault.setLocal("savedUser", currentUser);
     await Vault.setLocal("savedServerUrl", $("serverUrl").value.trim());
     enterApp();
@@ -3581,8 +3583,9 @@ window.addEventListener("beforeunload", () => {
 
 // --- Signaling ---
 async function enterApp() {
-  $("authSection").classList.add("hidden");
-  $("appSection").classList.remove("hidden");
+  if (!currentUser || !currentUser.email) return;
+  $("authSection")?.classList.add("hidden");
+  $("appSection")?.classList.remove("hidden");
   $("userEmail").textContent = currentUser.email;
   $("userEmail").title = currentUser.email;
   $("borderAccountInfo").classList.remove("hidden");
@@ -5485,13 +5488,30 @@ async function handleSignal(msg) {
   } else if (msg.type === "group-call-join") {
     const joiner = String(msg.from || "").trim().toLowerCase();
     if (joiner) {
+      callTerminatedState = false;
       activeGroupCallParticipants.add(joiner);
       if (currentUser?.email) activeGroupCallParticipants.add(currentUser.email.toLowerCase());
       renderGroupRosterAndHighlight();
-      addSystemMessage(`${getDisplayName(joiner)} joined the multi-party call.`);
+      addInlineJoinNotice(joiner);
       if (isGroupOriginator()) {
         broadcastGroupRosterSync(msg.groupId || activeGroupRosterGroupId || activeGroupId);
       }
+    }
+    return;
+  } else if (msg.type === "group-call-removed") {
+    const target = String(msg.target || "").trim().toLowerCase();
+    const meLower = (currentUser?.email || "").toLowerCase();
+    if (target === meLower) {
+      callTerminatedState = true;
+      clearGroupCallStateHard();
+      await endActiveCallMedia(false);
+      showToast(`Removed from the call by ${getDisplayName(msg.from)}.`);
+      addSystemMessage(`Removed from the call by ${getDisplayName(msg.from)}.`);
+    } else if (target) {
+      activeGroupCallParticipants.delete(target);
+      peerSessions.delete(target);
+      renderGroupRosterAndHighlight();
+      addSystemMessage(`User ${getDisplayName(target)} was removed from the call by ${getDisplayName(msg.from)}.`);
     }
     return;
   } else if (msg.type === "group-call-roster") {
@@ -7774,6 +7794,7 @@ async function connectActiveGroupMesh() {
     return;
   }
   const meLower = currentUser.email.toLowerCase();
+  callTerminatedState = false;
   activeGroupCallId = `grp-${grp.id}-${Date.now().toString(36)}`;
   activeGroupOriginator = meLower;
   activeGroupRosterGroupId = grp.id;
@@ -8352,6 +8373,8 @@ let activeGroupRosterGroupId = null;
 let groupLivenessTimer = null;
 const GROUP_LIVENESS_INTERVAL_MS = 8000;
 const pendingGroupFileApprovals = new Map(); // batchId -> { members: Set, accepted: Set, declined: Set, timer, resolve }
+const addedByMeParticipants = new Set(); // emailLower of users added to the current call by this client
+let callTerminatedState = false;
 let callMediaRecorder = null;
 let callRecordingChunks = [];
 let callRecordingMime = "audio/webm";
@@ -8367,14 +8390,54 @@ function isGroupOriginator() {
   return String(currentUser.email).trim().toLowerCase() === String(activeGroupOriginator).trim().toLowerCase();
 }
 
+function addInlineJoinNotice(userEmail) {
+  const clean = String(userEmail || "").trim().toLowerCase();
+  if (!clean) return;
+  const label = getDisplayName(clean);
+  const text = label && label.toLowerCase() !== clean ? `${label} (${clean})` : clean;
+  const log = $("chatLog");
+  if (!log) return;
+  const wrap = document.createElement("div");
+  wrap.className = "msg-wrap peer";
+  wrap.style.alignSelf = "center";
+  wrap.style.maxWidth = "96%";
+  const pill = document.createElement("div");
+  pill.className = "relay-meta";
+  pill.style.padding = "4px 10px";
+  pill.style.borderRadius = "10px";
+  pill.style.background = "rgba(34,197,94,0.12)";
+  pill.style.border = "1px solid rgba(34,197,94,0.35)";
+  pill.style.color = "#bbf7d0";
+  pill.textContent = `User ${text} has joined the call`;
+  wrap.appendChild(pill);
+  log.appendChild(wrap);
+  log.scrollTop = log.scrollHeight;
+  addSystemMessage(`User ${text} has joined the call`);
+}
+
+function clearGroupCallStateHard() {
+  stopGroupLivenessLoop();
+  activeGroupCallId = null;
+  activeGroupOriginator = null;
+  activeGroupRosterGroupId = null;
+  activeGroupCallParticipants.clear();
+  addedByMeParticipants.clear();
+  peerSessions.clear();
+  if ($("groupConnectedPeers")) $("groupConnectedPeers").innerHTML = "";
+  if ($("recordingFlashBanner")) $("recordingFlashBanner").classList.add("hidden");
+  updateConferenceDisconnectGuard();
+}
+
 function updateConferenceDisconnectGuard() {
-  const inConf = Boolean(activeGroupCallId && activeGroupCallParticipants.size > 0);
-  const canKillConf = !inConf || isGroupOriginator();
+  const inConf = Boolean(!callTerminatedState && (activeGroupCallId || activeGroupCallParticipants.size > 0));
+  const isOrig = isGroupOriginator();
   if ($("leaveConferenceBtn")) $("leaveConferenceBtn").classList.toggle("hidden", !inConf);
+  if ($("endMultipartyBtn")) $("endMultipartyBtn").classList.toggle("hidden", !(inConf && isOrig));
+  if ($("removeCallUserBtn")) $("removeCallUserBtn").classList.toggle("hidden", !(inConf && addedByMeParticipants.size > 0));
   if ($("disconnectBtn")) {
-    $("disconnectBtn").disabled = !canKillConf;
-    $("disconnectBtn").title = !canKillConf
-      ? `Only the originator (${getDisplayName(activeGroupOriginator)}) can terminate the multi-party call — use Leave Conference`
+    $("disconnectBtn").disabled = Boolean(inConf && !isOrig);
+    $("disconnectBtn").title = (inConf && !isOrig)
+      ? `Only the originator (${getDisplayName(activeGroupOriginator)}) can terminate the multi-party call — use Leave Call`
       : "Terminate the entire secure connection (text, files, audio, and video)";
   }
 }
@@ -8461,11 +8524,17 @@ function renderGroupRosterAndHighlight() {
   if (!rosterEl) return;
   rosterEl.innerHTML = "";
 
+  if (callTerminatedState || (!inCall && !activeGroupCallId)) {
+    activeGroupCallParticipants.clear();
+    stopGroupLivenessLoop();
+    updateConferenceDisconnectGuard();
+    return;
+  }
+
   const meLower = (currentUser?.email || "").toLowerCase();
   const candidateSet = new Set(
     Array.from(activeGroupCallParticipants).map(e => String(e || "").trim().toLowerCase()).filter(Boolean)
   );
-  // Also include any peer with an open mesh/P2P session
   for (const [email, info] of peerSessions.entries()) {
     if (info && info.dc && info.dc.readyState === "open") {
       candidateSet.add(email.toLowerCase());
@@ -8622,6 +8691,87 @@ if ($("saveShareCallRecordingBtn")) {
   });
 }
 
+if ($("addCallUserBtn")) {
+  $("addCallUserBtn").addEventListener("click", async () => {
+    const input = prompt("Enter email address of the user to add to the call:");
+    const email = String(input || "").trim().toLowerCase();
+    if (!email || !email.includes("@")) return showToast("Enter a valid email address.");
+    const meLower = (currentUser?.email || "").toLowerCase();
+    if (email === meLower) return showToast("You are already in the call.");
+    callTerminatedState = false;
+    if (!activeGroupCallId) {
+      activeGroupCallId = `call-${Date.now().toString(36)}`;
+      activeGroupOriginator = meLower;
+      activeGroupCallParticipants.add(meLower);
+    }
+    addedByMeParticipants.add(email);
+    activeGroupCallParticipants.add(email);
+    inCall = true;
+    syncCallButtonsUI();
+    renderGroupRosterAndHighlight();
+    const sentAt = new Date().toISOString();
+    sendSignal({
+      type: "group-call-roster",
+      to: email,
+      from: currentUser?.email,
+      groupId: activeGroupRosterGroupId || activeGroupId,
+      callId: activeGroupCallId,
+      originator: activeGroupOriginator,
+      participants: Array.from(activeGroupCallParticipants)
+    });
+    sendSignal({
+      type: "call-request",
+      to: email,
+      from: currentUser?.email,
+      callId: activeGroupCallId,
+      originator: activeGroupOriginator,
+      hasActiveP2p: false,
+      sentAt
+    });
+    addInlineJoinNotice(email);
+    showToast(`Invited ${getDisplayName(email)} to the call.`);
+  });
+}
+
+if ($("removeCallUserBtn")) {
+  $("removeCallUserBtn").addEventListener("click", async () => {
+    const list = Array.from(addedByMeParticipants);
+    if (list.length === 0) return showToast("You have not added any users to remove.");
+    const pick = prompt(`Enter email to remove from call:\n${list.join("\n")}`, list[0]);
+    const target = String(pick || "").trim().toLowerCase();
+    if (!target || !addedByMeParticipants.has(target)) return showToast("User not in your added list.");
+    addedByMeParticipants.delete(target);
+    activeGroupCallParticipants.delete(target);
+    peerSessions.delete(target);
+    renderGroupRosterAndHighlight();
+    sendSignal({ type: "group-call-removed", to: target, from: currentUser?.email, target, callId: activeGroupCallId });
+    for (const peer of activeGroupCallParticipants) {
+      if (peer === (currentUser?.email || "").toLowerCase()) continue;
+      sendSignal({ type: "group-call-removed", to: peer, from: currentUser?.email, target, callId: activeGroupCallId });
+    }
+    showToast(`Removed ${getDisplayName(target)} from the call.`);
+    addSystemMessage(`Removed ${getDisplayName(target)} from the call.`);
+  });
+}
+
+if ($("endMultipartyBtn")) {
+  $("endMultipartyBtn").addEventListener("click", async () => {
+    if (!isGroupOriginator()) return showToast("Only the call originator can end the multi-party call.");
+    const meLower = (currentUser?.email || "").toLowerCase();
+    const targets = new Set(Array.from(activeGroupCallParticipants));
+    const grp = getSelectedGroup();
+    if (grp && Array.isArray(grp.members)) grp.members.forEach(m => targets.add(String(m).toLowerCase()));
+    for (const member of targets) {
+      if (!member || member === meLower) continue;
+      sendSignal({ type: "group-call-terminate", to: member, from: currentUser?.email, callId: activeGroupCallId, groupId: grp?.id || activeGroupRosterGroupId });
+    }
+    callTerminatedState = true;
+    await terminateAllConnections(false, true);
+    clearGroupCallStateHard();
+    showToast("Multi-party call ended for all users.");
+  });
+}
+
 if ($("leaveConferenceBtn")) {
   $("leaveConferenceBtn").addEventListener("click", async () => {
     const meLower = (currentUser?.email || "").toLowerCase();
@@ -8632,28 +8782,9 @@ if ($("leaveConferenceBtn")) {
       if (!member || member === meLower) continue;
       sendSignal({ type: "conference-leave", to: member, from: currentUser?.email, deviceId: myDeviceId, groupId: grp?.id || activeGroupRosterGroupId });
     }
-    if (isGroupOriginator()) {
-      // Originator terminating the multi-party call notifies all participants
-      for (const member of targets) {
-        if (!member || member === meLower) continue;
-        sendSignal({ type: "group-call-terminate", to: member, from: currentUser?.email, callId: activeGroupCallId, groupId: grp?.id || activeGroupRosterGroupId });
-      }
-      stopGroupLivenessLoop();
-      activeGroupCallId = null;
-      activeGroupOriginator = null;
-      activeGroupCallParticipants.clear();
-      await terminateAllConnections(false, true);
-      renderGroupRosterAndHighlight();
-      showToast("Multi-party call terminated.");
-    } else {
-      // Non-originator leaves only themselves; conference stays alive for others
-      stopGroupLivenessLoop();
-      activeGroupCallId = null;
-      activeGroupOriginator = null;
-      activeGroupCallParticipants.clear();
-      await endActiveCallMedia(false);
-      renderGroupRosterAndHighlight();
-      showToast("You left the conference call.");
-    }
+    callTerminatedState = true;
+    clearGroupCallStateHard();
+    await endActiveCallMedia(false);
+    showToast("You left the conference call.");
   });
 }
