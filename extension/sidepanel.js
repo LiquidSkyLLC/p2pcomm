@@ -5449,8 +5449,40 @@ $("hangupBtn").addEventListener("click", handleEndCallOnly);
 $("disconnectBtn").addEventListener("click", handleDisconnect);
 $("connectBtn").addEventListener("click", requestPqcConnection);
 $("callBtn").addEventListener("click", requestAudioCall);
+if ($("pingGroupBtn")) {
+  $("pingGroupBtn").addEventListener("click", async () => {
+    const grp = getSelectedGroup();
+    if (!grp) return showToast("Select a group first.");
+    await pingGroupMembers(grp);
+  });
+}
+
+if ($("deleteGroupBtn")) {
+  $("deleteGroupBtn").addEventListener("click", async () => {
+    const grp = getSelectedGroup();
+    if (!grp) return showToast("Select a group first.");
+    if (!confirm(`Delete group "${grp.name}"?`)) return;
+    savedGroups = savedGroups.filter(g => g.id !== grp.id);
+    activeGroupId = null;
+    await Vault.setLocal("savedGroups", savedGroups).catch(() => {});
+    if ($("peerEmailInput")) $("peerEmailInput").value = "";
+    if ($("activePeerBanner")) $("activePeerBanner").classList.add("hidden");
+    renderGroupsBar();
+    showToast(`Deleted group "${grp.name}"`);
+    addSystemMessage(`Deleted group "${grp.name}".`);
+  });
+}
+
 if ($("relayBtn")) {
   $("relayBtn").addEventListener("click", () => {
+    const grp = getSelectedGroup();
+    if (grp && Array.isArray(grp.members) && grp.members.length > 0) {
+      const firstMember = grp.members.find(m => !currentUser || m.toLowerCase() !== currentUser.email.toLowerCase());
+      if (!firstMember) return addSystemMessage("No other members in this group.");
+      openRelayComposerModal(firstMember);
+      showToast(`Group Relay targeting ${grp.name} (${grp.members.length} members).`, 3500);
+      return;
+    }
     const peerEmail = ($("peerEmailInput")?.value || "").trim();
     if (!peerEmail) return addSystemMessage("Enter or select a contact's email address first.");
     openRelayComposerModal(peerEmail);
@@ -6707,6 +6739,21 @@ $("queueRelaySendBtn").addEventListener("click", async () => {
   });
   startRelayPoller();
   addSystemMessage(`Relay [${relayId}] queued for ${getDisplayName(item.to)}.`);
+  const grpTarget = getSelectedGroup();
+  if (grpTarget && Array.isArray(grpTarget.members)) {
+    for (const member of grpTarget.members) {
+      if (!member || member.toLowerCase() === relayComposerTargetEmail.toLowerCase()) continue;
+      if (currentUser && member.toLowerCase() === currentUser.email.toLowerCase()) continue;
+      const memberRelayId = generateRelayId();
+      const memberItem = { ...item, relayId: memberRelayId, to: member, offerInFlight: false };
+      pendingRelayMessages.push(memberItem);
+      const mpInfo = onlineContacts.get(member.toLowerCase());
+      if (mpInfo && mpInfo.online && !mpInfo.dnd && Date.now() - mpInfo.ts < PRESENCE_STALE_MS) {
+        offerPendingRelayForRecipient(member).catch(() => {});
+      }
+    }
+    await persistPendingRelays();
+  }
   closeRelayComposerModal();
   showToast(`Relay [${relayId}] queued!`);
   const pInfo = onlineContacts.get(item.to.toLowerCase());
@@ -7571,17 +7618,69 @@ async function connectActiveGroupMesh() {
   }
 }
 
+async function pingGroupMembers(grp) {
+  if (!grp || !Array.isArray(grp.members) || grp.members.length === 0) {
+    return { online: [], offline: [] };
+  }
+  const targets = grp.members.filter(m => m && (!currentUser || m.toLowerCase() !== currentUser.email.toLowerCase()));
+  addSystemMessage(`Pinging group "${grp.name}" (${targets.length} member(s))...`);
+  const results = await Promise.all(
+    targets.map(async (email) => {
+      const pres = await checkPeerPresence(email);
+      if (pres.online) {
+        onlineContacts.set(email.toLowerCase(), { online: true, dnd: Boolean(pres.dnd), ts: Date.now() });
+      }
+      return { email, online: Boolean(pres.online), dnd: Boolean(pres.dnd) };
+    })
+  );
+  renderHistoryChips();
+  renderGroupRosterAndHighlight();
+  const online = results.filter(r => r.online).map(r => r.email);
+  const offline = results.filter(r => !r.online).map(r => r.email);
+  const onlineLabels = online.length > 0 ? online.map(getDisplayName).join(", ") : "none";
+  const offlineLabels = offline.length > 0 ? offline.map(getDisplayName).join(", ") : "none";
+  addSystemMessage(`Group "${grp.name}" ping results — Online: ${onlineLabels} | Offline: ${offlineLabels}`);
+  showToast(`Online (${online.length}): ${onlineLabels}`, 4500);
+  return { online, offline };
+}
+
 async function startActiveGroupAudioCall() {
   const grp = savedGroups.find(g => g.id === activeGroupId);
   if (!grp || !Array.isArray(grp.members) || grp.members.length === 0) {
     return showToast("Select a group first.");
   }
-  addSystemMessage(`Group Call "${grp.name}": starting calls to ${grp.members.length} member(s) [Cipher: ${CryptoLayer.getFileCipher()}]...`);
-  for (const member of grp.members) {
-    if (!currentUser || member.toLowerCase() === currentUser.email.toLowerCase()) continue;
-    addSystemMessage(`Group Call "${grp.name}": dialing ${getDisplayName(member)} (30s timeout)...`);
-    $("peerEmailInput").value = member;
-    await requestAudioCall();
+  const { online, offline } = await pingGroupMembers(grp);
+  if (online.length === 0) {
+    addSystemMessage(`Group Call "${grp.name}": no members are online right now.`);
+    showToast("No group members are online to start a group call.", 4000);
+    return;
+  }
+  activeGroupCallId = `grp-${grp.id}-${Date.now().toString(36)}`;
+  activeGroupCallParticipants = new Set([currentUser.email.toLowerCase(), ...online.map(e => e.toLowerCase())]);
+  renderGroupRosterAndHighlight();
+  addSystemMessage(`Group Call "${grp.name}": dialing ${online.length} online member(s)...`);
+  const sentAt = new Date().toISOString();
+  for (const member of online) {
+    sendSignal({
+      type: "group-call-roster",
+      to: member,
+      from: currentUser.email,
+      groupId: grp.id,
+      callId: activeGroupCallId,
+      participants: Array.from(activeGroupCallParticipants)
+    });
+    sendSignal({
+      type: "call-request",
+      to: member,
+      from: currentUser.email,
+      groupId: grp.id,
+      groupName: grp.name,
+      hasActiveP2p: false,
+      sentAt
+    });
+  }
+  if (offline.length > 0) {
+    addSystemMessage(`Group Call "${grp.name}": skipped ${offline.length} offline member(s): ${offline.map(getDisplayName).join(", ")}.`);
   }
 }
 
@@ -8052,8 +8151,10 @@ function renderGroupRosterAndHighlight() {
   const grp = getSelectedGroup();
   const callBtn = $("callGroupBtn");
   const hasGrp = Boolean(grp);
+  if ($("pingGroupBtn")) $("pingGroupBtn").classList.toggle("hidden", !hasGrp);
   if ($("viewGroupMembersBtn")) $("viewGroupMembersBtn").classList.toggle("hidden", !hasGrp);
   if ($("renameGroupBtn")) $("renameGroupBtn").classList.toggle("hidden", !hasGrp);
+  if ($("deleteGroupBtn")) $("deleteGroupBtn").classList.toggle("hidden", !hasGrp);
   if ($("connectGroupBtn")) $("connectGroupBtn").classList.toggle("hidden", !hasGrp);
   if (callBtn) {
     callBtn.classList.toggle("hidden", !hasGrp);
