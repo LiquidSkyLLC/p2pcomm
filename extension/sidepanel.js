@@ -3080,8 +3080,31 @@ function clearPendingTransfers(reason = "connection-closed") {
 
 // Attach menu popover handles #attachFileBtn clicks
 
-$("fileInput").addEventListener("change", (e) => {
-  handleSelectedFilesToSend(e.target.files);
+$("fileInput").addEventListener("change", async (e) => {
+  const files = e.target.files;
+  if (!files || files.length === 0) return;
+  const filePass = (prompt("Optional passcode for these file(s) (leave blank for standard transfer):") || "").trim();
+  if (filePass && dataChannel && dataChannel.readyState === "open" && CryptoLayer.isReady()) {
+    const f = files[0];
+    if (f.size <= 25 * 1024 * 1024) {
+      const id = crypto.randomUUID();
+      const passHash = await sha256Text(filePass);
+      const b64 = toB64(new Uint8Array(await f.arrayBuffer()));
+      const enc = await CryptoLayer.encryptText(JSON.stringify({
+        kind: "passcode-media",
+        id,
+        snippetKind: "file",
+        sender: currentUser.email,
+        passHash,
+        attachment: { name: sanitizeFileName(f.name), size: f.size, type: f.type || "application/octet-stream", dataB64: b64 }
+      }));
+      dataChannel.send(enc);
+      addChatMessage({ id, sender: currentUser.email, text: `[Passcode-protected file sent: ${f.name}]`, isMe: true, status: "sent" });
+      showToast("Sent passcode-protected file envelope.");
+      return;
+    }
+  }
+  handleSelectedFilesToSend(files);
 });
 
 // Drag & drop files directly onto #chatLog
@@ -4003,6 +4026,20 @@ function setupDataChannel(dc, modeLabel = "Chat") {
             sender: data.sender || activePeerEmail,
             passHash: data.passHash,
             payload: { kind: "chat", text: data.text }
+          });
+        } else if (data.kind === "passcode-media") {
+          renderSealedEnvelopeCard({
+            id: data.id,
+            sender: data.sender || activePeerEmail,
+            passHash: data.passHash,
+            payload: {
+              kind: "relay",
+              from: data.sender || activePeerEmail,
+              text: "",
+              audioB64: data.snippetKind === "audio" ? data.b64 : null,
+              audioMime: data.mime,
+              attachment: data.snippetKind === "file" ? data.attachment : null
+            }
           });
         } else if (data.kind === "file-offer") {
           await handleIncomingFileOffer(data);
@@ -7578,6 +7615,24 @@ function renderSealedEnvelopeCard({ id, sender, passHash, payload }) {
         info.textContent = "Envelope revoked after 3 failed passcode attempts.";
         btn.disabled = true;
         showToast("Passcode failed 3 times — envelope revoked.");
+        const senderAddr = payload?.from || sender;
+        if (senderAddr && currentUser?.email) {
+          const noticeId = generateRelayId();
+          const noticeItem = {
+            relayId: noticeId,
+            to: senderAddr,
+            from: currentUser.email,
+            fromName: currentUser.name || currentUser.email,
+            kind: "text",
+            text: `Notice: Relay [${id}] protected with a passcode was revoked after 3 incorrect passcode attempts.`,
+            createdAt: new Date().toISOString(),
+            offerInFlight: false
+          };
+          pendingRelayMessages.push(noticeItem);
+          await persistPendingRelays();
+          renderRelayCard({ ...noticeItem, isMe: true, statusText: `Revocation notice queued for ${getDisplayName(senderAddr)}...` });
+          offerPendingRelayForRecipient(senderAddr).catch(() => {});
+        }
       } else {
         info.textContent = `Incorrect passcode (${3 - nextTries} attempt(s) left).`;
         showToast(`Incorrect passcode (${3 - nextTries} attempt(s) left).`);
@@ -7723,7 +7778,23 @@ if ($("snippetSendBtn")) {
       }));
       dataChannel.send(enc);
     }
-    renderSnippetCard({ id, snippetKind: activeSnippetKind, sender: currentUser.email, mime: activeSnippetMime, b64, isMe: true });
+    const snipPass = (prompt("Optional passcode for this snippet (leave blank for none):") || "").trim();
+    if (snipPass && dataChannel && dataChannel.readyState === "open") {
+      const passHash = await sha256Text(snipPass);
+      const envEnc = await CryptoLayer.encryptText(JSON.stringify({
+        kind: "passcode-media",
+        id,
+        snippetKind: activeSnippetKind,
+        sender: currentUser.email,
+        mime: activeSnippetMime,
+        b64,
+        passHash
+      }));
+      dataChannel.send(envEnc);
+      addChatMessage({ id, sender: currentUser.email, text: `[Passcode-protected ${activeSnippetKind} snippet sent]`, isMe: true, status: "sent" });
+    } else {
+      renderSnippetCard({ id, snippetKind: activeSnippetKind, sender: currentUser.email, mime: activeSnippetMime, b64, isMe: true });
+    }
     $("snippetRecorderModal")?.classList.add("hidden");
     showToast(`Sent encrypted ${activeSnippetKind} snippet.`);
   });

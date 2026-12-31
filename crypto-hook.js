@@ -176,7 +176,7 @@ async function deriveAesKey(sharedSecretBytes, suiteName) {
     ["encrypt", "decrypt"]
   );
   activeSuite = suiteName;
-  negotiatedFileCipher = "AES-GCM-256";
+  negotiatedFileCipher = FILE_CIPHER_PROFILES[negotiatedFileCipher] ? negotiatedFileCipher : "ML-KEM-1024+AES-GCM-256";
   sessionFileAesKey = await deriveFileCipherKey(negotiatedFileCipher);
   return sessionFingerprint;
 }
@@ -200,7 +200,7 @@ export const CryptoLayer = {
     sessionAesKey = null;
     sessionFileAesKey = null;
     sessionFileRawSecret = null;
-    negotiatedFileCipher = "AES-GCM-256";
+    negotiatedFileCipher = "ML-KEM-1024+AES-GCM-256";
     sessionFingerprint = null;
     activeSuite = "None";
   },
