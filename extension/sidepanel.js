@@ -40,7 +40,7 @@ let wsSuppressedCloses = 0;
 let wsConnectAttemptTs = 0;
 const WS_LOG_THROTTLE_MS = 60000; // Coalesce repeated 1006/readyState=3 logs to 1 per minute
 const WS_KEEPALIVE_INTERVAL_MS = 25000;
-const PRESENCE_TIMEOUT_MS = 5500;
+const PRESENCE_TIMEOUT_MS = 7500;
 const REQUEST_TIMEOUT_MS = 30000; // 30-second timeout for connect/call requests
 const RELAY_POLL_INTERVAL_MS = 60000;
 let pendingOutgoingRequest = null; // { peerEmail, reqType, sentAt, timer }
@@ -5122,11 +5122,20 @@ async function handleSignal(msg) {
       dnd: isDndActive()
     });
     return;
-  } else if (msg.type === "presence-pong") {
+  } else if (msg.type === "presence-pong" || msg.type === "peer-online" || msg.type === "pong-presence") {
     handlePresencePong(msg);
     return;
+  } else if (msg.type === "peer-list" || msg.type === "online-users" || msg.type === "presence-list") {
+    const peers = Array.isArray(msg.peers) ? msg.peers : (Array.isArray(msg.users) ? msg.users : []);
+    peers.forEach((p) => {
+      const em = String(typeof p === "string" ? p : (p?.email || p?.from || "")).trim().toLowerCase();
+      if (em) onlineContacts.set(em, { online: true, dnd: Boolean(p?.dnd), ts: Date.now() });
+    });
+    renderHistoryChips();
+    renderGroupRosterAndHighlight();
+    return;
   } else if (msg.type === "presence-offline") {
-    const senderLower = String(msg.from || "").toLowerCase();
+    const senderLower = String(msg.from || msg.email || msg.peer || msg.probeEmail || "").trim().toLowerCase();
     if (senderLower && onlineContacts.delete(senderLower)) {
       renderHistoryChips();
     }
@@ -7628,19 +7637,35 @@ async function pingGroupMembers(grp) {
   if (!grp || !Array.isArray(grp.members) || grp.members.length === 0) {
     return { online: [], offline: [] };
   }
-  const targets = grp.members.filter(m => m && (!currentUser || m.toLowerCase() !== currentUser.email.toLowerCase()));
+  const targets = Array.from(new Set(
+    grp.members
+      .map(m => String(m || "").trim().toLowerCase())
+      .filter(m => m && (!currentUser || m !== currentUser.email.toLowerCase()))
+  ));
   addSystemMessage(`Pinging group "${grp.name}" (${targets.length} member(s))...`);
-  const results = [];
-  for (const rawEmail of targets) {
-    const email = String(rawEmail || "").trim().toLowerCase();
-    if (!email) continue;
-    const pres = await checkPeerPresence(email);
-    if (pres.online) {
-      onlineContacts.set(email, { online: true, dnd: Boolean(pres.dnd), ts: Date.now() });
+
+  // Ask signaling server for any known online peers / roster first
+  sendSignal({ type: "query-presence", emails: targets, from: currentUser?.email });
+  sendSignal({ type: "who-is-online", emails: targets, from: currentUser?.email });
+
+  // Send all presence-ping probes immediately so slow members have the full window
+  const probePromises = targets.map((email) => checkPeerPresence(email));
+  const rawResults = await Promise.all(probePromises);
+
+  // Brief grace wait for any late pongs that arrived right at the timeout edge
+  await new Promise(r => setTimeout(r, 350));
+
+  const results = targets.map((email, i) => {
+    const pres = rawResults[i] || { online: false, dnd: false };
+    const cached = onlineContacts.get(email);
+    const recentCached = Boolean(cached && cached.online && (Date.now() - cached.ts) < 20000);
+    const isOnline = Boolean(pres.online || recentCached);
+    if (isOnline) {
+      onlineContacts.set(email, { online: true, dnd: Boolean(pres.dnd || cached?.dnd), ts: Date.now() });
     }
-    results.push({ email, online: Boolean(pres.online), dnd: Boolean(pres.dnd) });
-    await new Promise(r => setTimeout(r, 80));
-  }
+    return { email, online: isOnline, dnd: Boolean(pres.dnd || cached?.dnd) };
+  });
+
   renderHistoryChips();
   renderGroupRosterAndHighlight();
   const online = results.filter(r => r.online).map(r => r.email);
