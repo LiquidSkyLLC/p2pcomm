@@ -33,6 +33,12 @@ let wsReconnectTimer = null;
 let wsReconnectDelay = 1500;
 let wsKeepaliveTimer = null;
 let wsConsecutiveDrops = 0;
+let wsLastErrorLogTs = 0;
+let wsSuppressedErrors = 0;
+let wsLastCloseLogTs = 0;
+let wsSuppressedCloses = 0;
+let wsConnectAttemptTs = 0;
+const WS_LOG_THROTTLE_MS = 60000; // Coalesce repeated 1006/readyState=3 logs to 1 per minute
 const WS_KEEPALIVE_INTERVAL_MS = 25000;
 const PRESENCE_TIMEOUT_MS = 2500;
 const REQUEST_TIMEOUT_MS = 30000; // 30-second timeout for connect/call requests
@@ -246,10 +252,11 @@ const storageReadyPromise = (async () => {
     }
   });
 
-  // Auto-resume session when switching between Side Panel and Standalone Window
+  // Automatic Login: stay signed in and auto-connect unless the user manually signed out
   const savedUser = await Vault.getLocal("savedUser", null);
   const autoResumeOnce = await Vault.getLocal("autoResumeOnce", false);
-  if ((shouldAutoLogin || autoResumeOnce) && savedUser) {
+  const manualLogout = await Vault.getLocal("manualLogout", false);
+  if (savedUser && (shouldAutoLogin || autoResumeOnce || !manualLogout)) {
     if (autoResumeOnce) await Vault.removeLocal("autoResumeOnce");
     currentUser = savedUser;
     enterApp();
@@ -511,10 +518,7 @@ $("menuShareBtn").addEventListener("click", async () => {
 $("menuQuitBtn").addEventListener("click", async () => {
   $("menuBar").classList.add("hidden");
   broadcastPresenceOffline();
-  if (currentUser && currentUser.authType === "non-gmail-2fa") {
-    await Vault.removeLocal("savedUser");
-    await Vault.removeLocal("autoResumeOnce");
-  }
+  // Keep savedUser intact on Quit so automatic login resumes next launch (log out only on manual Sign Out)
   await terminateAllConnections(true);
   handleLockVault(true);
   if (ws) {
@@ -3195,7 +3199,9 @@ $("googleLoginBtn").addEventListener("click", () => {
     }
     await storageReadyPromise;
     currentUser = res.profile;
-    await Vault.setLocal("savedUser", currentUser);
+    await Vault.setLocal("manualLogout", false);
+    await Vault.setLocal("manualLogout", false);
+  await Vault.setLocal("savedUser", currentUser);
     await Vault.setLocal("savedServerUrl", $("serverUrl").value.trim());
     enterApp();
   });
@@ -3228,6 +3234,7 @@ $("bioUnlockBtn").addEventListener("click", async () => {
       await Vault.verifyBiometric(null);
     }
     currentUser = savedUser;
+    await Vault.setLocal("manualLogout", false);
     await Vault.setLocal("savedServerUrl", $("serverUrl").value.trim());
     enterApp();
   } catch (err) {
@@ -3246,13 +3253,13 @@ $("logoutBtn").addEventListener("click", async () => {
   activePeerEmail = null;
   selectedContactChipEmail = null;
   pendingEmailOtp = null;
+  await Vault.setLocal("manualLogout", true);
+  await Vault.removeLocal("autoResumeOnce");
   if (wasNonGmail) {
-    // Revoke 2FA session on Sign Out so the user must re-authenticate next time
     await Vault.removeLocal("savedUser");
-    await Vault.removeLocal("autoResumeOnce");
-    $("authStatus").textContent = "Signed out. 2FA session revoked — authenticate again to reconnect.";
+    $("authStatus").textContent = "Signed out. Automatic login paused until you sign in again.";
   } else {
-    $("authStatus").textContent = "Signed out.";
+    $("authStatus").textContent = "Signed out. Automatic login paused until you sign in again.";
   }
   $("emailOtpVerifyBox").classList.add("hidden");
   $("emailOtpInput").value = "";
@@ -3364,6 +3371,7 @@ function connectSignaling() {
   intentionalWsClose = false;
   const url = $("serverUrl").value.trim() || DEFAULT_SIGNALING_URL;
   let currentWs;
+  wsConnectAttemptTs = Date.now();
   try {
     currentWs = new WebSocket(url);
   } catch (err) {
@@ -3377,6 +3385,8 @@ function connectSignaling() {
     if (ws !== currentWs) return;
     wsReconnectDelay = 1500;
     wsConsecutiveDrops = 0;
+    wsSuppressedErrors = 0;
+    wsSuppressedCloses = 0;
     $("connDot").classList.add("online");
     sendSignal({ type: "register", email: currentUser.email, deviceId: myDeviceId, deviceLabel: myDeviceLabel });
     sendSignal({ type: "device-hello", email: currentUser.email, deviceId: myDeviceId, deviceLabel: myDeviceLabel });
@@ -3419,21 +3429,72 @@ function connectSignaling() {
     ws = null;
     if (intentionalWsClose || !currentUser) return;
     wsConsecutiveDrops++;
+    const elapsedMs = wsConnectAttemptTs > 0 ? (Date.now() - wsConnectAttemptTs) : -1;
+    const nowTs = Date.now();
     if (event && event.code && event.code !== 1000 && event.code !== 1001) {
-      if (event.code !== 1006 || wsConsecutiveDrops >= 2) {
-        ErrorLogger.warn("SIGNAL", `WebSocket closed unexpectedly (code=${event.code}, reason=${event.reason || "none"})`);
+      if (event.code !== 1006 || wsConsecutiveDrops === 1 || (nowTs - wsLastCloseLogTs) >= WS_LOG_THROTTLE_MS) {
+        const sup = wsSuppressedCloses;
+        wsSuppressedCloses = 0;
+        wsLastCloseLogTs = nowTs;
+        ErrorLogger.warn(
+          "SIGNAL",
+          `WebSocket closed unexpectedly (code=${event.code}, reason=${event.reason || "none"})` + (sup > 0 ? ` [${sup} suppressed]` : ""),
+          {
+            wasClean: Boolean(event.wasClean),
+            dropCount: wsConsecutiveDrops,
+            elapsedMs,
+            online: navigator.onLine,
+            nextRetryMs: wsReconnectDelay
+          }
+        );
+      } else {
+        wsSuppressedCloses++;
       }
     }
-    addSystemMessage(`Signaling disconnected. Reconnecting in ${Math.round(wsReconnectDelay / 1000)}s...`);
+    const jitterMs = Math.floor(Math.random() * 1500);
+    const delayWithJitter = wsReconnectDelay + jitterMs;
+    if (wsConsecutiveDrops <= 3 || wsConsecutiveDrops % 5 === 0) {
+      addSystemMessage(`Signaling disconnected (drop #${wsConsecutiveDrops}, code=${event?.code ?? "?"}). Reconnecting in ${Math.round(delayWithJitter / 1000)}s...`);
+    }
     wsReconnectTimer = setTimeout(() => {
       wsReconnectDelay = Math.min(wsReconnectDelay * 2, 15000);
       connectSignaling();
-    }, wsReconnectDelay);
+    }, delayWithJitter);
   };
 
   currentWs.onerror = () => {
     if (ws !== currentWs) return;
-    ErrorLogger.capture("SIGNAL", `WebSocket error on ${url}`, `readyState=${currentWs.readyState}`);
+    const nowTs = Date.now();
+    const elapsedMs = wsConnectAttemptTs > 0 ? (nowTs - wsConnectAttemptTs) : -1;
+    if (wsConsecutiveDrops === 0 || (nowTs - wsLastErrorLogTs) >= WS_LOG_THROTTLE_MS) {
+      const sup = wsSuppressedErrors;
+      wsSuppressedErrors = 0;
+      wsLastErrorLogTs = nowTs;
+      const lvl = wsConsecutiveDrops === 0 ? ErrorLogger.capture : ErrorLogger.warn;
+      lvl(
+        "SIGNAL",
+        `WebSocket error on ${url}` + (sup > 0 ? ` [${sup} suppressed]` : ""),
+        {
+          readyState: currentWs.readyState,
+          dropCount: wsConsecutiveDrops + 1,
+          elapsedMs,
+          online: navigator.onLine
+        }
+      );
+      // Run one lightweight HTTPS probe to distinguish offline/TLS/Cloud Run 4xx-5xx from WS upgrade failure
+      if (wsConsecutiveDrops === 0 || wsConsecutiveDrops === 3) {
+        const probeUrl = url.replace(/^wss:/i, "https:").replace(/^ws:/i, "http:");
+        fetch(probeUrl, { method: "GET", mode: "no-cors", cache: "no-store" })
+          .then((res) => {
+            ErrorLogger.warn("SIGNAL_DIAG", `HTTP probe reached ${probeUrl} (type=${res.type}, status=${res.status}) — likely WebSocket upgrade/Cloud Run issue.`);
+          })
+          .catch((probeErr) => {
+            ErrorLogger.warn("SIGNAL_DIAG", `HTTP probe FAILED for ${probeUrl} (${probeErr?.message || probeErr}) — server unreachable, DNS, or TLS issue.`);
+          });
+      }
+    } else {
+      wsSuppressedErrors++;
+    }
   };
 }
 
