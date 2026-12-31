@@ -95,8 +95,30 @@ async function getFileCipherKeyForHeader(headerByte) {
   throw new Error(`No compatible key available for cipher header 0x${Number(headerByte).toString(16)} (negotiated=${negotiatedFileCipher}, fp=${sessionFingerprint || "none"})`);
 }
 
+const TIER_CANDIDATES = {
+  "ultra": ["ML-KEM-1024+AES-GCM-256", "ML-KEM-768+AES-GCM-256", "ML-KEM-512+AES-GCM-256"],
+  "secure": ["AES-GCM-256", "CHACHA20-POLY1305", "AES-GCM-128"],
+  "fast": ["AES-CTR-256", "AES-GCM-128", "AES-GCM-256"]
+};
+
+function pickFastestCipherForTier(tier, localScores = {}, peerScores = {}) {
+  const list = TIER_CANDIDATES[tier] || TIER_CANDIDATES.secure;
+  let best = list[0];
+  let bestScore = -1;
+  for (const name of list) {
+    const ls = typeof localScores[name] === "number" ? localScores[name] : null;
+    const ps = typeof peerScores[name] === "number" ? peerScores[name] : null;
+    const combined = (ls !== null && ps !== null) ? Math.min(ls, ps) : (ls ?? ps ?? -1);
+    if (combined > bestScore) {
+      bestScore = combined;
+      best = name;
+    }
+  }
+  return { cipher: best, score: bestScore };
+}
+
 async function benchmarkFileCiphers() {
-  const candidates = ["AES-GCM-256"];
+  const candidates = ["AES-GCM-256", "AES-GCM-128", "AES-CTR-256"];
   const sample = new Uint8Array(16384);
   crypto.getRandomValues(sample);
   const scores = {};
@@ -297,6 +319,7 @@ export const CryptoLayer = {
     return negotiatedFileCipher;
   },
   benchmarkFileCiphers,
+  pickFastestCipherForTier,
   async encryptFileChunk(plainBytes, aadLabel = "SC-FILE-CHUNK-V1") {
     const key = sessionFileAesKey || sessionAesKey;
     if (!key) throw new Error("Encrypted session not established");

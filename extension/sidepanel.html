@@ -1555,7 +1555,7 @@
     <div class="menu-toggle-bar">
       <div class="brand-title">
         <span>Secure Comm</span>
-        <span class="ver-pill" id="topVersion">v2.7.58</span>
+        <span class="ver-pill" id="topVersion">v2.7.59</span>
       </div>
       <div id="borderAccountInfo" class="border-account hidden" title="Signed-in account">
         <span id="connDot" class="dot"></span>
@@ -1828,7 +1828,7 @@
     <div class="modal-card" style="text-align: center;">
       <h3>About</h3>
       <p style="font-size: 14px; color: var(--text); font-weight: 600;">Secure Comm<br>Created and Maintained by LiquidSky LLC</p>
-      <p id="aboutVersionText">Version 2.7.58</p>
+      <p id="aboutVersionText">Version 2.7.59</p>
       <button id="closeAboutModalBtn" class="secondary">Close</button>
     </div>
   </div>
@@ -2000,6 +2000,43 @@
       <div class="row" style="justify-content:flex-end; gap:6px;">
         <button id="cancelGroupBtn" class="secondary icon-btn" type="button">Cancel</button>
         <button id="saveGroupBtn" class="success icon-btn" type="button">Save Group</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Fastest Cipher Prompt Modal (Originator Only) -->
+  <div id="fastestCipherModal" class="modal-overlay hidden">
+    <div class="modal-card">
+      <h3>&#9889; Fastest Transfer Cipher Found</h3>
+      <p id="fastestCipherText">Background benchmark complete.</p>
+      <div class="row" style="justify-content:flex-end; gap:6px;">
+        <button id="declineFastestCipherBtn" class="secondary icon-btn" type="button">Keep Current</button>
+        <button id="acceptFastestCipherBtn" class="success icon-btn" type="button">Use Fastest</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 3-Tier File Transfer Security Picker Modal -->
+  <div id="fileTierModal" class="modal-overlay hidden">
+    <div class="modal-card">
+      <h3>&#128274; Choose File Transfer Security</h3>
+      <p id="fileTierSubtitle">Select encryption profile for this transfer:</p>
+      <div style="display:flex; flex-direction:column; gap:8px;">
+        <button id="tierUltraBtn" class="success" type="button" style="text-align:left; padding:10px 12px;">
+          <div style="font-weight:700;">&#128737; Ultra Secure</div>
+          <div style="font-size:11px; font-weight:400; opacity:0.9;">ML-KEM-1024 / 768 + AES-GCM-256 (Quantum Safe)</div>
+        </button>
+        <button id="tierSecureBtn" type="button" style="text-align:left; padding:10px 12px; background:#2563eb;">
+          <div style="font-weight:700;">&#128272; Secure</div>
+          <div style="font-size:11px; font-weight:400; opacity:0.9;">AES-GCM-256 (Authenticated, High Compatibility)</div>
+        </button>
+        <button id="tierFastBtn" class="secondary" type="button" style="text-align:left; padding:10px 12px; border-color:#f59e0b;">
+          <div style="font-weight:700; color:#fde68a;">&#9889; Less Secure but Fast</div>
+          <div style="font-size:11px; font-weight:400; color:#d1d5db;">Fastest benchmarked cipher (e.g. AES-CTR-256 / AES-GCM-128)</div>
+        </button>
+      </div>
+      <div class="row" style="justify-content:flex-end;">
+        <button id="cancelFileTierBtn" class="secondary icon-btn" type="button">Cancel</button>
       </div>
     </div>
   </div>

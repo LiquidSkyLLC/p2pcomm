@@ -142,6 +142,12 @@ let activeDriveFileId = null;
 const outgoingBatches = new Map(); // batchId -> { files: Map<fileId, File>, cancelled, cardEl }
 const incomingBatches = new Map(); // batchId -> { sender, files: Map<fileId, state>, dirHandle, cardEl }
 let activeOutgoingSending = false;
+let isCallOriginator = false;
+let lastLocalCipherScores = {};
+let lastPeerCipherScores = {};
+let lastFastestCipher = "AES-GCM-256";
+let pendingFileSendList = null;
+let bgBenchmarkDoneEpoch = -1;
 let saveDialogQueue = Promise.resolve();
 let pendingOpenConfirm = null; // { downloadId, fileName }
 
@@ -2031,7 +2037,93 @@ async function waitForBufferDrain(dc) {
   }
 }
 
+async function runBackgroundCipherProbe(epoch) {
+  if (bgBenchmarkDoneEpoch === epoch) return;
+  if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) return;
+  bgBenchmarkDoneEpoch = epoch;
+  try {
+    addSystemMessage("Background probe: benchmarking peer ciphers & latency...");
+    const t0 = performance.now();
+    await sendEncryptedControl({ kind: "ping", ts: Date.now() });
+    const myScores = await CryptoLayer.benchmarkFileCiphers();
+    lastLocalCipherScores = myScores || {};
+    const rttEst = Math.max(1, Math.round(performance.now() - t0));
+    await sendEncryptedControl({
+      kind: "cipher-probe-init",
+      scores: lastLocalCipherScores,
+      rttMs: rttEst,
+      isOriginator: isCallOriginator
+    });
+  } catch (err) {
+    ErrorLogger.warn("CRYPTO", "Background cipher probe failed", err);
+  }
+}
+
+function showFastestCipherPrompt(fastestCipher, speedMbps, rttMs) {
+  const modal = $("fastestCipherModal");
+  const textEl = $("fastestCipherText");
+  if (!modal || !textEl) return;
+  const speedText = speedMbps > 0 ? ` (~${speedMbps.toFixed(1)} MB/s)` : "";
+  const rttText = typeof rttMs === "number" && rttMs >= 0 ? `, RTT ~${rttMs} ms` : "";
+  textEl.textContent = `Fastest cipher between peers is ${fastestCipher}${speedText}${rttText}. Set it as the default for this call?`;
+  modal.classList.remove("hidden");
+
+  $("acceptFastestCipherBtn").onclick = async () => {
+    modal.classList.add("hidden");
+    await CryptoLayer.setFileCipher(fastestCipher);
+    syncCipherSelectUI(fastestCipher);
+    await sendEncryptedControl({ kind: "file-cipher-switch", cipher: fastestCipher }).catch(() => {});
+    addSystemMessage(`Default call cipher set to fastest: ${fastestCipher}.`);
+    showToast(`Default cipher set to ${fastestCipher}`);
+  };
+  $("declineFastestCipherBtn").onclick = () => {
+    modal.classList.add("hidden");
+    addSystemMessage(`Keeping current cipher (${CryptoLayer.getFileCipher()}). You can switch anytime.`);
+  };
+}
+
+function openFileTierPicker(fileList) {
+  pendingFileSendList = Array.from(fileList || []);
+  if (pendingFileSendList.length === 0) return;
+  const modal = $("fileTierModal");
+  if (!modal) {
+    performSelectedFilesSend(pendingFileSendList, "secure");
+    return;
+  }
+  const sub = $("fileTierSubtitle");
+  if (sub) {
+    const names = pendingFileSendList.map(f => f.name).join(", ");
+    sub.textContent = `Select encryption profile for ${pendingFileSendList.length} file(s): ${names}`;
+  }
+  modal.classList.remove("hidden");
+
+  const choose = async (tier) => {
+    modal.classList.add("hidden");
+    const filesToSend = pendingFileSendList;
+    pendingFileSendList = null;
+    if (!filesToSend || filesToSend.length === 0) return;
+    await performSelectedFilesSend(filesToSend, tier);
+  };
+
+  $("tierUltraBtn").onclick = () => choose("ultra");
+  $("tierSecureBtn").onclick = () => choose("secure");
+  $("tierFastBtn").onclick = () => choose("fast");
+  $("cancelFileTierBtn").onclick = () => {
+    modal.classList.add("hidden");
+    pendingFileSendList = null;
+  };
+}
+
 async function handleSelectedFilesToSend(fileList) {
+  if (!fileList || fileList.length === 0) return;
+  if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) {
+    showToast("Connect to a peer first before sending files.");
+    return;
+  }
+  openFileTierPicker(fileList);
+}
+
+async function performSelectedFilesSend(fileList, securityTier = "secure") {
   if (!fileList || fileList.length === 0) return;
   if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) {
     showToast("Connect to a peer first before sending files.");
@@ -2039,6 +2131,15 @@ async function handleSelectedFilesToSend(fileList) {
   }
 
   const filesArr = Array.from(fileList);
+  const picked = CryptoLayer.pickFastestCipherForTier
+    ? CryptoLayer.pickFastestCipherForTier(securityTier, lastLocalCipherScores, lastPeerCipherScores)
+    : { cipher: "AES-GCM-256", score: -1 };
+  const chosenCipher = picked.cipher || "AES-GCM-256";
+  await CryptoLayer.setFileCipher(chosenCipher);
+  syncCipherSelectUI(chosenCipher);
+  sendEncryptedControl({ kind: "file-cipher-switch", cipher: chosenCipher }).catch(() => {});
+  const tierLabel = securityTier === "ultra" ? "Ultra Secure" : securityTier === "fast" ? "Less Secure but Fast" : "Secure";
+  addSystemMessage(`File transfer tier: ${tierLabel} → using ${chosenCipher}.`);
   const batchId = crypto.randomUUID();
   const filesMap = new Map();
   const offerFiles = [];
@@ -3637,6 +3738,7 @@ function setupDataChannel(dc, modeLabel = "Chat") {
     addSystemMessage(`Secure PQC connection open with ${getDisplayName(activePeerEmail)}`);
     startP2pWatchdog();
     updateActiveConnectionBanner();
+    setTimeout(() => runBackgroundCipherProbe(myDcEpoch), 600);
     if (!activeSessionId) {
       await startHistorySession(activePeerEmail, modeLabel);
     }
@@ -3821,6 +3923,42 @@ function setupDataChannel(dc, modeLabel = "Chat") {
             setPqcRekeying(false);
             syncCipherSelectUI(CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : null);
             addSystemMessage(`Encryption updated to: ${activeCipher}`);
+          }
+        } else if (data.kind === "cipher-probe-init") {
+          lastPeerCipherScores = data.scores || {};
+          const myScores = await CryptoLayer.benchmarkFileCiphers();
+          lastLocalCipherScores = myScores || {};
+          let bestCipher = "AES-GCM-256";
+          let bestScore = -1;
+          for (const name of ["AES-CTR-256", "AES-GCM-128", "AES-GCM-256"]) {
+            const ls = typeof lastLocalCipherScores[name] === "number" ? lastLocalCipherScores[name] : null;
+            const ps = typeof lastPeerCipherScores[name] === "number" ? lastPeerCipherScores[name] : null;
+            if (ls !== null && ps !== null) {
+              const combined = Math.min(ls, ps);
+              if (combined > bestScore) { bestScore = combined; bestCipher = name; }
+            }
+          }
+          lastFastestCipher = bestCipher;
+          addSystemMessage(`Background probe: fastest mutual cipher is ${bestCipher}` + (bestScore > 0 ? ` (~${bestScore.toFixed(1)} MB/s)` : "") + ".");
+          await sendEncryptedControl({
+            kind: "cipher-probe-result",
+            scores: lastLocalCipherScores,
+            fastestCipher: bestCipher,
+            speedMbps: bestScore,
+            rttMs: data.rttMs ?? -1
+          }).catch(() => {});
+          if (isCallOriginator) {
+            showFastestCipherPrompt(bestCipher, bestScore, data.rttMs ?? -1);
+          }
+        } else if (data.kind === "cipher-probe-result") {
+          lastPeerCipherScores = data.scores || {};
+          const fastest = data.fastestCipher || "AES-GCM-256";
+          const speed = typeof data.speedMbps === "number" ? data.speedMbps : -1;
+          const rtt = typeof data.rttMs === "number" ? data.rttMs : -1;
+          lastFastestCipher = fastest;
+          addSystemMessage(`Background probe complete: fastest cipher is ${fastest}` + (speed > 0 ? ` (~${speed.toFixed(1)} MB/s)` : "") + (rtt >= 0 ? `, RTT ~${rtt} ms` : "") + ".");
+          if (isCallOriginator) {
+            showFastestCipherPrompt(fastest, speed, rtt);
           }
         } else if (data.kind === "file-cipher-offer") {
           setPqcRekeying(true, "negotiating");
@@ -4339,6 +4477,7 @@ async function requestPqcConnection() {
 }
 
 async function openPqcTextOffer(peerEmail) {
+  isCallOriginator = true;
   const localPc = createPeerConnection(peerEmail);
   setupDataChannel(localPc.createDataChannel("chat"), "Chat");
 
@@ -4426,6 +4565,7 @@ async function requestAudioCall() {
 }
 
 async function startAudioOffer(peerEmail, peerNeedsAudioNegotiation = true) {
+  isCallOriginator = true;
   const alreadyConnected = Boolean(isPeerConnected(peerEmail));
   if (alreadyConnected && pc && pc.signalingState !== "closed") {
     // Upgrade or re-initiate Audio on the EXISTING secure connection (zero chat/file teardown!)
@@ -4869,6 +5009,7 @@ async function handleSignal(msg) {
         return;
       }
     } else {
+      isCallOriginator = false;
       localPc = createPeerConnection(msg.from);
     }
 
