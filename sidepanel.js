@@ -5525,17 +5525,12 @@ async function handleSignal(msg) {
     return;
   } else if (msg.type === "group-call-terminate") {
     const senderLower = String(msg.from || "").trim().toLowerCase();
-    if (activeGroupOriginator && senderLower && senderLower !== activeGroupOriginator) {
-      addSystemMessage(`Ignored termination from non-originator ${getDisplayName(senderLower)}.`);
-      return;
+    if (senderLower) {
+      activeGroupCallParticipants.delete(senderLower);
+      peerSessions.delete(senderLower);
+      renderGroupRosterAndHighlight();
+      addSystemMessage(`${getDisplayName(senderLower)} left the multi-party call (room remains active for others).`);
     }
-    activeGroupCallId = null;
-    activeGroupOriginator = null;
-    activeGroupCallParticipants.clear();
-    stopGroupLivenessLoop();
-    renderGroupRosterAndHighlight();
-    await terminateAllConnections(false, true);
-    addSystemMessage(`Multi-party call terminated by originator ${getDisplayName(senderLower)}.`);
     return;
   } else if (msg.type === "call-recording-state") {
     if ($("recordingFlashBanner")) $("recordingFlashBanner").classList.toggle("hidden", !msg.recording);
@@ -7386,8 +7381,18 @@ $("endCallOnlyFromModalBtn").addEventListener("click", async () => {
 
 $("confirmDisconnectBtn").addEventListener("click", async () => {
   $("disconnectConfirmModal").classList.add("hidden");
-  await terminateAllConnections(true);
-  addSystemMessage("Secure connection terminated.");
+  const meLower = (currentUser?.email || "").toLowerCase();
+  const targets = new Set(Array.from(activeGroupCallParticipants));
+  const grp = getSelectedGroup();
+  if (grp && Array.isArray(grp.members)) grp.members.forEach(m => targets.add(String(m).toLowerCase()));
+  for (const member of targets) {
+    if (!member || member === meLower) continue;
+    sendSignal({ type: "conference-leave", to: member, from: currentUser?.email, deviceId: myDeviceId, groupId: grp?.id || activeGroupRosterGroupId });
+  }
+  callTerminatedState = true;
+  clearGroupCallStateHard();
+  await terminateAllConnections(false, true);
+  addSystemMessage("You disconnected from the call (other members remain connected).");
 });
 
 // --- On-Demand Mic/Cam Permission Check & Prompt When Initiating Calls ---
@@ -8430,15 +8435,11 @@ function clearGroupCallStateHard() {
 
 function updateConferenceDisconnectGuard() {
   const inConf = Boolean(!callTerminatedState && (activeGroupCallId || activeGroupCallParticipants.size > 0));
-  const isOrig = isGroupOriginator();
   if ($("leaveConferenceBtn")) $("leaveConferenceBtn").classList.toggle("hidden", !inConf);
-  if ($("endMultipartyBtn")) $("endMultipartyBtn").classList.toggle("hidden", !(inConf && isOrig));
   if ($("removeCallUserBtn")) $("removeCallUserBtn").classList.toggle("hidden", !(inConf && addedByMeParticipants.size > 0));
   if ($("disconnectBtn")) {
-    $("disconnectBtn").disabled = Boolean(inConf && !isOrig);
-    $("disconnectBtn").title = (inConf && !isOrig)
-      ? `Only the originator (${getDisplayName(activeGroupOriginator)}) can terminate the multi-party call — use Leave Call`
-      : "Terminate the entire secure connection (text, files, audio, and video)";
+    $("disconnectBtn").disabled = false;
+    $("disconnectBtn").title = "Disconnect from the call (other members stay connected)";
   }
 }
 
@@ -8691,7 +8692,52 @@ if ($("saveShareCallRecordingBtn")) {
   });
 }
 
+async function addUserToMultipartyCall() {
+  const input = prompt("Enter email address of the user to add to the call:");
+  const email = String(input || "").trim().toLowerCase();
+  if (!email || !email.includes("@")) return showToast("Enter a valid email address.");
+  const meLower = (currentUser?.email || "").toLowerCase();
+  if (email === meLower) return showToast("You are already in the call.");
+  callTerminatedState = false;
+  if (!activeGroupCallId) {
+    activeGroupCallId = `call-${Date.now().toString(36)}`;
+    activeGroupOriginator = meLower;
+    activeGroupCallParticipants.add(meLower);
+  }
+  addedByMeParticipants.add(email);
+  activeGroupCallParticipants.add(email);
+  inCall = true;
+  if ($("videoStage")) $("videoStage").classList.remove("hidden");
+  if ($("disconnectBtn")) $("disconnectBtn").classList.remove("hidden");
+  syncCallButtonsUI();
+  renderGroupRosterAndHighlight();
+  const sentAt = new Date().toISOString();
+  sendSignal({
+    type: "group-call-roster",
+    to: email,
+    from: currentUser?.email,
+    groupId: activeGroupRosterGroupId || activeGroupId,
+    callId: activeGroupCallId,
+    originator: activeGroupOriginator,
+    participants: Array.from(activeGroupCallParticipants)
+  });
+  sendSignal({
+    type: "call-request",
+    to: email,
+    from: currentUser?.email,
+    callId: activeGroupCallId,
+    originator: activeGroupOriginator,
+    hasActiveP2p: false,
+    sentAt
+  });
+  addInlineJoinNotice(email);
+  showToast(`Invited ${getDisplayName(email)} to the call.`);
+}
+if ($("addUserTopBtn")) $("addUserTopBtn").addEventListener("click", addUserToMultipartyCall);
 if ($("addCallUserBtn")) {
+  $("addCallUserBtn").addEventListener("click", addUserToMultipartyCall);
+}
+if (false && $("addCallUserBtn")) {
   $("addCallUserBtn").addEventListener("click", async () => {
     const input = prompt("Enter email address of the user to add to the call:");
     const email = String(input || "").trim().toLowerCase();
@@ -8754,7 +8800,7 @@ if ($("removeCallUserBtn")) {
   });
 }
 
-if ($("endMultipartyBtn")) {
+if (false && $("endMultipartyBtn")) {
   $("endMultipartyBtn").addEventListener("click", async () => {
     if (!isGroupOriginator()) return showToast("Only the call originator can end the multi-party call.");
     const meLower = (currentUser?.email || "").toLowerCase();
