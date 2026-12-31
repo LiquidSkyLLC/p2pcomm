@@ -3325,6 +3325,9 @@ async function terminateAllConnections(notifyPeer = true, immediateClose = false
   stopP2pWatchdog();
   clearPendingTransfers();
   clearOutgoingRequestTimer();
+  activeGroupCallId = null;
+  activeGroupCallParticipants.clear();
+  renderGroupRosterAndHighlight();
 
   const oldPc = pc;
   const oldDc = dataChannel;
@@ -4693,6 +4696,14 @@ async function sendMediaUpgradeOffer(localPc, peerEmail, mode) {
 async function requestPqcConnection() {
   const peerEmail = $("peerEmailInput").value.trim();
   if (!peerEmail) return addSystemMessage("Enter or select a contact's email address first.");
+  const matchedGroup = savedGroups.find(
+    g => (g.name && g.name.toLowerCase() === peerEmail.toLowerCase()) || (g.id === activeGroupId && !peerEmail.includes("@"))
+  );
+  if (matchedGroup) {
+    activeGroupId = matchedGroup.id;
+    await connectActiveGroupMesh();
+    return;
+  }
   if (!ws || ws.readyState !== WebSocket.OPEN) {
     ErrorLogger.warn("SIGNAL", `Connect clicked while signaling offline (state=${ws ? ws.readyState : "null"})`);
     addSystemMessage("Signaling server offline — reconnecting now. Try Connect again once the dot turns green.");
@@ -5153,9 +5164,15 @@ async function handleSignal(msg) {
     await handleIncomingRelayDelivered(msg);
     return;
   } else if (msg.type === "hangup") {
+    activeGroupCallId = null;
+    activeGroupCallParticipants.clear();
+    renderGroupRosterAndHighlight();
     await terminateAllConnections(false, true);
     addSystemMessage(`${getDisplayName(msg.from)} ended the connection.`);
   } else if (msg.type === "call-end") {
+    if (msg.from) activeGroupCallParticipants.delete(String(msg.from).toLowerCase());
+    if (activeGroupCallParticipants.size === 0) activeGroupCallId = null;
+    renderGroupRosterAndHighlight();
     // Ends Audio/Video call ONLY — keeps pc, dataChannel, crypto, chat, and files LIVE!
     await endActiveCallMedia(false);
   } else if (msg.type === "request-timeout") {
@@ -8201,7 +8218,20 @@ function renderGroupRosterAndHighlight() {
       if (isPeerConnected(m)) names.push(m);
     });
   }
-  names.forEach((email) => {
+  const activeNames = names.filter((email) => {
+    const em = String(email || "").trim().toLowerCase();
+    if (!em) return false;
+    if (currentUser && em === currentUser.email.toLowerCase()) return inCall;
+    if (isPeerConnected(em)) return true;
+    const pres = onlineContacts.get(em);
+    const isOnline = Boolean(pres && pres.online && (Date.now() - pres.ts) < PRESENCE_STALE_MS);
+    return Boolean(inCall && activeGroupCallId && isOnline);
+  });
+  activeGroupCallParticipants = new Set(activeNames);
+  if (!inCall && activeNames.length === 0) {
+    activeGroupCallId = null;
+  }
+  activeNames.forEach((email) => {
     const pill = document.createElement("span");
     pill.className = "peer-flash-pill";
     pill.textContent = `● ${getDisplayName(email)}`;
