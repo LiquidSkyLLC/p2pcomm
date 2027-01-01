@@ -2195,6 +2195,13 @@ async function handleSelectedFilesToSend(fileList) {
     showToast("Connect to a peer first before sending files.");
     return;
   }
+  if (activeGroupCallId || activeGroupCallParticipants.size > 1) {
+    const syncedCipher = CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : "ML-KEM-1024+AES-GCM-256";
+    await CryptoLayer.setFileCipher(syncedCipher);
+    syncCipherSelectUI(syncedCipher);
+    await performSelectedFilesSend(fileList, "ultra");
+    return;
+  }
   openFileTierPicker(fileList);
 }
 
@@ -5515,6 +5522,9 @@ async function handleSignal(msg) {
     }
     return;
   } else if (msg.type === "group-call-roster") {
+    if (msg.cipher && CryptoLayer.setFileCipher) {
+      CryptoLayer.setFileCipher(msg.cipher).then(() => syncCipherSelectUI(msg.cipher)).catch(() => {});
+    }
     activeGroupCallId = msg.callId || msg.groupId || activeGroupCallId || "active-group-call";
     if (msg.originator) activeGroupOriginator = String(msg.originator).trim().toLowerCase();
     if (msg.groupId) activeGroupRosterGroupId = msg.groupId;
@@ -5550,13 +5560,13 @@ async function handleSignal(msg) {
     const leaver = String(msg.from || "").trim().toLowerCase();
     if (leaver) {
       activeGroupCallParticipants.delete(leaver);
+      addedByMeParticipants.delete(leaver);
       peerSessions.delete(leaver);
+      onlineContacts.delete(leaver);
     }
     renderGroupRosterAndHighlight();
+    broadcastGroupRosterSync(msg.groupId || activeGroupRosterGroupId || activeGroupId);
     addSystemMessage(`${getDisplayName(leaver)} left the conference call.`);
-    if (isGroupOriginator() && activeGroupCallId) {
-      broadcastGroupRosterSync(msg.groupId || activeGroupRosterGroupId || activeGroupId);
-    }
     return;
   } else if (msg.type === "ice") {
     if (!msg.candidate || !msg.candidate.candidate) return;
@@ -8551,7 +8561,7 @@ function renderGroupRosterAndHighlight() {
     const isActivePeer = activePeerEmail && activePeerEmail.toLowerCase() === em && isPeerConnected(em);
     const pres = onlineContacts.get(em);
     const isOnline = Boolean(pres && pres.online && (Date.now() - pres.ts) < PRESENCE_STALE_MS);
-    return Boolean(hasSession || isActivePeer || (activeGroupCallId && isOnline));
+    return Boolean(hasSession || isActivePeer || isOnline || activeGroupCallParticipants.has(em));
   });
 
   activeGroupCallParticipants = new Set(activeNames);
@@ -8692,46 +8702,93 @@ if ($("saveShareCallRecordingBtn")) {
   });
 }
 
-async function addUserToMultipartyCall() {
-  const input = prompt("Enter email address of the user to add to the call:");
-  const email = String(input || "").trim().toLowerCase();
-  if (!email || !email.includes("@")) return showToast("Enter a valid email address.");
+async function inviteEmailToMultipartyCall(email) {
+  const clean = String(email || "").trim().toLowerCase();
+  if (!clean || !clean.includes("@")) return showToast("Select a valid contact.");
   const meLower = (currentUser?.email || "").toLowerCase();
-  if (email === meLower) return showToast("You are already in the call.");
+  if (clean === meLower) return showToast("You are already in the call.");
+
   callTerminatedState = false;
   if (!activeGroupCallId) {
     activeGroupCallId = `call-${Date.now().toString(36)}`;
     activeGroupOriginator = meLower;
     activeGroupCallParticipants.add(meLower);
   }
-  addedByMeParticipants.add(email);
-  activeGroupCallParticipants.add(email);
+  addedByMeParticipants.add(clean);
+  activeGroupCallParticipants.add(clean);
   inCall = true;
   if ($("videoStage")) $("videoStage").classList.remove("hidden");
   if ($("disconnectBtn")) $("disconnectBtn").classList.remove("hidden");
   syncCallButtonsUI();
   renderGroupRosterAndHighlight();
+
+  const activeCipher = CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : "ML-KEM-1024+AES-GCM-256";
   const sentAt = new Date().toISOString();
   sendSignal({
     type: "group-call-roster",
-    to: email,
+    to: clean,
     from: currentUser?.email,
     groupId: activeGroupRosterGroupId || activeGroupId,
     callId: activeGroupCallId,
     originator: activeGroupOriginator,
+    cipher: activeCipher,
     participants: Array.from(activeGroupCallParticipants)
   });
   sendSignal({
     type: "call-request",
-    to: email,
+    to: clean,
     from: currentUser?.email,
     callId: activeGroupCallId,
     originator: activeGroupOriginator,
+    cipher: activeCipher,
     hasActiveP2p: false,
     sentAt
   });
-  addInlineJoinNotice(email);
-  showToast(`Invited ${getDisplayName(email)} to the call.`);
+  broadcastGroupRosterSync(activeGroupRosterGroupId || activeGroupId);
+  addInlineJoinNotice(clean);
+  showToast(`Invited ${getDisplayName(clean)} to the call (cipher synced: ${activeCipher}).`);
+}
+
+async function addUserToMultipartyCall() {
+  const meLower = (currentUser?.email || "").toLowerCase();
+  const candidates = getAllKnownContactEmails().filter(e => e !== meLower && !activeGroupCallParticipants.has(e));
+  if (candidates.length === 0) {
+    return showToast("No additional saved contacts available to add.");
+  }
+  const modal = $("addCallUserModal");
+  const list = $("addCallUserList");
+  if (!modal || !list) {
+    return inviteEmailToMultipartyCall(candidates[0]);
+  }
+  list.innerHTML = "";
+  candidates.forEach((email, idx) => {
+    const row = document.createElement("label");
+    row.className = "contact-pick-row";
+    const chk = document.createElement("input");
+    chk.type = "checkbox";
+    chk.value = email;
+    if (idx === 0) chk.checked = true;
+    const info = document.createElement("div");
+    info.className = "contact-pick-info";
+    const nm = document.createElement("span");
+    nm.className = "contact-pick-name";
+    nm.textContent = getDisplayName(email);
+    const em = document.createElement("span");
+    em.className = "contact-pick-email";
+    em.textContent = email;
+    info.append(nm, em);
+    row.append(chk, info);
+    list.appendChild(row);
+  });
+  modal.classList.remove("hidden");
+  $("cancelAddCallUserBtn").onclick = () => modal.classList.add("hidden");
+  $("confirmAddCallUserBtn").onclick = async () => {
+    const chosen = Array.from(list.querySelectorAll('input[type="checkbox"]:checked')).map(el => el.value.toLowerCase());
+    modal.classList.add("hidden");
+    for (const email of chosen) {
+      await inviteEmailToMultipartyCall(email);
+    }
+  };
 }
 if ($("addUserTopBtn")) $("addUserTopBtn").addEventListener("click", addUserToMultipartyCall);
 if ($("addCallUserBtn")) {
