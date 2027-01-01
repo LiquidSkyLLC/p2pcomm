@@ -5441,9 +5441,23 @@ async function handleSignal(msg) {
     addSystemMessage(`Message delivery ACK from ${getDisplayName(msg.from)}.`);
     return;
   } else if (msg.type === "group-terminate-request") {
+    const senderLower = String(msg.from || "").trim().toLowerCase();
+    const meLower = (currentUser?.email || "").trim().toLowerCase();
+    const targetLower = String(msg.target || "").trim().toLowerCase();
+    const isTargetedAtMe = !targetLower || targetLower === meLower;
+    const isFromHost = activeGroupOriginator && senderLower === activeGroupOriginator.toLowerCase();
     sendSignal({ type: "group-terminate-ack", to: msg.from, from: currentUser?.email, groupId: msg.groupId || null });
-    await terminateAllConnections(false, true);
-    addSystemMessage(`Connection terminated by ${getDisplayName(msg.from)} (ACK sent).`);
+    if (isTargetedAtMe && (isFromHost || !activeGroupCallId)) {
+      await terminateAllConnections(false, true);
+      addSystemMessage(`Connection terminated by ${getDisplayName(msg.from)} (ACK sent).`);
+    } else if (senderLower) {
+      groupMeshState.connected.delete(senderLower);
+      activeGroupCallParticipants.delete(senderLower);
+      peerSessions.delete(senderLower);
+      syncGroupFlashingRoster(false);
+      renderGroupRosterAndHighlight();
+      addSystemMessage(`${getDisplayName(msg.from)} left/terminated their side (ACK sent; group remains active).`);
+    }
     return;
   } else if (msg.type === "group-terminate-ack") {
     const em = String(msg.from || "").trim().toLowerCase();
@@ -5727,9 +5741,12 @@ async function handleSignal(msg) {
     activeGroupCallId = msg.callId || msg.groupId || activeGroupCallId || "active-group-call";
     if (msg.originator) activeGroupOriginator = String(msg.originator).trim().toLowerCase();
     if (msg.groupId) activeGroupRosterGroupId = msg.groupId;
-    activeGroupCallParticipants = new Set(
-      (Array.isArray(msg.participants) ? msg.participants : []).map(e => String(e || "").trim().toLowerCase()).filter(Boolean)
-    );
+    const parts = (Array.isArray(msg.participants) ? msg.participants : []).map(e => String(e || "").trim().toLowerCase()).filter(Boolean);
+    activeGroupCallParticipants = new Set(parts);
+    const meLower = (currentUser?.email || "").trim().toLowerCase();
+    parts.forEach(p => { if (p && p !== meLower) groupMeshState.connected.add(p); });
+    callTerminatedState = false;
+    syncGroupFlashingRoster(false);
     renderGroupRosterAndHighlight();
     return;
   } else if (msg.type === "group-call-terminate") {
@@ -7888,6 +7905,7 @@ function renderGroupsBar() {
     chip.onclick = () => {
       activeGroupId = activeGroupId === g.id ? null : g.id;
       renderGroupsBar();
+      syncGroupFlashingRoster(false);
       showToast(activeGroupId ? `Active group: ${g.name}` : "Cleared active group");
     };
     chips.appendChild(chip);
@@ -8034,7 +8052,16 @@ function syncGroupFlashingRoster(allDoneBanner = false) {
   rosterEl.innerHTML = "";
 
   const meLower = (currentUser?.email || "").trim().toLowerCase();
+  const grp = getSelectedGroup();
   const displaySet = new Set(Array.from(groupMeshState.connected));
+  if (grp && Array.isArray(grp.members)) {
+    grp.members.forEach(m => {
+      const em = String(m || "").trim().toLowerCase();
+      if (em && em !== meLower && (groupMeshState.connected.has(em) || peerSessions.has(em))) {
+        displaySet.add(em);
+      }
+    });
+  }
   if (meLower && displaySet.size > 0) displaySet.add(meLower);
 
   const pills = Array.from(displaySet).map((em) => {
@@ -8988,7 +9015,7 @@ function renderGroupRosterAndHighlight() {
   if (!rosterEl) return;
   rosterEl.innerHTML = "";
 
-  if (callTerminatedState || (!inCall && !activeGroupCallId)) {
+  if (callTerminatedState && groupMeshState.connected.size === 0 && !inCall && !activeGroupCallId) {
     activeGroupCallParticipants.clear();
     stopGroupLivenessLoop();
     updateConferenceDisconnectGuard();
@@ -8996,9 +9023,10 @@ function renderGroupRosterAndHighlight() {
   }
 
   const meLower = (currentUser?.email || "").toLowerCase();
-  const candidateSet = new Set(
-    Array.from(activeGroupCallParticipants).map(e => String(e || "").trim().toLowerCase()).filter(Boolean)
-  );
+  const candidateSet = new Set([
+    ...Array.from(activeGroupCallParticipants),
+    ...Array.from(groupMeshState.connected)
+  ].map(e => String(e || "").trim().toLowerCase()).filter(Boolean));
   for (const [email, info] of peerSessions.entries()) {
     if (info && info.dc && info.dc.readyState === "open") {
       candidateSet.add(email.toLowerCase());
