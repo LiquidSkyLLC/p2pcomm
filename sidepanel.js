@@ -4048,6 +4048,12 @@ function setupDataChannel(dc, modeLabel = "Chat", peerEmail = null) {
     if (dataChannel !== localDc || dcEpoch !== myDcEpoch) return;
     lastPeerActivityTs = Date.now();
     if (activePeerEmail) registerPeerSession(activePeerEmail, { pc, dc: localDc, cryptoReady: CryptoLayer.isReady(), suite: CryptoLayer.getSuite(), fingerprint: CryptoLayer.getFingerprint(), lastActivityTs: lastPeerActivityTs });
+    if (activePeerEmail) {
+      const pLower = String(activePeerEmail).trim().toLowerCase();
+      verifiedPqPeers.add(pLower);
+      pqRehandshakeAttempts.delete(pLower);
+    }
+    syncCipherLockUI();
     addSystemMessage(`Secure PQC connection open with ${getDisplayName(activePeerEmail)}`);
     startP2pWatchdog();
     if (activePeerEmail && CryptoLayer.getFileCipher) {
@@ -4164,13 +4170,22 @@ function setupDataChannel(dc, modeLabel = "Chat", peerEmail = null) {
             consecutiveDecryptErrs = 0;
             const peerKey = String(activePeerEmail || "").trim().toLowerCase();
             if (peerKey && groupMeshState.members.has(peerKey)) {
+              const tries = pqRehandshakeAttempts.get(peerKey) || 0;
               CryptoLayer.resetPeer(peerKey);
+              verifiedPqPeers.delete(peerKey);
               groupMeshState.connected.delete(peerKey);
               peerSessions.delete(peerKey);
               syncGroupFlashingRoster(false);
               renderGroupRosterAndHighlight();
-              addSystemMessage(`Key mismatch for ${getDisplayName(peerKey)} — resetting peer session & re-handshaking.`);
-              scheduleGroupMemberReconnect(peerKey);
+              syncCipherLockUI();
+              if (tries < 1) {
+                pqRehandshakeAttempts.set(peerKey, tries + 1);
+                addSystemMessage(`ML-KEM key mismatch for ${getDisplayName(peerKey)} — running 1 clean re-handshake.`);
+                openPqcTextOffer(peerKey).catch(() => {});
+              } else {
+                addSystemMessage(`Key mismatch persisted for ${getDisplayName(peerKey)} — scheduled reconnect.`);
+                scheduleGroupMemberReconnect(peerKey);
+              }
             } else {
               ErrorLogger.warn("CRYPTO", "Repeated decryptText failures — tearing down stale session for clean re-handshake");
               await terminateAllConnections(false, true);
@@ -7953,6 +7968,13 @@ if ($("cipherSelect")) {
       addSystemMessage("Cipher switch queued until current file transfer finishes...");
       while (activeOutgoingSending) { await new Promise(r => setTimeout(r, 250)); }
     }
+    if (!isPqMeshVerified()) {
+      e.target.value = "ML-KEM-1024+AES-GCM-256";
+      syncCipherLockUI();
+      showToast("Cipher change blocked until all peers establish & verify ML-KEM connection.", 4000);
+      addSystemMessage("Cipher change blocked: waiting for solid ML-KEM verification across all users.");
+      return;
+    }
     await CryptoLayer.setFileCipher(targetCipher);
     syncCipherSelectUI(targetCipher);
     await Vault.setLocal("selectedCipher", targetCipher).catch(() => {});
@@ -7993,6 +8015,55 @@ if ($("cipherSelect")) {
   });
 }
 
+
+
+// --- v2.7.105: ML-KEM PQ Mesh Verification Gate & Broadcast Cipher Switch ---
+const pqRehandshakeAttempts = new Map(); // peerLower -> count
+const verifiedPqPeers = new Set(); // peerLower confirmed ML-KEM verified
+
+function getExpectedGroupPeers() {
+  const meLower = (currentUser?.email || "").trim().toLowerCase();
+  const grp = getSelectedGroup();
+  const peers = new Set();
+  if (grp && Array.isArray(grp.members)) {
+    grp.members.forEach(m => {
+      const em = String(m || "").trim().toLowerCase();
+      if (em && em !== meLower) peers.add(em);
+    });
+  }
+  for (const em of groupMeshState.connected) {
+    if (em && em !== meLower) peers.add(em);
+  }
+  if (peers.size === 0 && activePeerEmail) {
+    const p = String(activePeerEmail).trim().toLowerCase();
+    if (p && p !== meLower) peers.add(p);
+  }
+  return Array.from(peers);
+}
+
+function isPqMeshVerified() {
+  const peers = getExpectedGroupPeers();
+  if (peers.length === 0) return false;
+  return peers.every((em) => {
+    const sess = peerSessions.get(em);
+    const dcOpen = Boolean(sess && sess.dc && sess.dc.readyState === "open");
+    const ready = Boolean(CryptoLayer.isReady(em) || CryptoLayer.isReady());
+    const suite = CryptoLayer.getSuite(em) || CryptoLayer.getSuite() || "";
+    const isPq = suite.includes("ML-KEM") || verifiedPqPeers.has(em);
+    return dcOpen && ready && isPq;
+  });
+}
+
+function syncCipherLockUI() {
+  const sel = $("cipherSelect");
+  if (!sel) return;
+  const peers = getExpectedGroupPeers();
+  const verified = peers.length > 0 && isPqMeshVerified();
+  sel.disabled = !verified;
+  sel.title = verified
+    ? "All peers ML-KEM verified — select a cipher to signal all users"
+    : "Locked to ML-KEM PQ cipher until all peers establish & verify connection";
+}
 
 function registerPeerSession(email, sessionInfo) {
   if (!email) return;
