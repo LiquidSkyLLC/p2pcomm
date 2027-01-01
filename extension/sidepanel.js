@@ -3575,6 +3575,23 @@ function startP2pWatchdog() {
     const dcOpen = watchDc && watchDc.readyState === "open";
     const pcBroken = !watchPc || watchPc.connectionState === "failed" || watchPc.connectionState === "closed";
     if (!dcOpen || !CryptoLayer.isReady() || pcBroken) {
+      const otherOpenChs = getOpenPeerChannels().filter(c => c.dc !== watchDc);
+      const meshRemotes = (typeof ConferenceMesh !== "undefined" && ConferenceMesh?.getRemotePeers)
+        ? ConferenceMesh.getRemotePeers()
+        : [];
+      if (otherOpenChs.length > 0 || meshRemotes.length > 0 || peerConnections.size > 0) {
+        stopP2pWatchdog();
+        const promoted = otherOpenChs[0] || null;
+        if (promoted) {
+          activePeerEmail = promoted.email;
+          dataChannel = promoted.dc;
+          if (promoted.pc) pc = promoted.pc;
+          startP2pWatchdog();
+        }
+        ErrorLogger.warn("WEBRTC", `Watchdog deferred teardown (remainingCh=${otherOpenChs.length}, meshPeers=${meshRemotes.length})`);
+        addSystemMessage("Active peer channel dropped — keeping conference mesh & relay alive.");
+        return;
+      }
       stopP2pWatchdog();
       ErrorLogger.warn("WEBRTC", `Watchdog teardown (dc=${watchDc?.readyState}, pc=${watchPc?.connectionState}, crypto=${CryptoLayer.isReady()})`);
       await terminateAllConnections(false, true);
@@ -6711,9 +6728,12 @@ async function sendMessage() {
     targets.set(activeKey || "__default__", dataChannel);
   }
 
-  const meshPeersForFallback = (typeof ConferenceMesh !== "undefined" && ConferenceMesh?.getRemotePeers)
-    ? ConferenceMesh.getRemotePeers().filter(p => p && p !== meLower)
-    : [];
+  const meshPeersForFallback = Array.from(new Set([
+    ...((typeof ConferenceMesh !== "undefined" && ConferenceMesh?.getRemotePeers) ? ConferenceMesh.getRemotePeers() : []),
+    ...((activeGroupId ? (savedGroups.find(g => g.id === activeGroupId)?.members || []) : [])),
+    ...Array.from(activeGroupCallParticipants || []),
+    ...Array.from(peerSessions.keys())
+  ])).map(p => String(p || "").trim().toLowerCase()).filter(p => p && p !== meLower);
   if (targets.size === 0 && meshPeersForFallback.length === 0) {
     ErrorLogger.warn("CHAT", "Send blocked: no ready peer DataChannel", {
       activePeerEmail,
@@ -6746,9 +6766,8 @@ async function sendMessage() {
     return;
   }
 
-  // Relay fallback for conference peers that are in the mesh but not yet PQC-ready on a DataChannel
-  const meshPeers = ConferenceMesh.getRemotePeers().filter(p => p && p !== meLower);
-  for (const p of meshPeers) {
+  // Relay fallback for conference/group peers that are not yet PQC-ready on a DataChannel
+  for (const p of meshPeersForFallback) {
     if (!targets.has(p)) {
       sendSignal({ type: "group-chat-relay", to: p, from: currentUser.email, conferenceId: activeGroupCallId || null, payload: payloadObj });
     }
