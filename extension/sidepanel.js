@@ -6125,6 +6125,66 @@ async function handleSignal(msg) {
   } else if (msg.type === "relay-delivered") {
     await handleIncomingRelayDelivered(msg);
     return;
+  } else if (msg.type === "group-typing-relay") {
+    const sender = msg.from || msg.sender;
+    if (sender && String(sender).toLowerCase() !== String(currentUser?.email || "").toLowerCase()) {
+      $("typingUser").textContent = `${getDisplayName(sender)} is typing`;
+      $("typingIndicator").classList.remove("hidden");
+      clearTimeout(remoteTypingTimer);
+      remoteTypingTimer = setTimeout(() => $("typingIndicator").classList.add("hidden"), 2500);
+    }
+    return;
+  } else if (msg.type === "cipher-change-propose") {
+    const propId = msg.proposalId;
+    const targetCipher = normalizeSessionCipherValue(msg.cipher);
+    const fromPeer = String(msg.from || "").trim().toLowerCase();
+    if (!propId || !fromPeer) return;
+    const ackOk = Boolean(targetCipher);
+    sendSignal({
+      type: "cipher-change-ack",
+      to: msg.from,
+      from: currentUser?.email,
+      proposalId: propId,
+      cipher: targetCipher,
+      accepted: ackOk
+    });
+    if (ackOk) {
+      addSystemMessage(`Cipher proposal verified (${targetCipher}) for ${getDisplayName(fromPeer)} — awaiting commit.`);
+    }
+    return;
+  } else if (msg.type === "cipher-change-ack") {
+    const p = pendingCipherQuorum.get(msg.proposalId);
+    if (p) {
+      const peerEm = String(msg.from || "").trim().toLowerCase();
+      if (msg.accepted && normalizeSessionCipherValue(msg.cipher) === p.cipher) {
+        p.acked.add(peerEm);
+      } else {
+        p.rejected.add(peerEm);
+      }
+      if (typeof p.check === "function") p.check();
+    }
+    return;
+  } else if (msg.type === "cipher-change-commit") {
+    const targetCipher = normalizeSessionCipherValue(msg.cipher);
+    const verifiedPeers = Array.isArray(msg.verifiedPeers) ? msg.verifiedPeers : [];
+    cipherEpoch = Math.max(cipherEpoch, Number(msg.epoch || 0));
+    cipherHandshakeDone = true;
+    await CryptoLayer.setFileCipher(targetCipher);
+    const sel = $("cipherSelect");
+    if (sel) sel.value = targetCipher;
+    syncCipherSelectUI(targetCipher);
+    setPqcRekeying(false);
+    addSystemMessage(`Cipher handshake verified across all ${Math.max(1, verifiedPeers.length)} peer(s): ${targetCipher}`);
+    return;
+  } else if (msg.type === "cipher-change-abort") {
+    const revertCipher = normalizeSessionCipherValue(msg.revertCipher || "ML-KEM-1024+AES-GCM-256");
+    await CryptoLayer.setFileCipher(revertCipher);
+    const sel = $("cipherSelect");
+    if (sel) sel.value = revertCipher;
+    syncCipherSelectUI(revertCipher);
+    setPqcRekeying(false);
+    addSystemMessage(`Cipher change aborted by ${getDisplayName(msg.from)} — reverted to ${revertCipher}.`);
+    return;
   } else if (msg.type === "group-chat-relay" && msg.payload) {
     const p = msg.payload;
     addChatMessage({ id: p.id, sender: p.sender || msg.from, text: p.text, isMe: false });
@@ -6794,14 +6854,33 @@ $("msgInput").addEventListener("keydown", (e) => {
     sendMessage();
     return;
   }
-  if (dataChannel && dataChannel.readyState === "open" && CryptoLayer.isReady() && !typingTimer) {
-    const payload = JSON.stringify({ kind: "typing", sender: currentUser.email });
-    CryptoLayer.encryptText(payload, activePeerEmail || null)
-      .then(enc => {
-        if (dataChannel && dataChannel.readyState === "open") dataChannel.send(enc);
-      })
-      .catch(() => {});
-    typingTimer = setTimeout(() => { typingTimer = null; }, 1500);
+  if (!typingTimer && currentUser?.email) {
+    const meLower = String(currentUser.email).trim().toLowerCase();
+    const typingObj = { kind: "typing", sender: currentUser.email, ts: Date.now() };
+    const openChs = getOpenPeerChannels();
+    const sentDcPeers = new Set();
+    for (const ch of openChs) {
+      const peerEm = String(ch?.email || "").trim().toLowerCase();
+      if (!peerEm || peerEm === meLower || !ch.dc || ch.dc.readyState !== "open") continue;
+      if (CryptoLayer.isReady(peerEm)) {
+        CryptoLayer.encryptText(JSON.stringify(typingObj), peerEm)
+          .then(enc => { if (ch.dc && ch.dc.readyState === "open") ch.dc.send(enc); })
+          .catch(() => {});
+        sentDcPeers.add(peerEm);
+      }
+    }
+    const meshPeers = Array.from(new Set([
+      ...((typeof ConferenceMesh !== "undefined" && ConferenceMesh?.getRemotePeers) ? ConferenceMesh.getRemotePeers() : []),
+      ...((activeGroupId ? (savedGroups.find(g => g.id === activeGroupId)?.members || []) : [])),
+      ...Array.from(activeGroupCallParticipants || []),
+      ...Array.from(peerSessions.keys())
+    ])).map(p => String(p || "").trim().toLowerCase()).filter(p => p && p !== meLower);
+    for (const p of meshPeers) {
+      if (!sentDcPeers.has(p)) {
+        sendSignal({ type: "group-typing-relay", to: p, from: currentUser.email, groupId: activeGroupId || null, ts: typingObj.ts });
+      }
+    }
+    typingTimer = setTimeout(() => { typingTimer = null; }, 1200);
   }
 });
 
@@ -8700,20 +8779,123 @@ async function syncCipherAcrossGroupAndPeers(targetCipher, reason = "sync") {
   }
 }
 
+const pendingCipherQuorum = new Map();
+
+function getAllActiveRemotePeers() {
+  const meLower = String(currentUser?.email || "").trim().toLowerCase();
+  const peers = new Set();
+  if (typeof ConferenceMesh !== "undefined" && ConferenceMesh?.getRemotePeers) {
+    ConferenceMesh.getRemotePeers().forEach(p => { if (p && p !== meLower) peers.add(String(p).toLowerCase()); });
+  }
+  getOpenPeerChannels().forEach(c => {
+    const em = String(c?.email || "").trim().toLowerCase();
+    if (em && em !== meLower) peers.add(em);
+  });
+  (activeGroupId ? (savedGroups.find(g => g.id === activeGroupId)?.members || []) : []).forEach(m => {
+    const em = String(m || "").trim().toLowerCase();
+    if (em && em !== meLower) peers.add(em);
+  });
+  if (activePeerEmail) {
+    const p = String(activePeerEmail).trim().toLowerCase();
+    if (p && p !== meLower) peers.add(p);
+  }
+  return Array.from(peers);
+}
+
 if ($("cipherSelect")) {
   $("cipherSelect").addEventListener("change", async (e) => {
-    const chosen = getActiveSelectedCipher();
-    e.target.value = chosen;
+    const prevCipher = normalizeSessionCipherValue(CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : "ML-KEM-1024+AES-GCM-256");
+    const chosen = normalizeSessionCipherValue(e.target.value);
+    const remotes = getAllActiveRemotePeers();
+
+    if (remotes.length === 0) {
+      await CryptoLayer.setFileCipher(chosen);
+      await Vault.setLocal("selectedCipher", chosen).catch(() => {});
+      syncCipherSelectUI(chosen);
+      addSystemMessage(`Cipher set locally to ${chosen} (no connected peers).`);
+      return;
+    }
+
+    const proposalId = `cprop-${++cipherEpoch}-${Date.now().toString(36)}`;
+    e.target.disabled = true;
+    setPqcRekeying(true, "verifying all peers...");
+    addSystemMessage(`Proposing cipher ${chosen} to ${remotes.length} peer(s) — awaiting handshake & verification from all...`);
+
+    const quorumResult = await new Promise((resolve) => {
+      const rec = {
+        proposalId,
+        cipher: chosen,
+        required: new Set(remotes),
+        acked: new Set(),
+        rejected: new Set(),
+        check: null
+      };
+      const done = (ok) => {
+        clearTimeout(timer);
+        pendingCipherQuorum.delete(proposalId);
+        resolve(ok);
+      };
+      rec.check = () => {
+        if (rec.rejected.size > 0) return done(false);
+        const allOk = Array.from(rec.required).every(peer => rec.acked.has(peer));
+        if (allOk) return done(true);
+      };
+      const timer = setTimeout(() => done(false), 6000);
+      pendingCipherQuorum.set(proposalId, rec);
+
+      for (const peer of remotes) {
+        sendSignal({
+          type: "cipher-change-propose",
+          to: peer,
+          from: currentUser?.email,
+          proposalId,
+          cipher: chosen,
+          epoch: cipherEpoch,
+          participants: [currentUser?.email, ...remotes]
+        });
+      }
+    });
+
+    e.target.disabled = false;
+    if (!quorumResult) {
+      e.target.value = prevCipher;
+      await CryptoLayer.setFileCipher(prevCipher);
+      syncCipherSelectUI(prevCipher);
+      setPqcRekeying(false);
+      for (const peer of remotes) {
+        sendSignal({
+          type: "cipher-change-abort",
+          to: peer,
+          from: currentUser?.email,
+          proposalId,
+          revertCipher: prevCipher
+        });
+      }
+      addSystemMessage(`Cipher handshake timed out or was rejected — reverted all peers to ${prevCipher}.`);
+      showToast(`Cipher change aborted — not all peers verified.`, 4000);
+      return;
+    }
+
+    cipherHandshakeDone = true;
     await CryptoLayer.setFileCipher(chosen);
     await Vault.setLocal("selectedCipher", chosen).catch(() => {});
     syncCipherSelectUI(chosen);
-    showToast(`Transfer cipher set to ${chosen}`, 3000);
-    addSystemMessage(`Cipher selection updated to ${chosen}.`);
-    cipherHandshakeDone = false;
-    const nonce = `${myDeviceId}-${++cipherEpoch}-${Date.now().toString(36)}`;
-    if (dataChannel && dataChannel.readyState === "open" && CryptoLayer.isReady()) {
-      sendEncryptedControl({ kind: "cipher-handshake", cipher: chosen, epoch: cipherEpoch, nonce }).catch(() => {});
+    setPqcRekeying(false);
+    const verifiedList = [String(currentUser?.email || "").toLowerCase(), ...remotes].filter(Boolean);
+    for (const peer of remotes) {
+      sendSignal({
+        type: "cipher-change-commit",
+        to: peer,
+        from: currentUser?.email,
+        proposalId,
+        cipher: chosen,
+        epoch: cipherEpoch,
+        verifiedPeers: verifiedList
+      });
     }
+    broadcastEncryptedControlToPeers({ kind: "file-cipher-switch", cipher: chosen, epoch: cipherEpoch }).catch(() => {});
+    addSystemMessage(`Cipher handshake verified across all ${verifiedList.length} peer(s): ${chosen}`);
+    showToast(`All ${verifiedList.length} peers verified ${chosen}`, 3500);
     return;
     const targetCipher = e.target.value;
     if (activeOutgoingSending) {
