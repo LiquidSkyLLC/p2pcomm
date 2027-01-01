@@ -4150,10 +4150,18 @@ function setupDataChannel(dc, modeLabel = "Chat") {
 
         let data;
         try {
-          const raw = await CryptoLayer.decryptText(rawData);
+          const raw = await CryptoLayer.decryptText(rawData, activePeerEmail);
           data = JSON.parse(raw);
+          consecutiveDecryptErrs = 0;
         } catch (err) {
+          consecutiveDecryptErrs++;
           ErrorLogger.capture("CRYPTO", "Failed to decrypt incoming DataChannel text message", err);
+          if (consecutiveDecryptErrs >= 3 && dataChannel === localDc && dcEpoch === myDcEpoch) {
+            consecutiveDecryptErrs = 0;
+            ErrorLogger.warn("CRYPTO", `Repeated decryptText failures (${3}) — tearing down stale session for clean re-handshake`);
+            await terminateAllConnections(false, true);
+            addSystemMessage("Encryption key mismatch detected — connection reset. Reconnect to re-handshake.");
+          }
           return;
         }
 
@@ -4986,12 +4994,13 @@ async function openPqcTextOffer(peerEmail) {
   setupDataChannel(localPc.createDataChannel("chat"), "Chat");
 
   try {
-    const pqcInit = await CryptoLayer.createHandshakeInit();
+    const handshakeId = `${pcEpoch}-${Date.now().toString(36)}`;
+    const pqcInit = await CryptoLayer.createHandshakeInit(peerEmail);
     if (pc !== localPc || localPc.signalingState === "closed") return;
     const offer = await localPc.createOffer();
     if (pc !== localPc || localPc.signalingState !== "stable") return;
     await localPc.setLocalDescription(offer);
-    sendSignal({ type: "offer", to: peerEmail, from: currentUser.email, offer, mode: "text", pqcInit });
+    sendSignal({ type: "offer", to: peerEmail, from: currentUser.email, offer, mode: "text", pqcInit, handshakeId });
   } catch (err) {
     console.warn("Secure Comm: openPqcTextOffer failed:", localPc.signalingState, err?.name, err?.message);
     addSystemMessage(`Connection offer failed: ${err?.name || "Error"}`);
@@ -5648,15 +5657,19 @@ async function handleSignal(msg) {
     }
 
     const offerEpoch = pcEpoch;
+    const offerHandshakeId = msg.handshakeId || `${offerEpoch}-${msg.from}`;
     let pqcResp = null;
     if (!isMediaUpgrade && msg.pqcInit) {
       try {
-        pqcResp = await CryptoLayer.respondHandshake(msg.pqcInit);
+        pqcResp = await CryptoLayer.respondHandshake(msg.pqcInit, msg.from);
       } catch (err) {
         addSystemMessage("Encryption handshake failed: " + err.message);
         return;
       }
-      if (pc !== localPc || pcEpoch !== offerEpoch || localPc.signalingState === "closed") return;
+      if (pc !== localPc || pcEpoch !== offerEpoch || localPc.signalingState === "closed") {
+        ErrorLogger.warn("CRYPTO", `Dropped stale offer handshake (${offerHandshakeId}) after epoch change`);
+        return;
+      }
     }
 
     try {
@@ -5729,12 +5742,15 @@ async function handleSignal(msg) {
     const answerEpoch = pcEpoch;
     if (msg.pqcResp) {
       try {
-        await CryptoLayer.finalizeHandshake(msg.pqcResp);
+        await CryptoLayer.finalizeHandshake(msg.pqcResp, msg.from);
       } catch (err) {
         addSystemMessage("Encryption handshake failed: " + err.message);
         return;
       }
-      if (pc !== localPc || pcEpoch !== answerEpoch || localPc.signalingState !== "have-local-offer") return;
+      if (pc !== localPc || pcEpoch !== answerEpoch || localPc.signalingState !== "have-local-offer") {
+        ErrorLogger.warn("CRYPTO", `Dropped stale answer handshake at epoch ${answerEpoch}`);
+        return;
+      }
     }
     try {
       await localPc.setRemoteDescription(new RTCSessionDescription(msg.answer));

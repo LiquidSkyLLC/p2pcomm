@@ -25,8 +25,46 @@ let myEcdhKeyPair = null;
 let sessionAesKey = null;
 let sessionFingerprint = null;
 let activeSuite = "None";
+const peerCryptoSessions = new Map();
 const transformedSenders = new WeakSet();
 const transformedReceivers = new WeakSet();
+
+function normPeerId(peerId) {
+  return String(peerId || "").trim().toLowerCase();
+}
+
+function getPeerCryptoState(peerId, create = false) {
+  const k = normPeerId(peerId);
+  if (!k) return null;
+  let st = peerCryptoSessions.get(k);
+  if (!st && create) {
+    st = {
+      myKeys: null,
+      myEcdhKeyPair: null,
+      sessionAesKey: null,
+      sessionFingerprint: null,
+      activeSuite: "None",
+      negotiatedFileCipher: "ML-KEM-1024+AES-GCM-256",
+      sessionFileAesKey: null,
+      sessionFileCtrKey: null,
+      sessionFileGcm128Key: null,
+      sessionFileRawSecret: null
+    };
+    peerCryptoSessions.set(k, st);
+  }
+  return st || null;
+}
+
+function resolveAesKeyForPeer(peerId) {
+  const st = getPeerCryptoState(peerId, false);
+  return (st && st.sessionAesKey) || sessionAesKey;
+}
+
+function resolveRawSecretForPeer(peerId) {
+  const st = getPeerCryptoState(peerId, false);
+  if (st && st.sessionFileRawSecret) return st.sessionFileRawSecret;
+  return sessionFileRawSecret;
+}
 
 
 // --- Adaptive File Transfer Encryption Negotiation (benchmarks peer-supported ciphers) ---
@@ -182,17 +220,34 @@ async function deriveAesKey(sharedSecretBytes, suiteName) {
 }
 
 export const CryptoLayer = {
-  isReady() {
+  isReady(peerId = null) {
+    if (peerId) {
+      const st = getPeerCryptoState(peerId, false);
+      if (st && st.sessionAesKey) return true;
+    }
     return sessionAesKey !== null;
   },
-  getFingerprint() {
+  getFingerprint(peerId = null) {
+    if (peerId) {
+      const st = getPeerCryptoState(peerId, false);
+      if (st && st.sessionFingerprint) return st.sessionFingerprint;
+    }
     return sessionFingerprint;
   },
-  getSuite() {
+  getSuite(peerId = null) {
+    if (peerId) {
+      const st = getPeerCryptoState(peerId, false);
+      if (st && st.activeSuite && st.activeSuite !== "None") return st.activeSuite;
+    }
     return activeSuite;
   },
-  getRawSecret() {
-    return sessionFileRawSecret ? sessionFileRawSecret.slice() : null;
+  getRawSecret(peerId = null) {
+    const raw = resolveRawSecretForPeer(peerId);
+    return raw ? raw.slice() : null;
+  },
+  resetPeer(peerId) {
+    const k = normPeerId(peerId);
+    if (k) peerCryptoSessions.delete(k);
   },
   reset() {
     myKeys = null;
@@ -203,31 +258,48 @@ export const CryptoLayer = {
     negotiatedFileCipher = "ML-KEM-1024+AES-GCM-256";
     sessionFingerprint = null;
     activeSuite = "None";
+    peerCryptoSessions.clear();
   },
 
-  async createHandshakeInit() {
-    // Always generate an ECDH-P384 fallback keypair so peers without ml-kem.bundle.js can still connect seamlessly
-    myEcdhKeyPair = await crypto.subtle.generateKey(
+  async createHandshakeInit(peerId = null) {
+    const ecdhKp = await crypto.subtle.generateKey(
       { name: "ECDH", namedCurve: "P-384" },
       true,
       ["deriveBits"]
     );
-    const rawEcdh = new Uint8Array(await crypto.subtle.exportKey("raw", myEcdhKeyPair.publicKey));
+    myEcdhKeyPair = ecdhKp;
+    const rawEcdh = new Uint8Array(await crypto.subtle.exportKey("raw", ecdhKp.publicKey));
     const ecdhB64 = toB64(rawEcdh);
 
     const mod = await loadMlKem();
     if (mod && mod.ml_kem768) {
-      myKeys = mod.ml_kem768.keygen();
-      return { alg: "ML-KEM-768", pubKey: toB64(myKeys.publicKey), ecdhPubKey: ecdhB64 };
+      const pqKp = mod.ml_kem768.keygen();
+      myKeys = pqKp;
+      const st = getPeerCryptoState(peerId, true);
+      if (st) {
+        st.myEcdhKeyPair = ecdhKp;
+        st.myKeys = pqKp;
+      }
+      return { alg: "ML-KEM-768", pubKey: toB64(pqKp.publicKey), ecdhPubKey: ecdhB64 };
     }
+    const st = getPeerCryptoState(peerId, true);
+    if (st) st.myEcdhKeyPair = ecdhKp;
     return { alg: "ECDH-P384", pubKey: ecdhB64, ecdhPubKey: ecdhB64 };
   },
 
-  async respondHandshake(initPayload) {
+  async respondHandshake(initPayload, peerId = null) {
     const mod = await loadMlKem();
     if (initPayload.alg === "ML-KEM-768" && mod && mod.ml_kem768) {
       const { cipherText, sharedSecret } = mod.ml_kem768.encapsulate(fromB64(initPayload.pubKey));
-      await deriveAesKey(sharedSecret, "ML-KEM-768 + AES-256-GCM");
+      const fp = await deriveAesKey(sharedSecret, "ML-KEM-768 + AES-256-GCM");
+      const st = getPeerCryptoState(peerId, true);
+      if (st) {
+        st.sessionAesKey = sessionAesKey;
+        st.sessionFileRawSecret = sessionFileRawSecret;
+        st.sessionFileAesKey = sessionFileAesKey;
+        st.sessionFingerprint = fp;
+        st.activeSuite = "ML-KEM-768 + AES-256-GCM";
+      }
       return { alg: "ML-KEM-768", cipherText: toB64(cipherText) };
     }
     const ecdhKeyB64 = initPayload.ecdhPubKey || (initPayload.alg === "ECDH-P384" ? initPayload.pubKey : null);
@@ -247,19 +319,37 @@ export const CryptoLayer = {
       ["deriveBits"]
     );
     const bits = await crypto.subtle.deriveBits({ name: "ECDH", public: peerPub }, kp.privateKey, 384);
-    await deriveAesKey(new Uint8Array(bits), "ECDH-P384 + AES-256-GCM");
+    const fp = await deriveAesKey(new Uint8Array(bits), "ECDH-P384 + AES-256-GCM");
+    const st = getPeerCryptoState(peerId, true);
+    if (st) {
+      st.sessionAesKey = sessionAesKey;
+      st.sessionFileRawSecret = sessionFileRawSecret;
+      st.sessionFileAesKey = sessionFileAesKey;
+      st.sessionFingerprint = fp;
+      st.activeSuite = "ECDH-P384 + AES-256-GCM";
+    }
     const rawPub = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
     return { alg: "ECDH-P384", pubKey: toB64(rawPub) };
   },
 
-  async finalizeHandshake(respPayload) {
+  async finalizeHandshake(respPayload, peerId = null) {
+    const st = getPeerCryptoState(peerId, false);
+    const activeMyKeys = (st && st.myKeys) || myKeys;
+    const activeEcdhKp = (st && st.myEcdhKeyPair) || myEcdhKeyPair;
     const mod = await loadMlKem();
-    if (respPayload.alg === "ML-KEM-768" && mod && mod.ml_kem768 && myKeys) {
-      const sharedSecret = mod.ml_kem768.decapsulate(fromB64(respPayload.cipherText), myKeys.secretKey);
-      await deriveAesKey(sharedSecret, "ML-KEM-768 + AES-256-GCM");
+    if (respPayload.alg === "ML-KEM-768" && mod && mod.ml_kem768 && activeMyKeys) {
+      const sharedSecret = mod.ml_kem768.decapsulate(fromB64(respPayload.cipherText), activeMyKeys.secretKey);
+      const fp = await deriveAesKey(sharedSecret, "ML-KEM-768 + AES-256-GCM");
+      if (st) {
+        st.sessionAesKey = sessionAesKey;
+        st.sessionFileRawSecret = sessionFileRawSecret;
+        st.sessionFileAesKey = sessionFileAesKey;
+        st.sessionFingerprint = fp;
+        st.activeSuite = "ML-KEM-768 + AES-256-GCM";
+      }
       return;
     }
-    if (respPayload.alg === "ECDH-P384" && myEcdhKeyPair) {
+    if (respPayload.alg === "ECDH-P384" && activeEcdhKp) {
       const peerPub = await crypto.subtle.importKey(
         "raw",
         fromB64(respPayload.pubKey),
@@ -267,19 +357,27 @@ export const CryptoLayer = {
         false,
         []
       );
-      const bits = await crypto.subtle.deriveBits({ name: "ECDH", public: peerPub }, myEcdhKeyPair.privateKey, 384);
-      await deriveAesKey(new Uint8Array(bits), "ECDH-P384 + AES-256-GCM");
+      const bits = await crypto.subtle.deriveBits({ name: "ECDH", public: peerPub }, activeEcdhKp.privateKey, 384);
+      const fp = await deriveAesKey(new Uint8Array(bits), "ECDH-P384 + AES-256-GCM");
+      if (st) {
+        st.sessionAesKey = sessionAesKey;
+        st.sessionFileRawSecret = sessionFileRawSecret;
+        st.sessionFileAesKey = sessionFileAesKey;
+        st.sessionFingerprint = fp;
+        st.activeSuite = "ECDH-P384 + AES-256-GCM";
+      }
       return;
     }
     throw new Error("Unable to finalize cryptographic handshake with peer.");
   },
 
-  async encryptText(plaintext) {
-    if (!sessionAesKey) throw new Error("Encrypted session not established");
+  async encryptText(plaintext, peerId = null) {
+    const key = resolveAesKeyForPeer(peerId);
+    if (!key) throw new Error("Encrypted session not established");
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const encoded = encUtf8.encode(plaintext);
     const cipher = new Uint8Array(
-      await crypto.subtle.encrypt({ name: "AES-GCM", iv }, sessionAesKey, encoded)
+      await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, encoded)
     );
     const combined = new Uint8Array(iv.length + cipher.length);
     combined.set(iv, 0);
@@ -287,13 +385,14 @@ export const CryptoLayer = {
     return toB64(combined);
   },
 
-  async decryptText(b64Payload) {
-    if (!sessionAesKey) throw new Error("Encrypted session not established");
+  async decryptText(b64Payload, peerId = null) {
+    const key = resolveAesKeyForPeer(peerId);
+    if (!key) throw new Error("Encrypted session not established");
     const combined = fromB64(b64Payload);
     if (combined.length < 28) throw new Error("Encrypted frame too short");
     const iv = combined.slice(0, 12);
     const cipher = combined.slice(12);
-    const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, sessionAesKey, cipher);
+    const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, cipher);
     return decUtf8.decode(plain);
   },
 
