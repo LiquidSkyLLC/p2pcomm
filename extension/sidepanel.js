@@ -73,7 +73,7 @@ let p2pHeartbeatTimer = null;
 let p2pDisconnectTimer = null;
 let lastPeerActivityTs = 0;
 const P2P_PING_INTERVAL_MS = 4000;
-const P2P_TIMEOUT_MS = 15000;
+const P2P_TIMEOUT_MS = 45000;
 
 
 let activePeerDeviceId = null;
@@ -4158,7 +4158,14 @@ function setupDataChannel(dc, modeLabel = "Chat") {
           } catch {}
           return;
         }
-        if (data.kind === "pong") return;
+        if (data.kind === "pong") {
+          lastPeerActivityTs = Date.now();
+          if (activePeerEmail) {
+            const sess = peerSessions.get(String(activePeerEmail).toLowerCase());
+            if (sess) sess.lastActivityTs = lastPeerActivityTs;
+          }
+          return;
+        }
 
         if (data.kind === "hangup") {
           peerInitiatedClose = true;
