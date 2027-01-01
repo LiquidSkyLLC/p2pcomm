@@ -241,7 +241,9 @@ const storageReadyPromise = (async () => {
   const rse = await Vault.getLocal("ringSoundEnabled", true);
   ringSoundEnabled = rse !== false;
   updateRingSoundBtnUI();
-  syncCipherSelectUI(CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : null);
+  const initCipher = CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : "ML-KEM-1024+AES-GCM-256";
+  if (CryptoLayer.setStrictPqForCipher) CryptoLayer.setStrictPqForCipher(initCipher);
+  syncCipherSelectUI(initCipher);
   renderNonGmailHistory();
   const savedDndUntil = await Vault.getLocal("dndUntil", 0);
   if (typeof savedDndUntil === "number" && savedDndUntil > Date.now()) {
@@ -5793,6 +5795,7 @@ async function handleSignal(msg) {
     return;
   } else if (msg.type === "group-cipher-sync" && msg.cipher) {
     const synced = await CryptoLayer.setFileCipher(msg.cipher);
+    if (CryptoLayer.setStrictPqForCipher) CryptoLayer.setStrictPqForCipher(synced);
     syncCipherSelectUI(synced);
     if ($("activePeerSuite")) $("activePeerSuite").textContent = synced.split("+")[0];
     addSystemMessage(`Cipher synchronized to ${synced} (from ${getDisplayName(msg.from)}).`);
@@ -7909,6 +7912,7 @@ if ($("cipherSelect")) {
       while (activeOutgoingSending) { await new Promise(r => setTimeout(r, 250)); }
     }
     await CryptoLayer.setFileCipher(targetCipher);
+    if (CryptoLayer.setStrictPqForCipher) CryptoLayer.setStrictPqForCipher(targetCipher);
     syncCipherSelectUI(targetCipher);
     await Vault.setLocal("selectedCipher", targetCipher).catch(() => {});
     if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) {

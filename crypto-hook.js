@@ -26,6 +26,11 @@ let sessionAesKey = null;
 let sessionFingerprint = null;
 let activeSuite = "None";
 const peerCryptoSessions = new Map();
+let strictPqHandshake = true;
+
+function cipherRequiresPqHandshake(cipherName) {
+  return String(cipherName || "").toUpperCase().includes("ML-KEM");
+}
 const transformedSenders = new WeakSet();
 const transformedReceivers = new WeakSet();
 
@@ -245,6 +250,13 @@ export const CryptoLayer = {
     const raw = resolveRawSecretForPeer(peerId);
     return raw ? raw.slice() : null;
   },
+  setStrictPqForCipher(cipherName) {
+    strictPqHandshake = cipherRequiresPqHandshake(cipherName);
+    return strictPqHandshake;
+  },
+  isStrictPqHandshake() {
+    return strictPqHandshake;
+  },
   resetPeer(peerId) {
     const k = normPeerId(peerId);
     if (k) peerCryptoSessions.delete(k);
@@ -262,17 +274,28 @@ export const CryptoLayer = {
   },
 
   async createHandshakeInit(peerId = null) {
-    const ecdhKp = await crypto.subtle.generateKey(
-      { name: "ECDH", namedCurve: "P-384" },
-      true,
-      ["deriveBits"]
-    );
-    myEcdhKeyPair = ecdhKp;
-    const rawEcdh = new Uint8Array(await crypto.subtle.exportKey("raw", ecdhKp.publicKey));
-    const ecdhB64 = toB64(rawEcdh);
-
     const mod = await loadMlKem();
-    if (mod && mod.ml_kem768) {
+    const hasMlKem = Boolean(mod && mod.ml_kem768);
+    if (strictPqHandshake && !hasMlKem) {
+      throw new Error("Strict PQ mode blocked ECDH-P384 fallback: lib/ml-kem.bundle.js is missing.");
+    }
+
+    let ecdhKp = null;
+    let ecdhB64 = null;
+    if (!strictPqHandshake || !hasMlKem) {
+      ecdhKp = await crypto.subtle.generateKey(
+        { name: "ECDH", namedCurve: "P-384" },
+        true,
+        ["deriveBits"]
+      );
+      myEcdhKeyPair = ecdhKp;
+      const rawEcdh = new Uint8Array(await crypto.subtle.exportKey("raw", ecdhKp.publicKey));
+      ecdhB64 = toB64(rawEcdh);
+    } else {
+      myEcdhKeyPair = null;
+    }
+
+    if (hasMlKem) {
       const pqKp = mod.ml_kem768.keygen();
       myKeys = pqKp;
       const st = getPeerCryptoState(peerId, true);
@@ -280,16 +303,22 @@ export const CryptoLayer = {
         st.myEcdhKeyPair = ecdhKp;
         st.myKeys = pqKp;
       }
-      return { alg: "ML-KEM-768", pubKey: toB64(pqKp.publicKey), ecdhPubKey: ecdhB64 };
+      const payload = { alg: "ML-KEM-768", pubKey: toB64(pqKp.publicKey) };
+      if (!strictPqHandshake && ecdhB64) payload.ecdhPubKey = ecdhB64;
+      return payload;
     }
+
     const st = getPeerCryptoState(peerId, true);
-    if (st) st.myEcdhKeyPair = ecdhKp;
+    if (st) {
+      st.myEcdhKeyPair = ecdhKp;
+      st.myKeys = null;
+    }
     return { alg: "ECDH-P384", pubKey: ecdhB64, ecdhPubKey: ecdhB64 };
   },
 
   async respondHandshake(initPayload, peerId = null) {
     const mod = await loadMlKem();
-    if (initPayload.alg === "ML-KEM-768" && mod && mod.ml_kem768) {
+    if (initPayload?.alg === "ML-KEM-768" && mod && mod.ml_kem768) {
       const { cipherText, sharedSecret } = mod.ml_kem768.encapsulate(fromB64(initPayload.pubKey));
       const fp = await deriveAesKey(sharedSecret, "ML-KEM-768 + AES-256-GCM");
       const st = getPeerCryptoState(peerId, true);
@@ -302,7 +331,10 @@ export const CryptoLayer = {
       }
       return { alg: "ML-KEM-768", cipherText: toB64(cipherText) };
     }
-    const ecdhKeyB64 = initPayload.ecdhPubKey || (initPayload.alg === "ECDH-P384" ? initPayload.pubKey : null);
+    if (strictPqHandshake) {
+      throw new Error(`Strict PQ mode rejected non-ML-KEM handshake offer: ${initPayload?.alg || "unknown"}`);
+    }
+    const ecdhKeyB64 = initPayload?.ecdhPubKey || (initPayload?.alg === "ECDH-P384" ? initPayload.pubKey : null);
     if (!ecdhKeyB64) {
       throw new Error("Peer offered ML-KEM-768 without ECDH fallback, and lib/ml-kem.bundle.js is missing locally.");
     }
@@ -337,7 +369,7 @@ export const CryptoLayer = {
     const activeMyKeys = (st && st.myKeys) || myKeys;
     const activeEcdhKp = (st && st.myEcdhKeyPair) || myEcdhKeyPair;
     const mod = await loadMlKem();
-    if (respPayload.alg === "ML-KEM-768" && mod && mod.ml_kem768 && activeMyKeys) {
+    if (respPayload?.alg === "ML-KEM-768" && mod && mod.ml_kem768 && activeMyKeys) {
       const sharedSecret = mod.ml_kem768.decapsulate(fromB64(respPayload.cipherText), activeMyKeys.secretKey);
       const fp = await deriveAesKey(sharedSecret, "ML-KEM-768 + AES-256-GCM");
       if (st) {
@@ -349,7 +381,10 @@ export const CryptoLayer = {
       }
       return;
     }
-    if (respPayload.alg === "ECDH-P384" && activeEcdhKp) {
+    if (strictPqHandshake) {
+      throw new Error(`Strict PQ mode rejected non-ML-KEM handshake response: ${respPayload?.alg || "unknown"}`);
+    }
+    if (respPayload?.alg === "ECDH-P384" && activeEcdhKp) {
       const peerPub = await crypto.subtle.importKey(
         "raw",
         fromB64(respPayload.pubKey),
