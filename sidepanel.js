@@ -1679,7 +1679,8 @@ function editMessage(id) {
       cancelEdit();
       return;
     }
-    if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) {
+    const openChannels = getOpenPeerChannels();
+    if ((!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) && openChannels.length === 0) {
       showToast("Connection lost — edit could not be sent.");
       cancelEdit();
       return;
@@ -4155,12 +4156,24 @@ function setupDataChannel(dc, modeLabel = "Chat") {
           consecutiveDecryptErrs = 0;
         } catch (err) {
           consecutiveDecryptErrs++;
+          lastPeerActivityTs = Date.now();
           ErrorLogger.capture("CRYPTO", "Failed to decrypt incoming DataChannel text message", err);
           if (consecutiveDecryptErrs >= 3 && dataChannel === localDc && dcEpoch === myDcEpoch) {
             consecutiveDecryptErrs = 0;
-            ErrorLogger.warn("CRYPTO", `Repeated decryptText failures (${3}) — tearing down stale session for clean re-handshake`);
-            await terminateAllConnections(false, true);
-            addSystemMessage("Encryption key mismatch detected — connection reset. Reconnect to re-handshake.");
+            const peerKey = String(activePeerEmail || "").trim().toLowerCase();
+            if (peerKey && groupMeshState.members.has(peerKey)) {
+              CryptoLayer.resetPeer(peerKey);
+              groupMeshState.connected.delete(peerKey);
+              peerSessions.delete(peerKey);
+              syncGroupFlashingRoster(false);
+              renderGroupRosterAndHighlight();
+              addSystemMessage(`Key mismatch for ${getDisplayName(peerKey)} — resetting peer session & re-handshaking.`);
+              scheduleGroupMemberReconnect(peerKey);
+            } else {
+              ErrorLogger.warn("CRYPTO", "Repeated decryptText failures — tearing down stale session for clean re-handshake");
+              await terminateAllConnections(false, true);
+              addSystemMessage("Encryption key mismatch detected — connection reset. Reconnect to re-handshake.");
+            }
           }
           return;
         }
@@ -8393,8 +8406,19 @@ async function connectSelectedGroupWithTracking() {
       addSystemMessage(`[${i + 1}/${queue.length}] Skipped ${getDisplayName(peer)} (offline/timed out).`);
     }
   }
-  if (connectedNow.length > 0) {
-    await sendHelloEveryoneTest(connectedNow, grp.id);
+  const verifiedPeers = [];
+  for (const em of connectedNow) {
+    const sess = peerSessions.get(em);
+    const dcOk = Boolean(sess && sess.dc && sess.dc.readyState === "open");
+    const cryptoOk = Boolean(CryptoLayer.isReady(em) || CryptoLayer.isReady());
+    if (dcOk && cryptoOk) {
+      verifiedPeers.push(em);
+    } else {
+      addSystemMessage(`Skipping Hello ACK probe for ${getDisplayName(em)} (channel/crypto not ready yet).`);
+    }
+  }
+  if (verifiedPeers.length > 0) {
+    await sendHelloEveryoneTest(verifiedPeers, grp.id);
   }
 }
 

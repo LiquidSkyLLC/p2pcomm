@@ -56,13 +56,23 @@ function getPeerCryptoState(peerId, create = false) {
 }
 
 function resolveAesKeyForPeer(peerId) {
-  const st = getPeerCryptoState(peerId, false);
-  return (st && st.sessionAesKey) || sessionAesKey;
+  const k = normPeerId(peerId);
+  if (k) {
+    const st = getPeerCryptoState(k, false);
+    if (st && st.sessionAesKey) return st.sessionAesKey;
+    // Do NOT silently fall back to another peer's global sessionAesKey
+    return null;
+  }
+  return sessionAesKey;
 }
 
 function resolveRawSecretForPeer(peerId) {
-  const st = getPeerCryptoState(peerId, false);
-  if (st && st.sessionFileRawSecret) return st.sessionFileRawSecret;
+  const k = normPeerId(peerId);
+  if (k) {
+    const st = getPeerCryptoState(k, false);
+    if (st && st.sessionFileRawSecret) return st.sessionFileRawSecret;
+    return null;
+  }
   return sessionFileRawSecret;
 }
 
@@ -221,9 +231,10 @@ async function deriveAesKey(sharedSecretBytes, suiteName) {
 
 export const CryptoLayer = {
   isReady(peerId = null) {
-    if (peerId) {
-      const st = getPeerCryptoState(peerId, false);
-      if (st && st.sessionAesKey) return true;
+    const k = normPeerId(peerId);
+    if (k) {
+      const st = getPeerCryptoState(k, false);
+      return Boolean(st && st.sessionAesKey);
     }
     return sessionAesKey !== null;
   },
@@ -294,8 +305,8 @@ export const CryptoLayer = {
       const fp = await deriveAesKey(sharedSecret, "ML-KEM-768 + AES-256-GCM");
       const st = getPeerCryptoState(peerId, true);
       if (st) {
+        st.sessionFileRawSecret = sharedSecret.slice();
         st.sessionAesKey = sessionAesKey;
-        st.sessionFileRawSecret = sessionFileRawSecret;
         st.sessionFileAesKey = sessionFileAesKey;
         st.sessionFingerprint = fp;
         st.activeSuite = "ML-KEM-768 + AES-256-GCM";
@@ -387,7 +398,9 @@ export const CryptoLayer = {
 
   async decryptText(b64Payload, peerId = null) {
     const key = resolveAesKeyForPeer(peerId);
-    if (!key) throw new Error("Encrypted session not established");
+    if (!key) {
+      throw new Error(peerId ? `Encrypted session not established for peer ${peerId}` : "Encrypted session not established");
+    }
     const combined = fromB64(b64Payload);
     if (combined.length < 28) throw new Error("Encrypted frame too short");
     const iv = combined.slice(0, 12);
