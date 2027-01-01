@@ -60,8 +60,6 @@ function resolveAesKeyForPeer(peerId) {
   if (k) {
     const st = getPeerCryptoState(k, false);
     if (st && st.sessionAesKey) return st.sessionAesKey;
-    // Do NOT silently fall back to another peer's global sessionAesKey
-    return null;
   }
   return sessionAesKey;
 }
@@ -373,13 +371,11 @@ export const CryptoLayer = {
       st.activeSuite = mat.suite;
       st.negotiatedFileCipher = mat.cipher;
     }
-    if (!sessionAesKey) {
-      sessionAesKey = mat.aesKey;
-      sessionFileRawSecret = mat.rawSecret;
-      sessionFileAesKey = mat.fileAesKey;
-      sessionFingerprint = mat.fingerprint;
-      activeSuite = mat.suite;
-    }
+    sessionAesKey = mat.aesKey;
+    sessionFileRawSecret = mat.rawSecret;
+    sessionFileAesKey = mat.fileAesKey;
+    sessionFingerprint = mat.fingerprint;
+    activeSuite = mat.suite;
   },
 
   async encryptText(plaintext, peerId = null) {

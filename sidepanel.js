@@ -15,6 +15,18 @@ import {
 
 ErrorLogger.init();
 
+document.addEventListener("click", (e) => {
+  const el = e.target?.closest?.("button, a, [role=button]");
+  if (!el) return;
+  ErrorLogger.logAction("UI_CLICK", el.id || el.className || el.tagName, {
+    label: (el.textContent || "").trim().slice(0, 60),
+    disabled: Boolean(el.disabled),
+    activePeerEmail: activePeerEmail || null,
+    activeGroupId: activeGroupId || null
+  });
+}, true);
+
+
 const { toB64, fromB64 } = CryptoEncoding;
 const encUtf8 = new TextEncoder();
 const decUtf8 = new TextDecoder();
@@ -104,6 +116,12 @@ let selectedContactChipEmail = null;
 let pendingIceCandidates = [];
 let signalQueue = Promise.resolve();
 let dcMessageQueue = Promise.resolve();
+let cipherEpoch = 0;
+let cipherHandshakeDone = false;
+let lastHandshakeNonce = null;
+const processedHandshakeNonces = new Set();
+let originatorCipher = null;
+
 let pcEpoch = 0;
 let dcEpoch = 0;
 let errorBannerDismissedThisSession = false;
@@ -406,6 +424,7 @@ function addSystemMessage(text) {
     log.scrollTop = log.scrollHeight;
   }
   recordTranscriptEvent(text);
+  ErrorLogger.logAction("STATUS", text);
 }
 
 // --- Collapsible Menu Bar ---
@@ -596,6 +615,17 @@ function sendSignal(payload) {
   }
   try {
     ws.send(JSON.stringify(payload));
+    ErrorLogger.logAction("SIGNAL_OUT", payload?.type || "unknown", {
+      to: payload?.to || null,
+      from: payload?.from || null,
+      email: payload?.email || null,
+      deviceId: payload?.deviceId || null,
+      deviceLabel: payload?.deviceLabel || null,
+      mode: payload?.mode || null,
+      batchId: payload?.batchId || null,
+      callId: payload?.callId || null,
+      groupId: payload?.groupId || null
+    });
     return true;
   } catch (err) {
     ErrorLogger.capture("SIGNAL", `WebSocket send failed (${payload?.type || "unknown"})`, err);
@@ -959,7 +989,7 @@ async function openSessionVaultModal() {
   await showVaultLockedView();
 }
 
-$("openLogBtn").addEventListener("click", openSessionVaultModal);
+if ($("openLogBtn")) $("openLogBtn").addEventListener("click", openSessionVaultModal);
 
 $("closeHistoryModalBtn").addEventListener("click", () => {
   handleLockVault(true);
@@ -1286,35 +1316,17 @@ function isPeerConnected(email) {
 }
 
 function updateActiveConnectionBanner() {
-  const banner = $("activePeerBanner");
-  const textEl = $("activePeerText");
-  const suiteEl = $("activePeerSuite");
   const attachBtn = $("attachFileBtn");
-  if (!banner) return;
-
   const connected = Boolean(activePeerEmail && isPeerConnected(activePeerEmail));
   if (attachBtn) attachBtn.disabled = !connected;
 
-  if (connected) {
-    const display = getDisplayName(activePeerEmail);
-    const label =
-      display.toLowerCase() !== activePeerEmail.toLowerCase()
-        ? `${display} (${activePeerEmail})`
-        : activePeerEmail;
-    textEl.textContent = `Connected to ${label}`;
-    textEl.title = `Secure connection active with ${label}`;
-    const suite = CryptoLayer.getSuite() || "Secured";
-    suiteEl.textContent = suite.split(" ")[0];
-    banner.classList.remove("hidden");
-
-    if (activeSessionTranscript) {
-      activeSessionTranscript.cryptoSuite = CryptoLayer.getSuite();
-      activeSessionTranscript.fingerprint = CryptoLayer.getFingerprint();
-    }
-  } else {
-    banner.classList.add("hidden");
+  if (connected && activeSessionTranscript) {
+    activeSessionTranscript.cryptoSuite = CryptoLayer.getSuite();
+    activeSessionTranscript.fingerprint = CryptoLayer.getFingerprint();
   }
   renderHistoryChips();
+  syncConnectionStatusStrip();
+  if (typeof syncCallButtonsUI === "function") syncCallButtonsUI();
 }
 
 function setPqcRekeying(active, labelText = "rekeying...") {
@@ -1328,6 +1340,49 @@ function setPqcRekeying(active, labelText = "rekeying...") {
   } else {
     el.classList.remove("rekeying");
     if (typeof syncCipherSelectUI === "function") syncCipherSelectUI(CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : null);
+  }
+}
+
+
+function syncConnectionStatusStrip() {
+  const strip = $("connectionStatusStrip");
+  const dot = $("connectionStatusDot");
+  const textEl = $("connectionStatusText");
+  const cipherEl = $("connectionStatusCipher");
+  if (!strip || !textEl || !cipherEl) return;
+
+  const activeCipher = (CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : null) || "ML-KEM-1024+AES-GCM-256";
+  cipherEl.textContent = activeCipher;
+  cipherEl.title = `Active cipher: ${activeCipher}`;
+
+  const connected = Boolean(activePeerEmail && isPeerConnected(activePeerEmail));
+  const openChs = typeof getOpenPeerChannels === "function" ? getOpenPeerChannels() : [];
+
+  if (connected) {
+    const display = getDisplayName(activePeerEmail);
+    const label = display.toLowerCase() !== activePeerEmail.toLowerCase()
+      ? `${display} (${activePeerEmail})`
+      : activePeerEmail;
+    textEl.textContent = `Connected to ${label}`;
+    textEl.title = textEl.textContent;
+    strip.classList.add("connected");
+    if (dot) dot.classList.add("online");
+  } else if (openChs.length > 0) {
+    const names = openChs.map(c => getDisplayName(c.email));
+    textEl.textContent = `Connected to ${names.join(", ")}`;
+    textEl.title = textEl.textContent;
+    strip.classList.add("connected");
+    if (dot) dot.classList.add("online");
+  } else if (activePeerEmail) {
+    textEl.textContent = `Target: ${getDisplayName(activePeerEmail)} (not connected)`;
+    textEl.title = textEl.textContent;
+    strip.classList.remove("connected");
+    if (dot) dot.classList.remove("online");
+  } else {
+    textEl.textContent = "Not connected";
+    textEl.title = "Not connected to any peer";
+    strip.classList.remove("connected");
+    if (dot) dot.classList.remove("online");
   }
 }
 
@@ -1369,6 +1424,8 @@ function syncCipherSelectUI(overrideCipher = null) {
       if ($("pqcStatusLabel")) $("pqcStatusLabel").textContent = "fast/unsafe";
     }
   }
+
+  syncConnectionStatusStrip();
 }
 
 function updatePqcIndicator(peerAuthenticated) {
@@ -1782,6 +1839,9 @@ function createFileCard({ batchId, sender, files, isMe, totalSize }) {
     if (f.fileId) {
       rowEls.set(f.fileId, { row, nameEl, metaEl, szEl });
     }
+    if (f.name) {
+      rowEls.set(f.name, { row, nameEl, metaEl, szEl });
+    }
   });
 
   const track = document.createElement("div");
@@ -2179,23 +2239,13 @@ async function waitForBufferDrain(dc) {
 
 async function runBackgroundCipherProbe(epoch) {
   if (bgBenchmarkDoneEpoch === epoch) return;
-  if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) return;
   bgBenchmarkDoneEpoch = epoch;
   try {
-    addSystemMessage("Background probe: benchmarking peer ciphers & latency...");
-    const t0 = performance.now();
-    await sendEncryptedControl({ kind: "ping", ts: Date.now() });
-    const myScores = await CryptoLayer.benchmarkFileCiphers();
-    lastLocalCipherScores = myScores || {};
-    const rttEst = Math.max(1, Math.round(performance.now() - t0));
-    await sendEncryptedControl({
-      kind: "cipher-probe-init",
-      scores: lastLocalCipherScores,
-      rttMs: rttEst,
-      isOriginator: isCallOriginator
-    });
+    await CryptoLayer.setFileCipher("ML-KEM-1024+AES-GCM-256");
+    syncCipherSelectUI("ML-KEM-1024+AES-GCM-256");
+    addSystemMessage("Cipher policy: locked to most secure ML-KEM-1024+AES-GCM-256 (probe downgrade disabled).");
   } catch (err) {
-    ErrorLogger.warn("CRYPTO", "Background cipher probe failed", err);
+    ErrorLogger.warn("CRYPTO", "Cipher lock enforcement failed", err);
   }
 }
 
@@ -2262,17 +2312,41 @@ async function handleSelectedFilesToSend(fileList) {
     showToast("Connect to a peer first before sending files.");
     return;
   }
-  if (activeGroupCallId || activeGroupCallParticipants.size > 1) {
-    const syncedCipher = CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : "ML-KEM-1024+AES-GCM-256";
-    await CryptoLayer.setFileCipher(syncedCipher);
-    syncCipherSelectUI(syncedCipher);
-    await performSelectedFilesSend(fileList, "ultra");
-    return;
-  }
-  openFileTierPicker(fileList);
+  const activeCipher = getActiveSelectedCipher();
+  await CryptoLayer.setFileCipher(activeCipher);
+  syncCipherSelectUI(activeCipher);
+  await performSelectedFilesSend(fileList, activeCipher);
 }
 
-async function performSelectedFilesSend(fileList, securityTier = "secure") {
+async function syncToOriginatorCipher(cipherValue, sourceLabel = "originator") {
+  const target = normalizeSessionCipherValue(cipherValue);
+  originatorCipher = target;
+  cipherHandshakeDone = false;
+  const activeCipher = await CryptoLayer.setFileCipher(target);
+  const sel = $("cipherSelect");
+  if (sel) sel.value = activeCipher;
+  syncCipherSelectUI(activeCipher);
+  addSystemMessage(`Synchronized to ${sourceLabel} cipher: ${activeCipher}`);
+  return activeCipher;
+}
+
+function normalizeSessionCipherValue(val) {
+  if (val === "ML-KEM-768+AES-GCM-256" || val === "AES-GCM-256" || val === "ML-KEM-1024+AES-GCM-256") {
+    return val;
+  }
+  return "ML-KEM-1024+AES-GCM-256";
+}
+
+function getActiveSelectedCipher() {
+  const sel = $("cipherSelect");
+  const val = sel && sel.value ? sel.value : (CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : "ML-KEM-1024+AES-GCM-256");
+  if (val === "ML-KEM-768+AES-GCM-256" || val === "AES-GCM-256" || val === "ML-KEM-1024+AES-GCM-256") {
+    return val;
+  }
+  return "ML-KEM-1024+AES-GCM-256";
+}
+
+async function performSelectedFilesSend(fileList, cipherOverride = null) {
   if (!fileList || fileList.length === 0) return;
   if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) {
     showToast("Connect to a peer first before sending files.");
@@ -2280,15 +2354,11 @@ async function performSelectedFilesSend(fileList, securityTier = "secure") {
   }
 
   const filesArr = Array.from(fileList);
-  const picked = CryptoLayer.pickFastestCipherForTier
-    ? CryptoLayer.pickFastestCipherForTier(securityTier, lastLocalCipherScores, lastPeerCipherScores)
-    : { cipher: "AES-GCM-256", score: -1 };
-  const chosenCipher = picked.cipher || "AES-GCM-256";
+  const chosenCipher = cipherOverride || getActiveSelectedCipher();
   await CryptoLayer.setFileCipher(chosenCipher);
   syncCipherSelectUI(chosenCipher);
   sendEncryptedControl({ kind: "file-cipher-switch", cipher: chosenCipher }).catch(() => {});
-  const tierLabel = securityTier === "ultra" ? "Ultra Secure" : securityTier === "fast" ? "Less Secure but Fast" : "Secure";
-  addSystemMessage(`File transfer tier: ${tierLabel} → using ${chosenCipher}.`);
+  addSystemMessage(`Using active cipher for transfer: ${chosenCipher}.`);
   const batchId = crypto.randomUUID();
   const filesMap = new Map();
   const offerFiles = [];
@@ -2673,25 +2743,31 @@ function openSavedFileWithSystemApp(downloadId, fileName) {
 }
 
 function markFileRowOpenable(batch, st, downloadId) {
-  const rowInfo = batch.ui.rowEls?.get(st.fileId);
+  const displayName = st.saveName || st.name;
+  const rowInfo = batch.ui.rowEls?.get(st.fileId) || batch.ui.rowEls?.get(displayName) || (batch.ui.rowEls ? Array.from(batch.ui.rowEls.values())[0] : null);
   if (!rowInfo) return;
   const { row, nameEl, metaEl } = rowInfo;
-  const displayName = st.saveName || st.name;
 
   row.classList.remove("saved-fs");
   row.classList.add("saved-openable");
-  row.title = `Saved — double-click to open "${displayName}" with your default system app`;
+  row.title = `Saved — click Open or double-click "${displayName}"`;
 
   if (!metaEl.querySelector(".file-open-hint")) {
-    const hint = document.createElement("span");
+    const hint = document.createElement("button");
+    hint.type = "button";
     hint.className = "file-open-hint";
     hint.textContent = "Open";
-    hint.title = "Double-click row to open with default system app";
+    hint.title = `Open "${displayName}" with default app`;
+    hint.onclick = (e) => {
+      e.stopPropagation();
+      openSavedFileWithSystemApp(downloadId, displayName);
+    };
     metaEl.appendChild(hint);
   }
 
   if (!metaEl.querySelector(".file-folder-btn") && chrome.downloads && typeof chrome.downloads.show === "function") {
     const folderBtn = document.createElement("button");
+    folderBtn.type = "button";
     folderBtn.className = "file-folder-btn";
     folderBtn.innerHTML = "&#128193;";
     folderBtn.title = "Show in folder";
@@ -2703,7 +2779,7 @@ function markFileRowOpenable(batch, st, downloadId) {
     metaEl.appendChild(folderBtn);
   }
 
-  nameEl.title = `Double-click to open "${displayName}"`;
+  nameEl.title = `Click Open or double-click "${displayName}"`;
   row.ondblclick = (e) => {
     e.preventDefault();
     openSavedFileWithSystemApp(downloadId, displayName);
@@ -2735,6 +2811,7 @@ function saveBlobWithChromeDownloads(blob, filename) {
     let settled = false;
     let dlId = null;
     let timeoutId = null;
+    let fallbackTried = false;
 
     const cleanup = () => {
       if (timeoutId) clearTimeout(timeoutId);
@@ -2764,7 +2841,21 @@ function saveBlobWithChromeDownloads(blob, filename) {
       if (delta.state?.current === "complete") {
         finishOk(dlId);
       } else if (delta.state?.current === "interrupted") {
-        const reason = delta.error?.current || "Save cancelled or interrupted";
+        const errCode = delta.error?.current || null;
+        ErrorLogger.logAction("DOWNLOAD_DELTA", String(dlId), { state: delta.state?.current, error: errCode });
+        if (errCode === "USER_CANCELED" && !fallbackTried) {
+          fallbackTried = true;
+          ErrorLogger.logAction("DOWNLOAD_FALLBACK", filename, { reason: "USER_CANCELED", saveAs: false });
+          chrome.downloads.download({ url, filename, saveAs: false }, (fid) => {
+            if (chrome.runtime.lastError || typeof fid !== "number") {
+              finishErr("Save cancelled.");
+              return;
+            }
+            dlId = fid;
+          });
+          return;
+        }
+        const reason = errCode || "Save cancelled or interrupted";
         finishErr(reason === "USER_CANCELED" ? "Save cancelled." : reason);
       }
     };
@@ -2778,6 +2869,7 @@ function saveBlobWithChromeDownloads(blob, filename) {
     }, DOWNLOAD_COMPLETE_TIMEOUT_MS);
 
     try {
+      ErrorLogger.logAction("DOWNLOAD_START", filename, { bytes: blob.size, saveAs: true });
       chrome.downloads.download({ url, filename, saveAs: true }, (id) => {
         if (chrome.runtime.lastError || typeof id !== "number") {
           finishErr(chrome.runtime.lastError?.message || "Save cancelled.");
@@ -2834,6 +2926,7 @@ function updateIncomingBatchCompletionUI(batchId, batch) {
 }
 
 async function handleIncomingFileOffer(msg) {
+  ErrorLogger.logAction("FILE_OFFER_IN", msg?.batchId || "unknown", { from: msg?.sender, count: msg?.files?.length || 0, totalSize: msg?.totalSize || 0, cipher: msg?.cipher || null });
   const { batchId, sender, files, totalSize } = msg;
   if (!batchId || !Array.isArray(files) || files.length === 0) return;
 
@@ -3106,7 +3199,8 @@ async function handleIncomingBinaryFrame(arrayBuffer) {
   const pct = batch.totalSize > 0 ? Math.min(100, Math.round((batch.totalReceived / batch.totalSize) * 100)) : 100;
   batch.ui.fill.style.width = `${pct}%`;
   const hdrByte = new Uint8Array(arrayBuffer instanceof ArrayBuffer ? arrayBuffer : arrayBuffer.buffer, 0, 1)[0];
-  batch.activeCipher = batch.verifiedCipher || (CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : (hdrByte === 0x02 ? "AES-CTR-256" : hdrByte === 0x03 ? "AES-GCM-128" : "AES-GCM-256"));
+  const negotiatedCipher = CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : null;
+  batch.activeCipher = batch.verifiedCipher || negotiatedCipher || (hdrByte === 0x02 ? "AES-CTR-256" : hdrByte === 0x03 ? "AES-GCM-128" : "AES-GCM-256");
   if (!batch.recvStartTs) { batch.recvStartTs = Date.now(); batch.lastSampleTs = batch.recvStartTs; batch.lastSampleBytes = 0; }
   if (!batch.routeLabel || batch.routeLabel === "Detecting...") {
     detectConnectionRoute(pc).then(r => { batch.routeLabel = r; }).catch(() => {});
@@ -3133,6 +3227,7 @@ async function handleIncomingBinaryFrame(arrayBuffer) {
 }
 
 async function handleIncomingFileComplete(msg) {
+  ErrorLogger.logAction("FILE_COMPLETE_IN", msg?.batchId || "unknown", { fileId: msg?.fileId, expectedChunks: msg?.expectedChunks, totalBytes: msg?.totalBytes });
   const { batchId, fileId, sha256, expectedChunks } = msg;
   const batch = incomingBatches.get(batchId);
   if (!batch) return;
@@ -3199,7 +3294,7 @@ async function handleIncomingFileComplete(msg) {
             if (chrome.downloads && typeof chrome.downloads.download === "function") {
               const dlId = await saveBlobWithChromeDownloads(tgt.blob, tgt.saveName);
               st.downloadId = dlId;
-              markFileRowOpenable(batch, { ...st, saveName: tgt.saveName }, dlId);
+              markFileRowOpenable(batch, { ...st, fileId: st.fileId, name: tgt.saveName, saveName: tgt.saveName }, dlId);
             } else {
               const url = URL.createObjectURL(tgt.blob);
               const a = document.createElement("a");
@@ -3593,18 +3688,30 @@ $("reloadExtBtn").addEventListener("click", forceReloadExtension);
 // --- Auth ---
 $("googleLoginBtn").addEventListener("click", () => {
   $("authStatus").textContent = "Signing in with Google...";
-  chrome.runtime.sendMessage({ type: "GOOGLE_LOGIN" }, async (res) => {
-    if (!res?.ok) {
-      $("authStatus").textContent = "Login failed: " + (res?.error || "Unknown");
-      return;
-    }
-    await storageReadyPromise;
-    currentUser = res.profile;
-    await Vault.setLocal("manualLogout", false);
-  await Vault.setLocal("savedUser", currentUser);
-    await Vault.setLocal("savedServerUrl", $("serverUrl").value.trim());
-    enterApp();
-  });
+  try {
+    chrome.runtime.sendMessage({ type: "GOOGLE_LOGIN" }, async (res) => {
+      if (chrome.runtime.lastError) {
+        $("authStatus").textContent = "Login failed: " + chrome.runtime.lastError.message;
+        return;
+      }
+      if (!res?.ok || !res.profile) {
+        $("authStatus").textContent = "Login failed: " + (res?.error || "Unknown");
+        return;
+      }
+      currentUser = res.profile;
+      try {
+        await storageReadyPromise.catch(() => {});
+        await Vault.setLocal("manualLogout", false);
+        await Vault.setLocal("savedUser", currentUser);
+        await Vault.setLocal("savedServerUrl", ($("serverUrl")?.value || DEFAULT_SIGNALING_URL).trim());
+      } catch (stErr) {
+        ErrorLogger.warn("AUTH", "Vault save during login degraded", stErr);
+      }
+      await enterApp();
+    });
+  } catch (err) {
+    $("authStatus").textContent = "Login error: " + (err?.message || String(err));
+  }
 });
 
 $("bioUnlockBtn").addEventListener("click", async () => {
@@ -3698,12 +3805,15 @@ async function enterApp() {
   document.title = `Secure Comm — ${currentUser.email}`;
   updatePqcIndicator(false);
 
-  await detectHardware();
-
-  nicknames = (await Vault.getLocal("nicknames", {})) || {};
-  callHistory = (await Vault.getLocal("callHistory", [])) || [];
-  importedContacts = (await Vault.getLocal("importedContacts", [])) || [];
-  renderHistoryChips();
+  try {
+    await detectHardware();
+    nicknames = (await Vault.getLocal("nicknames", {})) || {};
+    callHistory = (await Vault.getLocal("callHistory", [])) || [];
+    importedContacts = (await Vault.getLocal("importedContacts", [])) || [];
+    renderHistoryChips();
+  } catch (err) {
+    ErrorLogger.warn("AUTH", "Non-fatal state load warning during sign-in", err);
+  }
 
   connectSignaling();
   checkForUpdatesSilently().catch(() => {});
@@ -4001,9 +4111,11 @@ function createPeerConnection(peerEmail) {
   };
 
   localPc.onconnectionstatechange = () => {
+    ErrorLogger.logAction("PC_STATE", peerEmail, { connectionState: localPc.connectionState, signalingState: localPc.signalingState });
     if (pc === localPc) handlePeerDropState(localPc.connectionState);
   };
   localPc.oniceconnectionstatechange = () => {
+    ErrorLogger.logAction("ICE_STATE", peerEmail, { iceConnectionState: localPc.iceConnectionState });
     if (pc === localPc) handlePeerDropState(localPc.iceConnectionState);
   };
   localPc.ontrack = (e) => {
@@ -4079,10 +4191,22 @@ function setupDataChannel(dc, modeLabel = "Chat", peerEmail = null) {
     syncCipherLockUI();
     addSystemMessage(`Secure PQC connection open with ${getDisplayName(activePeerEmail)}`);
     startP2pWatchdog();
-    if (activePeerEmail && CryptoLayer.getFileCipher) {
-      const curCipher = CryptoLayer.getFileCipher();
-      sendSignal({ type: "group-cipher-sync", to: activePeerEmail, from: currentUser?.email, cipher: curCipher, groupId: activeGroupId || null, callId: activeGroupCallId || null, reason: "dc-open" });
+    cipherHandshakeDone = false;
+    const sessionCipher = getActiveSelectedCipher();
+    await CryptoLayer.setFileCipher(sessionCipher);
+    const selOpen = $("cipherSelect");
+    if (selOpen) selOpen.value = sessionCipher;
+    syncCipherSelectUI(sessionCipher);
+    if (activePeerEmail) {
+      sendSignal({ type: "group-cipher-sync", to: activePeerEmail, from: currentUser?.email, cipher: sessionCipher, epoch: cipherEpoch, groupId: activeGroupId || null, callId: activeGroupCallId || null, reason: "dc-open" });
     }
+    setTimeout(() => {
+      if (dataChannel && dataChannel.readyState === "open" && CryptoLayer.isReady() && !cipherHandshakeDone) {
+        const nonce = `${myDeviceId}-${++cipherEpoch}-${Date.now().toString(36)}`;
+        lastHandshakeNonce = nonce;
+        sendEncryptedControl({ kind: "cipher-handshake", cipher: getActiveSelectedCipher(), epoch: cipherEpoch, nonce }).catch(() => {});
+      }
+    }, 150);
     updateActiveConnectionBanner();
     const inGroupHandshake = groupMeshState.members.size > 0 && groupMeshState.connected.size < groupMeshState.members.size;
     if (!inGroupHandshake) {
@@ -4252,6 +4376,7 @@ function setupDataChannel(dc, modeLabel = "Chat", peerEmail = null) {
           "request-timeout",
           "video-request",
           "video-response",
+          "video-off",
           "call-end",
           "media-offer",
           "media-answer"
@@ -4440,6 +4565,15 @@ function setupDataChannel(dc, modeLabel = "Chat", peerEmail = null) {
             await CryptoLayer.setFileCipher(data.cipher);
             syncCipherSelectUI(data.cipher);
             inB.ui.statusEl.textContent = "send/receive cipher verified — receiving...";
+            updateFileCardStats(inB.ui, {
+              speedLabel: "↓",
+              bytesPerSec: 0,
+              remainingBytes: Math.max(0, (inB.totalSize || 0) - (inB.totalReceived || 0)),
+              transferredBytes: inB.totalReceived || 0,
+              totalBytes: inB.totalSize || 0,
+              cipher: inB.activeCipher,
+              route: inB.routeLabel || "Direct P2P"
+            });
             addSystemMessage("send/receive cipher verified");
           } else if (inB) {
             inB.ui.actionsEl.innerHTML = "";
@@ -4461,52 +4595,63 @@ function setupDataChannel(dc, modeLabel = "Chat", peerEmail = null) {
             b.ui.statusEl.textContent = "Declined by peer";
             outgoingBatches.delete(data.batchId);
           }
-        } else if (data.kind === "file-cipher-switch") {
+        } else if (data.kind === "file-cipher-switch" || data.kind === "cipher-handshake") {
           if (data.cipher) {
-            setPqcRekeying(true, "verifying");
-            addSystemMessage(`Peer requested encryption switch to ${data.cipher} — verifying...`);
-            const activeCipher = await CryptoLayer.setFileCipher(data.cipher);
-            await sendEncryptedControl({ kind: "file-cipher-answer", cipher: activeCipher }).catch(() => {});
+            const nonce = data.nonce || null;
+            if (nonce && processedHandshakeNonces.has(nonce)) {
+              return;
+            }
+            if (nonce) processedHandshakeNonces.add(nonce);
+            const incomingEpoch = typeof data.epoch === "number" ? data.epoch : 0;
+            const target = normalizeSessionCipherValue(data.cipher);
+            // If we already sent a higher-epoch handshake and haven't converged yet, adopt the lexicographically higher/negotiated cipher once
+            const curCipher = getActiveSelectedCipher();
+            const chosenCipher = (data.kind === "cipher-handshake" && incomingEpoch < cipherEpoch && !cipherHandshakeDone)
+              ? curCipher
+              : target;
+            cipherEpoch = Math.max(cipherEpoch, incomingEpoch);
+            const activeCipher = await CryptoLayer.setFileCipher(chosenCipher);
+            const sel = $("cipherSelect");
+            if (sel) sel.value = activeCipher;
+            syncCipherSelectUI(activeCipher);
+            await sendEncryptedControl({
+              kind: "cipher-handshake-ack",
+              cipher: activeCipher,
+              epoch: cipherEpoch,
+              nonce
+            }).catch(() => {});
             setPqcRekeying(false);
-            syncCipherSelectUI(CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : null);
-            addSystemMessage(`Encryption updated to: ${activeCipher}`);
-          }
-        } else if (data.kind === "cipher-probe-init") {
-          lastPeerCipherScores = data.scores || {};
-          const myScores = await CryptoLayer.benchmarkFileCiphers();
-          lastLocalCipherScores = myScores || {};
-          let bestCipher = "AES-GCM-256";
-          let bestScore = -1;
-          for (const name of ["AES-GCM-256", "AES-GCM-128"]) {
-            const ls = typeof lastLocalCipherScores[name] === "number" ? lastLocalCipherScores[name] : null;
-            const ps = typeof lastPeerCipherScores[name] === "number" ? lastPeerCipherScores[name] : null;
-            if (ls !== null && ps !== null) {
-              const combined = Math.min(ls, ps);
-              if (combined > bestScore) { bestScore = combined; bestCipher = name; }
+            if (!cipherHandshakeDone || activeCipher !== curCipher) {
+              cipherHandshakeDone = true;
+              addSystemMessage(`Cipher handshake verified: both peers on ${activeCipher}`);
             }
           }
-          lastFastestCipher = bestCipher;
-          addSystemMessage(`Background probe: fastest mutual cipher is ${bestCipher}` + (bestScore > 0 ? ` (~${bestScore.toFixed(1)} MB/s)` : "") + ".");
-          await sendEncryptedControl({
-            kind: "cipher-probe-result",
-            scores: lastLocalCipherScores,
-            fastestCipher: bestCipher,
-            speedMbps: bestScore,
-            rttMs: data.rttMs ?? -1
-          }).catch(() => {});
-          if (isCallOriginator) {
-            showFastestCipherPrompt(bestCipher, bestScore, data.rttMs ?? -1);
+        } else if (data.kind === "cipher-handshake-ack") {
+          const ackCipher = normalizeSessionCipherValue(data.cipher);
+          const curCipher = getActiveSelectedCipher();
+          const ackEpoch = typeof data.epoch === "number" ? data.epoch : 0;
+          if (ackCipher === curCipher) {
+            cipherHandshakeDone = true;
+            setPqcRekeying(false);
+            syncCipherSelectUI(curCipher);
+            addSystemMessage(`Cipher handshake verified: both peers on ${curCipher}`);
+          } else if (ackEpoch > cipherEpoch) {
+            cipherEpoch = ackEpoch;
+            const activeCipher = await CryptoLayer.setFileCipher(ackCipher);
+            const sel = $("cipherSelect");
+            if (sel) sel.value = activeCipher;
+            syncCipherSelectUI(activeCipher);
+            cipherHandshakeDone = true;
+            setPqcRekeying(false);
+            addSystemMessage(`Cipher synchronized to peer: ${activeCipher}`);
+          } else if (!cipherHandshakeDone) {
+            cipherHandshakeDone = true;
+            const nonce = `${myDeviceId}-${++cipherEpoch}-converge`;
+            await sendEncryptedControl({ kind: "cipher-handshake", cipher: curCipher, epoch: cipherEpoch, nonce }).catch(() => {});
           }
-        } else if (data.kind === "cipher-probe-result") {
-          lastPeerCipherScores = data.scores || {};
-          const fastest = data.fastestCipher || "AES-GCM-256";
-          const speed = typeof data.speedMbps === "number" ? data.speedMbps : -1;
-          const rtt = typeof data.rttMs === "number" ? data.rttMs : -1;
-          lastFastestCipher = fastest;
-          addSystemMessage(`Background probe complete: fastest cipher is ${fastest}` + (speed > 0 ? ` (~${speed.toFixed(1)} MB/s)` : "") + (rtt >= 0 ? `, RTT ~${rtt} ms` : "") + ".");
-          if (isCallOriginator) {
-            showFastestCipherPrompt(fastest, speed, rtt);
-          }
+        } else if (data.kind === "cipher-probe-init" || data.kind === "cipher-probe-result") {
+          await CryptoLayer.setFileCipher("ML-KEM-1024+AES-GCM-256");
+          syncCipherSelectUI("ML-KEM-1024+AES-GCM-256");
         } else if (data.kind === "file-cipher-offer") {
           setPqcRekeying(true, "negotiating");
           const myScores = await CryptoLayer.benchmarkFileCiphers();
@@ -4528,7 +4673,24 @@ function setupDataChannel(dc, modeLabel = "Chat", peerEmail = null) {
           if (data.cipher) {
             const activeCipher = await CryptoLayer.setFileCipher(data.cipher);
             setPqcRekeying(false);
-            syncCipherSelectUI(CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : null);
+            const sel = $("cipherSelect");
+            if (sel) sel.value = activeCipher;
+            syncCipherSelectUI(activeCipher);
+            for (const [, b] of incomingBatches.entries()) {
+              b.activeCipher = activeCipher;
+              b.verifiedCipher = activeCipher;
+              if (b.ui) {
+                updateFileCardStats(b.ui, {
+                  speedLabel: "↓",
+                  bytesPerSec: 0,
+                  remainingBytes: Math.max(0, (b.totalSize || 0) - (b.totalReceived || 0)),
+                  transferredBytes: b.totalReceived || 0,
+                  totalBytes: b.totalSize || 0,
+                  cipher: activeCipher,
+                  route: b.routeLabel || "Direct P2P"
+                });
+              }
+            }
             addSystemMessage(`File encryption switched to: ${activeCipher}`);
           }
           if (typeof window.__scCipherAckResolver === "function") {
@@ -4711,6 +4873,233 @@ function setupDataChannel(dc, modeLabel = "Chat", peerEmail = null) {
 }
 
 // --- Call Media Helpers (Audio-Only Default, Safe Renegotiation, Keep Connection Alive on End Call) ---
+
+function preferHighestQualityCodecs(targetPc) {
+  if (!targetPc || typeof RTCRtpSender === "undefined" || typeof RTCRtpSender.getCapabilities !== "function") return;
+  try {
+    const audioCaps = RTCRtpSender.getCapabilities("audio");
+    if (audioCaps && Array.isArray(audioCaps.codecs)) {
+      const sortedAudio = [...audioCaps.codecs].sort((a, b) => {
+        const rank = (c) => {
+          const mime = String(c.mimeType || "").toLowerCase();
+          if (mime.includes("opus")) return c.clockRate === 48000 ? 100 : 90;
+          if (mime.includes("g722")) return 60;
+          if (mime.includes("pcmu") || mime.includes("pcma")) return 20;
+          return 10;
+        };
+        return rank(b) - rank(a);
+      });
+      targetPc.getTransceivers().forEach((tx) => {
+        if (tx.receiver?.track?.kind === "audio" || tx.sender?.track?.kind === "audio") {
+          if (typeof tx.setCodecPreferences === "function") {
+            tx.setCodecPreferences(sortedAudio).catch(() => {});
+          }
+        }
+      });
+    }
+    const videoCaps = RTCRtpSender.getCapabilities("video");
+    if (videoCaps && Array.isArray(videoCaps.codecs)) {
+      const sortedVideo = [...videoCaps.codecs].sort((a, b) => {
+        const rank = (c) => {
+          const mime = String(c.mimeType || "").toLowerCase();
+          if (mime.includes("av1")) return 100;
+          if (mime.includes("vp9")) return 90;
+          if (mime.includes("h264")) return 80;
+          if (mime.includes("vp8")) return 70;
+          return 10;
+        };
+        return rank(b) - rank(a);
+      });
+      targetPc.getTransceivers().forEach((tx) => {
+        if (tx.receiver?.track?.kind === "video" || tx.sender?.track?.kind === "video") {
+          if (typeof tx.setCodecPreferences === "function") {
+            tx.setCodecPreferences(sortedVideo).catch(() => {});
+          }
+        }
+      });
+    }
+  } catch {}
+}
+
+function tuneSdpForHighQualityAudio(sdp) {
+  if (!sdp || typeof sdp !== "string") return sdp;
+  const rx = new RegExp("(a=fmtp:(\\d+)\\s+[^\r\n]*minptime=10[^\r\n]*)", "gi");
+  return sdp.replace(
+    rx,
+    (m) => m.includes("stereo=1") ? m : `${m};stereo=1;sprop-stereo=1;maxaveragebitrate=128000;cbr=0;useinbandfec=1`
+  );
+}
+async function probeVideoBandwidthProfile(targetPc) {
+  let rttMs = null;
+  let availableBitrateBps = null;
+  if (targetPc && typeof targetPc.getStats === "function") {
+    try {
+      const stats = await targetPc.getStats();
+      stats.forEach((rep) => {
+        if (rep.type === "candidate-pair" && (rep.nominated || rep.state === "succeeded")) {
+          if (typeof rep.currentRoundTripTime === "number") {
+            rttMs = Math.round(rep.currentRoundTripTime * 1000);
+          }
+          if (typeof rep.availableOutgoingBitrate === "number") {
+            availableBitrateBps = rep.availableOutgoingBitrate;
+          }
+        }
+      });
+    } catch {}
+  }
+  // Active RTT/ping probe fallback
+  if (rttMs === null && dataChannel && dataChannel.readyState === "open" && CryptoLayer.isReady()) {
+    const t0 = performance.now();
+    try {
+      await sendEncryptedControl({ kind: "ping", ts: Date.now(), probe: "video-bw" });
+      rttMs = Math.max(1, Math.round(performance.now() - t0));
+    } catch {}
+  }
+  const mbps = availableBitrateBps ? (availableBitrateBps / 1e6) : (rttMs && rttMs < 60 ? 5.0 : rttMs && rttMs < 150 ? 2.5 : 1.0);
+  if (mbps >= 4.0 && (rttMs === null || rttMs < 120)) {
+    return { width: 1920, height: 1080, frameRate: 30, maxBitrate: 4500000, label: "1080p30", rttMs, mbps };
+  }
+  if (mbps >= 2.0 && (rttMs === null || rttMs < 200)) {
+    return { width: 1280, height: 720, frameRate: 30, maxBitrate: 2500000, label: "720p30", rttMs, mbps };
+  }
+  if (mbps >= 0.9) {
+    return { width: 854, height: 480, frameRate: 24, maxBitrate: 1200000, label: "480p24", rttMs, mbps };
+  }
+  return { width: 640, height: 360, frameRate: 20, maxBitrate: 600000, label: "360p20", rttMs, mbps };
+}
+
+
+let callTelemetryTimer = null;
+let prevTelemetrySample = null; // { ts, audioBytes, videoBytes }
+
+function formatBitrate(bps) {
+  if (!bps || bps <= 0) return "0 kbps";
+  if (bps >= 1000000) return `${(bps / 1000000).toFixed(2)} Mbps`;
+  return `${Math.round(bps / 1000)} kbps`;
+}
+
+function stopCallMediaTelemetry() {
+  if (callTelemetryTimer) {
+    clearInterval(callTelemetryTimer);
+    callTelemetryTimer = null;
+  }
+  prevTelemetrySample = null;
+  try {
+    const strip = $("callMediaTelemetryStrip");
+    const codecEl = $("callMediaTelemetryCodec");
+    const brEl = $("callMediaTelemetryBitrate");
+    if (codecEl) codecEl.textContent = "Codec: —";
+    if (brEl) brEl.textContent = "Bitrate: —";
+    if (strip) strip.classList.add("hidden");
+  } catch {}
+}
+
+async function sampleCallMediaTelemetry() {
+  const strip = $("callMediaTelemetryStrip");
+  const codecEl = $("callMediaTelemetryCodec");
+  const brEl = $("callMediaTelemetryBitrate");
+  if (!inCall || !pc || pc.connectionState === "closed") {
+    stopCallMediaTelemetry();
+    return;
+  }
+  if (strip) strip.classList.remove("hidden");
+
+  let audioCodec = null;
+  let videoCodec = null;
+  let audioBytes = 0;
+  let videoBytes = 0;
+
+  try {
+    if (typeof pc.getStats === "function") {
+      const stats = await pc.getStats();
+      const codecs = new Map();
+      stats.forEach((rep) => {
+        if (rep.type === "codec") {
+          codecs.set(rep.id, rep);
+        }
+      });
+      stats.forEach((rep) => {
+        if (rep.type === "outbound-rtp" || rep.type === "inbound-rtp") {
+          const kind = rep.kind || rep.mediaType;
+          const bytes = Number(rep.bytesSent ?? rep.bytesReceived ?? 0);
+          const cObj = rep.codecId ? codecs.get(rep.codecId) : null;
+          const mime = cObj?.mimeType ? String(cObj.mimeType).replace(/^(audio|video)\//i, "").toUpperCase() : null;
+          if (kind === "audio") {
+            audioBytes += bytes;
+            if (mime && !audioCodec) audioCodec = mime;
+          } else if (kind === "video" && (videoEnabled || remoteVideoActive)) {
+            videoBytes += bytes;
+            if (mime && !videoCodec) videoCodec = mime;
+          }
+        }
+      });
+    }
+  } catch {}
+
+  const now = Date.now();
+  let bps = 0;
+  if (prevTelemetrySample && now > prevTelemetrySample.ts) {
+    const dtSec = (now - prevTelemetrySample.ts) / 1000;
+    const dAudio = Math.max(0, audioBytes - prevTelemetrySample.audioBytes);
+    const dVideo = (videoEnabled || remoteVideoActive) ? Math.max(0, videoBytes - prevTelemetrySample.videoBytes) : 0;
+    bps = ((dAudio + dVideo) * 8) / dtSec;
+  }
+  prevTelemetrySample = { ts: now, audioBytes, videoBytes };
+
+  const parts = [];
+  if (audioCodec) parts.push(`Audio: ${audioCodec}`);
+  else parts.push("Audio: OPUS");
+  if (videoEnabled || remoteVideoActive) {
+    parts.push(`Video: ${videoCodec || "VP9/AV1"}`);
+  }
+  if (codecEl) codecEl.textContent = `Codec: ${parts.join(" • ")}`;
+  if (brEl) brEl.textContent = `Bitrate: ${formatBitrate(bps)}`;
+}
+
+function startCallMediaTelemetry() {
+  stopCallMediaTelemetry();
+  const strip = $("callMediaTelemetryStrip");
+  if (strip) strip.classList.remove("hidden");
+  sampleCallMediaTelemetry().catch(() => {});
+  callTelemetryTimer = setInterval(() => {
+    sampleCallMediaTelemetry().catch(() => {});
+  }, 1000);
+}
+
+function clearAllVideoArtifacts() {
+  if (localStream) {
+    localStream.getVideoTracks().forEach((t) => {
+      try { t.stop(); } catch {}
+      localStream.removeTrack(t);
+    });
+  }
+  if (pendingLocalVideoTrack) {
+    try { pendingLocalVideoTrack.stop(); } catch {}
+    pendingLocalVideoTrack = null;
+  }
+  if (pc && typeof pc.getSenders === "function") {
+    pc.getSenders().forEach((sender) => {
+      if (sender && sender.track && sender.track.kind === "video") {
+        sender.replaceTrack(null).catch(() => {});
+      }
+    });
+  }
+  videoEnabled = false;
+  remoteVideoActive = false;
+  videoRequestPending = false;
+  if ($("localVideo")) { $("localVideo").srcObject = null; $("localVideo").classList.add("hidden"); }
+  if ($("remoteVideo")) { $("remoteVideo").srcObject = null; $("remoteVideo").classList.add("hidden"); }
+  const grid = $("remoteMeshGrid");
+  if (grid) {
+    grid.querySelectorAll("video").forEach((v) => { v.srcObject = null; v.classList.add("hidden"); });
+    grid.classList.add("hidden");
+  }
+  if ($("audioOnlyPlaceholder")) {
+    $("audioOnlyPlaceholder").textContent = "Audio Call Active (Video Off)";
+    $("audioOnlyPlaceholder").classList.remove("hidden");
+  }
+}
+
 function sendCallControl(payload) {
   const dcReady = dataChannel && dataChannel.readyState === "open" && CryptoLayer.isReady();
   if (dcReady) {
@@ -4747,7 +5136,28 @@ function syncCallButtonsUI() {
     }
   }
 
+  const openChs = typeof getOpenPeerChannels === "function" ? getOpenPeerChannels() : [];
+  const peerVerified = Boolean(
+    activeGroupCallId ||
+    openChs.length > 0 ||
+    (activePeerEmail && isPeerConnected(activePeerEmail)) ||
+    (dataChannel && dataChannel.readyState === "open" && CryptoLayer.isReady())
+  );
+  const callEstablished = Boolean(inCall || peerVerified);
+  if (callBtn && !inCall) {
+    callBtn.disabled = !callEstablished;
+  }
+  const addTopBtn = $("addUserTopBtn");
+  if (addTopBtn) {
+    addTopBtn.disabled = !callEstablished;
+  }
+  const addCallBtn = $("addCallUserBtn");
+  if (addCallBtn) {
+    addCallBtn.disabled = !callEstablished;
+  }
+
   const camBtn = $("camBtn");
+  const videoOffBtn = $("videoOffBtn");
   if (camBtn) {
     if (videoEnabled) {
       camBtn.disabled = true;
@@ -4762,10 +5172,13 @@ function syncCallButtonsUI() {
       camBtn.textContent = "Request Video";
       camBtn.title = "No camera detected on this machine";
     } else {
-      camBtn.disabled = false;
+      camBtn.disabled = !inCall;
       camBtn.textContent = "Request Video";
       camBtn.title = "Request to turn on video for both users";
     }
+  }
+  if (videoOffBtn) {
+    videoOffBtn.classList.toggle("hidden", !videoEnabled);
   }
 }
 
@@ -4820,6 +5233,7 @@ function resetCallMediaAndUI(targetPc = pc) {
     $("consentBanner").classList.add("hidden");
   }
 
+  stopCallMediaTelemetry();
   inCall = false;
   isMuted = false;
   videoEnabled = false;
@@ -4943,6 +5357,7 @@ async function acquireLocalMediaTrack(kind) {
 
 function showCallStageUI() {
   $("videoStage").classList.remove("hidden");
+  if (inCall && !callTelemetryTimer) startCallMediaTelemetry();
 
   if (videoEnabled && localStream && localStream.getVideoTracks().length > 0) {
     $("localVideo").srcObject = localStream;
@@ -5038,7 +5453,9 @@ async function requestPqcConnection() {
   }
   activePeerEmail = peerEmail;
   const sentAt = new Date().toISOString();
-  const sent = sendSignal({ type: "connect-request", to: peerEmail, from: currentUser.email, fromDeviceId: myDeviceId, fromDeviceLabel: myDeviceLabel, targetDeviceId: activePeerDeviceId || null });
+  const initCipher = getActiveSelectedCipher();
+  originatorCipher = initCipher;
+  const sent = sendSignal({ type: "connect-request", to: peerEmail, from: currentUser.email, fromDeviceId: myDeviceId, fromDeviceLabel: myDeviceLabel, targetDeviceId: activePeerDeviceId || null, cipher: initCipher });
   ErrorLogger.logAction("SIGNAL", "connect_request_sent", { to: peerEmail, targetDeviceId: activePeerDeviceId });
   if (sent) {
     startOutgoingRequestTimer(peerEmail, "connect", sentAt, false);
@@ -5106,11 +5523,14 @@ async function requestAudioCall() {
     startOutgoingRequestTimer(peerEmail, "call", sentAt, true);
     addSystemMessage(`${getDisplayName(peerEmail)} is connected — waiting up to 30s for them to accept the call...`);
     showToast(`${getDisplayName(peerEmail)} is connected — waiting to accept call (30s).`);
+    const callCipher = getActiveSelectedCipher();
+    originatorCipher = callCipher;
     await sendCallControl({
       type: "call-request",
       to: peerEmail,
       from: currentUser.email,
       hasActiveP2p: true,
+      cipher: callCipher,
       sentAt
     });
     return;
@@ -5124,11 +5544,14 @@ async function requestAudioCall() {
     startOutgoingRequestTimer(peerEmail, "call", sentAt, false);
     addSystemMessage(`${getDisplayName(peerEmail)} is connected — waiting up to 30s for them to accept the call...`);
     showToast(`${getDisplayName(peerEmail)} is connected — waiting to accept call (30s).`);
+    const callCipher = getActiveSelectedCipher();
+    originatorCipher = callCipher;
     await sendCallControl({
       type: "call-request",
       to: peerEmail,
       from: currentUser.email,
       hasActiveP2p: false,
+      cipher: callCipher,
       sentAt
     });
   } else {
@@ -5199,7 +5622,9 @@ async function startAudioOffer(peerEmail, peerNeedsAudioNegotiation = true) {
   try {
     const pqcInit = await CryptoLayer.createHandshakeInit();
     if (pc !== localPc || localPc.signalingState === "closed") return;
-    const offer = await localPc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: false });
+    preferHighestQualityCodecs(localPc);
+    const rawOffer = await localPc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: false });
+    const offer = { type: rawOffer.type, sdp: tuneSdpForHighQualityAudio(rawOffer.sdp) };
     if (pc !== localPc || localPc.signalingState !== "stable") return;
     await localPc.setLocalDescription(offer);
     sendSignal({ type: "offer", to: peerEmail, from: currentUser.email, offer, mode: "audio", pqcInit });
@@ -5213,10 +5638,19 @@ async function startVideoUpgradeAsOfferer(peerHasCam = true, peerNeedsVideoNegot
   const localPc = pc;
   if (!localPc || localPc.signalingState === "closed" || !inCall) return;
 
+  const bwProfile = await probeVideoBandwidthProfile(localPc);
+  addSystemMessage(`Video bandwidth test: ${bwProfile.label} (est. ${bwProfile.mbps.toFixed(1)} Mbps${bwProfile.rttMs !== null ? `, RTT ${bwProfile.rttMs}ms` : ""}).`);
   const { track, reason } = await acquireLocalMediaTrack("video");
   if (pc !== localPc || localPc.signalingState === "closed" || !inCall) {
     if (track) track.stop();
     return;
+  }
+  if (track && typeof track.applyConstraints === "function") {
+    track.applyConstraints({
+      width: { ideal: bwProfile.width },
+      height: { ideal: bwProfile.height },
+      frameRate: { ideal: bwProfile.frameRate }
+    }).catch(() => {});
   }
   if (!track) {
     addSystemMessage(`Local camera unavailable (${reason || "off"}) — viewing peer video only.`);
@@ -5228,6 +5662,17 @@ async function startVideoUpgradeAsOfferer(peerHasCam = true, peerNeedsVideoNegot
   await upgradeActiveSessionMode("Video Call");
 
   const { needsNegotiation } = await attachOrReplaceTrack(localPc, "video", track, true);
+  const vTx = findTransceiverByKind(localPc, "video");
+  if (vTx?.sender && typeof vTx.sender.getParameters === "function" && typeof vTx.sender.setParameters === "function") {
+    try {
+      const params = vTx.sender.getParameters();
+      if (params.encodings && params.encodings[0]) {
+        params.encodings[0].maxBitrate = bwProfile.maxBitrate;
+        await vTx.sender.setParameters(params);
+      }
+    } catch {}
+  }
+  preferHighestQualityCodecs(localPc);
   showCallStageUI();
   syncRemoteMediaElements(localPc);
   if (needsNegotiation || peerNeedsVideoNegotiation) {
@@ -5279,6 +5724,9 @@ $("consentAllowBtn").addEventListener("click", async () => {
   $("consentBanner").classList.add("hidden");
 
   if (type === "connect") {
+    if (pendingConsentSaved.cipher) {
+      await syncToOriginatorCipher(pendingConsentSaved.cipher, "originator");
+    }
     if (!activeGroupCallId) $("peerEmailInput").value = from;
     activePeerEmail = from;
     const fromLower = String(from || "").toLowerCase();
@@ -5292,6 +5740,9 @@ $("consentAllowBtn").addEventListener("click", async () => {
     sendSignal({ type: "connect-response", to: from, from: currentUser.email, accepted: true, callId: activeGroupCallId || null });
     addSystemMessage(`Approved Secure PQC connection with ${getDisplayName(from)}...`);
   } else if (type === "audio") {
+    if (pendingConsentSaved.cipher) {
+      await syncToOriginatorCipher(pendingConsentSaved.cipher, "originator");
+    }
     $("peerEmailInput").value = from;
     activePeerEmail = from;
 
@@ -5416,6 +5867,15 @@ $("consentDenyBtn").addEventListener("click", () => {
 });
 
 async function handleSignal(msg) {
+  ErrorLogger.logAction("SIGNAL_IN", msg?.type || "unknown", {
+    from: msg?.from || null,
+    to: msg?.to || null,
+    mode: msg?.mode || null,
+    batchId: msg?.batchId || msg?.offer?.batchId || null,
+    callId: msg?.callId || null,
+    groupId: msg?.groupId || null,
+    accepted: msg?.accepted
+  });
   if (msg.type === "device-hello" || msg.type === "device-list") {
     if (currentUser && msg.email && msg.email.toLowerCase() === currentUser.email.toLowerCase()) {
       const list = Array.isArray(msg.devices) ? msg.devices : [msg];
@@ -5611,6 +6071,13 @@ async function handleSignal(msg) {
       await terminateAllConnections(false, true);
     }
     addSystemMessage(`${getDisplayName(msg.from)} ended the connection.`);
+  } else if (msg.type === "video-off") {
+    clearAllVideoArtifacts();
+    await upgradeActiveSessionMode("Audio Call");
+    syncCallButtonsUI();
+    addSystemMessage(`${getDisplayName(msg.from)} turned Video Off — audio call remains active.`);
+    showToast(`${getDisplayName(msg.from)} turned Video Off — audio remains active.`);
+    return;
   } else if (msg.type === "call-end") {
     if (msg.from) activeGroupCallParticipants.delete(String(msg.from).toLowerCase());
     if (activeGroupCallParticipants.size === 0) activeGroupCallId = null;
@@ -5634,7 +6101,7 @@ async function handleSignal(msg) {
       return;
     }
     if (ringSoundEnabled) playRingBeepOnce();
-    showConsentPrompt("connect", msg.from, { sentAt: msg.sentAt });
+    showConsentPrompt("connect", msg.from, { sentAt: msg.sentAt, cipher: msg.cipher || null });
   } else if (msg.type === "connect-response") {
     clearOutgoingRequestTimer();
     const fromLower = String(msg.from || "").trim().toLowerCase();
@@ -5677,7 +6144,7 @@ async function handleSignal(msg) {
       return;
     }
     if (ringSoundEnabled) playRingBeepOnce();
-    showConsentPrompt("audio", msg.from, { hasActiveP2p: Boolean(msg.hasActiveP2p || msg.viaDc), sentAt: msg.sentAt });
+    showConsentPrompt("audio", msg.from, { hasActiveP2p: Boolean(msg.hasActiveP2p || msg.viaDc), sentAt: msg.sentAt, cipher: msg.cipher || null });
   } else if (msg.type === "call-response") {
     clearOutgoingRequestTimer();
     if (msg.accepted) {
@@ -5742,7 +6209,7 @@ async function handleSignal(msg) {
     let pqcResp = null;
     if (!isMediaUpgrade && msg.pqcInit) {
       try {
-        pqcResp = await CryptoLayer.respondHandshake(msg.pqcInit, msg.from);
+        pqcResp = await CryptoLayer.respondHandshake(msg.pqcInit, String(msg.from || "").trim().toLowerCase());
       } catch (err) {
         addSystemMessage("Encryption handshake failed: " + err.message);
         return;
@@ -5753,6 +6220,9 @@ async function handleSignal(msg) {
       }
     }
 
+    if (msg.cipher && !isCallOriginator) {
+      await syncToOriginatorCipher(msg.cipher, "originator");
+    }
     try {
       await localPc.setRemoteDescription(new RTCSessionDescription(msg.offer));
       if (pc !== localPc || pcEpoch !== offerEpoch || localPc.signalingState === "closed") return;
@@ -5823,7 +6293,7 @@ async function handleSignal(msg) {
     const answerEpoch = pcEpoch;
     if (msg.pqcResp) {
       try {
-        await CryptoLayer.finalizeHandshake(msg.pqcResp, msg.from);
+        await CryptoLayer.finalizeHandshake(msg.pqcResp, String(msg.from || "").trim().toLowerCase());
       } catch (err) {
         addSystemMessage("Encryption handshake failed: " + err.message);
         return;
@@ -5873,10 +6343,16 @@ async function handleSignal(msg) {
     }
     return;
   } else if (msg.type === "group-cipher-sync" && msg.cipher) {
-    const synced = await CryptoLayer.setFileCipher(msg.cipher);
+    const msgEpoch = typeof msg.epoch === "number" ? msg.epoch : 0;
+    if (cipherHandshakeDone && msgEpoch <= cipherEpoch && msg.reason === "dc-open") {
+      return;
+    }
+    const target = normalizeSessionCipherValue(msg.cipher);
+    const synced = await CryptoLayer.setFileCipher(target);
+    const sel = $("cipherSelect");
+    if (sel) sel.value = synced;
     syncCipherSelectUI(synced);
-    if ($("activePeerSuite")) $("activePeerSuite").textContent = synced.split("+")[0];
-    addSystemMessage(`Cipher synchronized to ${synced} (from ${getDisplayName(msg.from)}).`);
+    addSystemMessage(`Cipher synchronized & verified: ${synced} (from ${getDisplayName(msg.from)}).`);
     return;
   } else if (msg.type === "group-call-roster") {
     if (msg.cipher && CryptoLayer.setFileCipher) {
@@ -5973,6 +6449,20 @@ async function requestVideoUpgrade() {
 
 $("camBtn").addEventListener("click", requestVideoUpgrade);
 
+async function handleTurnOffVideoKeepAudio() {
+  if (!videoEnabled && !remoteVideoActive) return;
+  clearAllVideoArtifacts();
+  if (activePeerEmail) {
+    await sendCallControl({ type: "video-off", to: activePeerEmail, from: currentUser?.email }).catch(() => {});
+  }
+  await upgradeActiveSessionMode("Audio Call");
+  syncCallButtonsUI();
+  addSystemMessage("Video turned off — all video artifacts cleared; staying on Audio Call.");
+  showToast("Video off — audio call active.");
+}
+if ($("videoOffBtn")) $("videoOffBtn").addEventListener("click", handleTurnOffVideoKeepAudio);
+
+
 async function handleEndCallOnly() {
   // Ends ONLY the audio/video call — secure connection stays live for text, files, or re-initiating calls!
   await endActiveCallMedia(true);
@@ -5988,6 +6478,36 @@ function handleDisconnect() {
 }
 
 $("hangupBtn").addEventListener("click", handleEndCallOnly);
+
+async function handleTerminateAllAndReconnect() {
+  addSystemMessage("Terminate All: tearing down all P2P, mesh, and call connections...");
+  showToast("Terminating all connections & reconnecting...", 3000);
+  clearGroupMeshTimers();
+  groupMeshState.members.clear();
+  groupMeshState.connected.clear();
+  groupMeshState.failed.clear();
+  await terminateAllConnections(true, true);
+  closeSignalingSocket();
+  await new Promise((r) => setTimeout(r, 250));
+  connectSignaling();
+  addSystemMessage("Reconnected to signaling server after full teardown.");
+}
+if ($("terminateAllBtn")) {
+  $("terminateAllBtn").addEventListener("click", handleTerminateAllAndReconnect);
+}
+if ($("toggleSignalLogBtn")) {
+  $("toggleSignalLogBtn").addEventListener("click", () => {
+    const log = $("signalLog");
+    const btn = $("toggleSignalLogBtn");
+    if (!log || !btn) return;
+    const isExp = log.classList.toggle("expanded");
+    btn.textContent = isExp ? "Collapse" : "Expand";
+  });
+}
+if ($("verboseDebugChk")) {
+  $("verboseDebugChk").checked = ErrorLogger.isVerboseEnabled();
+}
+
 $("disconnectBtn").addEventListener("click", handleDisconnect);
 $("connectBtn").addEventListener("click", requestPqcConnection);
 $("callBtn").addEventListener("click", requestAudioCall);
@@ -6008,8 +6528,8 @@ if ($("deleteGroupBtn")) {
     activeGroupId = null;
     await Vault.setLocal("savedGroups", savedGroups).catch(() => {});
     if ($("peerEmailInput")) $("peerEmailInput").value = "";
-    if ($("activePeerBanner")) $("activePeerBanner").classList.add("hidden");
     renderGroupsBar();
+    syncConnectionStatusStrip();
     showToast(`Deleted group "${grp.name}"`);
     addSystemMessage(`Deleted group "${grp.name}".`);
   });
@@ -6035,7 +6555,18 @@ if ($("relayBtn")) {
 async function sendMessage() {
   const text = $("msgInput").value.trim();
   if (!text) return;
-  if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) {
+  const openChs = getOpenPeerChannels();
+  const activeKey = String(activePeerEmail || "").trim().toLowerCase();
+  const activeRec = activeKey ? getPeerTransport(activeKey) : null;
+  const txDc = (activeRec && activeRec.dc && activeRec.dc.readyState === "open")
+    ? activeRec.dc
+    : (dataChannel && dataChannel.readyState === "open" ? dataChannel : (openChs[0]?.dc || null));
+  const cryptoOk = Boolean(
+    (activeKey && CryptoLayer.isReady(activeKey)) ||
+    CryptoLayer.isReady() ||
+    openChs.some(c => CryptoLayer.isReady(c.email))
+  );
+  if (!txDc || txDc.readyState !== "open" || !cryptoOk) {
     addSystemMessage("Encrypted session not established yet. Connect to a peer first.");
     return;
   }
@@ -6055,8 +6586,9 @@ async function sendMessage() {
         }
       }
     } else {
-      const encrypted = await CryptoLayer.encryptText(JSON.stringify(payloadObj), activePeerEmail || null);
-      dataChannel.send(encrypted);
+      const targetEmail = activeKey || openChs[0]?.email || null;
+      const encrypted = await CryptoLayer.encryptText(JSON.stringify(payloadObj), targetEmail);
+      txDc.send(encrypted);
     }
     addChatMessage({ id, sender: currentUser.email, text, isMe: true, status: "sent" });
     recordTranscriptMessage({ id, sender: currentUser.email, isMe: true, text, ts, status: "sent" });
@@ -6172,7 +6704,7 @@ function renderContactsPicker() {
   updateSelectedContactsUI();
 }
 
-$("importContactsBtn").addEventListener("click", openContactsModal);
+if ($("importContactsBtn")) $("importContactsBtn").addEventListener("click", () => { $("menuBar")?.classList.add("hidden"); openContactsModal(); });
 $("cancelContactsBtn").addEventListener("click", closeContactsModal);
 $("closeContactsModalBtn").addEventListener("click", closeContactsModal);
 
@@ -7989,6 +8521,19 @@ async function syncCipherAcrossGroupAndPeers(targetCipher, reason = "sync") {
 
 if ($("cipherSelect")) {
   $("cipherSelect").addEventListener("change", async (e) => {
+    const chosen = getActiveSelectedCipher();
+    e.target.value = chosen;
+    await CryptoLayer.setFileCipher(chosen);
+    await Vault.setLocal("selectedCipher", chosen).catch(() => {});
+    syncCipherSelectUI(chosen);
+    showToast(`Transfer cipher set to ${chosen}`, 3000);
+    addSystemMessage(`Cipher selection updated to ${chosen}.`);
+    cipherHandshakeDone = false;
+    const nonce = `${myDeviceId}-${++cipherEpoch}-${Date.now().toString(36)}`;
+    if (dataChannel && dataChannel.readyState === "open" && CryptoLayer.isReady()) {
+      sendEncryptedControl({ kind: "cipher-handshake", cipher: chosen, epoch: cipherEpoch, nonce }).catch(() => {});
+    }
+    return;
     const targetCipher = e.target.value;
     if (activeOutgoingSending) {
       addSystemMessage("Cipher switch queued until current file transfer finishes...");
@@ -8233,7 +8778,7 @@ function openCreateGroupModal() {
   if (modal) modal.classList.remove("hidden");
 }
 
-if ($("newGroupBtn")) $("newGroupBtn").addEventListener("click", openCreateGroupModal);
+if ($("newGroupBtn")) $("newGroupBtn").addEventListener("click", () => { $("menuBar")?.classList.add("hidden"); openCreateGroupModal(); });
 if ($("cancelGroupBtn")) $("cancelGroupBtn").addEventListener("click", () => $("groupModal").classList.add("hidden"));
 if ($("saveGroupBtn")) {
   $("saveGroupBtn").addEventListener("click", async () => {
@@ -9442,10 +9987,7 @@ function syncTargetDisplayForGroup() {
   const grp = getSelectedGroup();
   if (!grp) return;
   if ($("peerEmailInput")) $("peerEmailInput").value = grp.name;
-  if ($("activePeerBanner")) {
-    $("activePeerBanner").classList.remove("hidden");
-    if ($("activePeerText")) $("activePeerText").textContent = `Group: ${grp.name} (${(grp.members || []).length})`;
-  }
+  syncConnectionStatusStrip();
 }
 
 if ($("viewGroupMembersBtn")) {

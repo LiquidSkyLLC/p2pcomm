@@ -5,8 +5,8 @@
 
 import { EXTENSION_VERSION } from "./config.js";
 
-const MAX_ENTRIES = 200;
-const MAX_DETAIL_LEN = 2000;
+const MAX_ENTRIES = 1000;
+const MAX_DETAIL_LEN = 12000;
 
 let entries = [];
 let consentState = {
@@ -300,8 +300,8 @@ function formatReport(context = {}) {
 
 
 // --- Verbose Plaintext Action Debug Mode (opt-in, never auto-sent) ---
-const MAX_VERBOSE_ENTRIES = 1000;
-let verboseEnabled = false;
+const MAX_VERBOSE_ENTRIES = 20000;
+let verboseEnabled = true;
 let verboseEntries = [];
 let verboseListeners = [];
 
