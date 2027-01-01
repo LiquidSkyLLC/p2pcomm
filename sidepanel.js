@@ -241,9 +241,7 @@ const storageReadyPromise = (async () => {
   const rse = await Vault.getLocal("ringSoundEnabled", true);
   ringSoundEnabled = rse !== false;
   updateRingSoundBtnUI();
-  const initCipher = CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : "ML-KEM-1024+AES-GCM-256";
-  if (CryptoLayer.setStrictPqForCipher) CryptoLayer.setStrictPqForCipher(initCipher);
-  syncCipherSelectUI(initCipher);
+  syncCipherSelectUI(CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : null);
   renderNonGmailHistory();
   const savedDndUntil = await Vault.getLocal("dndUntil", 0);
   if (typeof savedDndUntil === "number" && savedDndUntil > Date.now()) {
@@ -4152,18 +4150,10 @@ function setupDataChannel(dc, modeLabel = "Chat") {
 
         let data;
         try {
-          const raw = await CryptoLayer.decryptText(rawData, activePeerEmail);
+          const raw = await CryptoLayer.decryptText(rawData);
           data = JSON.parse(raw);
-          consecutiveDecryptErrs = 0;
         } catch (err) {
-          consecutiveDecryptErrs++;
           ErrorLogger.capture("CRYPTO", "Failed to decrypt incoming DataChannel text message", err);
-          if (consecutiveDecryptErrs >= 3 && dataChannel === localDc && dcEpoch === myDcEpoch) {
-            consecutiveDecryptErrs = 0;
-            ErrorLogger.warn("CRYPTO", `Repeated decryptText failures (${3}) — tearing down stale session for clean re-handshake`);
-            await terminateAllConnections(false, true);
-            addSystemMessage("Encryption key mismatch detected — connection reset. Reconnect to re-handshake.");
-          }
           return;
         }
 
@@ -4996,13 +4986,12 @@ async function openPqcTextOffer(peerEmail) {
   setupDataChannel(localPc.createDataChannel("chat"), "Chat");
 
   try {
-    const handshakeId = `${pcEpoch}-${Date.now().toString(36)}`;
-    const pqcInit = await CryptoLayer.createHandshakeInit(peerEmail);
+    const pqcInit = await CryptoLayer.createHandshakeInit();
     if (pc !== localPc || localPc.signalingState === "closed") return;
     const offer = await localPc.createOffer();
     if (pc !== localPc || localPc.signalingState !== "stable") return;
     await localPc.setLocalDescription(offer);
-    sendSignal({ type: "offer", to: peerEmail, from: currentUser.email, offer, mode: "text", pqcInit, handshakeId });
+    sendSignal({ type: "offer", to: peerEmail, from: currentUser.email, offer, mode: "text", pqcInit });
   } catch (err) {
     console.warn("Secure Comm: openPqcTextOffer failed:", localPc.signalingState, err?.name, err?.message);
     addSystemMessage(`Connection offer failed: ${err?.name || "Error"}`);
@@ -5659,19 +5648,15 @@ async function handleSignal(msg) {
     }
 
     const offerEpoch = pcEpoch;
-    const offerHandshakeId = msg.handshakeId || `${offerEpoch}-${msg.from}`;
     let pqcResp = null;
     if (!isMediaUpgrade && msg.pqcInit) {
       try {
-        pqcResp = await CryptoLayer.respondHandshake(msg.pqcInit, msg.from);
+        pqcResp = await CryptoLayer.respondHandshake(msg.pqcInit);
       } catch (err) {
         addSystemMessage("Encryption handshake failed: " + err.message);
         return;
       }
-      if (pc !== localPc || pcEpoch !== offerEpoch || localPc.signalingState === "closed") {
-        ErrorLogger.warn("CRYPTO", `Dropped stale offer handshake (${offerHandshakeId}) after epoch change`);
-        return;
-      }
+      if (pc !== localPc || pcEpoch !== offerEpoch || localPc.signalingState === "closed") return;
     }
 
     try {
@@ -5744,15 +5729,12 @@ async function handleSignal(msg) {
     const answerEpoch = pcEpoch;
     if (msg.pqcResp) {
       try {
-        await CryptoLayer.finalizeHandshake(msg.pqcResp, msg.from);
+        await CryptoLayer.finalizeHandshake(msg.pqcResp);
       } catch (err) {
         addSystemMessage("Encryption handshake failed: " + err.message);
         return;
       }
-      if (pc !== localPc || pcEpoch !== answerEpoch || localPc.signalingState !== "have-local-offer") {
-        ErrorLogger.warn("CRYPTO", `Dropped stale answer handshake at epoch ${answerEpoch}`);
-        return;
-      }
+      if (pc !== localPc || pcEpoch !== answerEpoch || localPc.signalingState !== "have-local-offer") return;
     }
     try {
       await localPc.setRemoteDescription(new RTCSessionDescription(msg.answer));
@@ -5795,7 +5777,6 @@ async function handleSignal(msg) {
     return;
   } else if (msg.type === "group-cipher-sync" && msg.cipher) {
     const synced = await CryptoLayer.setFileCipher(msg.cipher);
-    if (CryptoLayer.setStrictPqForCipher) CryptoLayer.setStrictPqForCipher(synced);
     syncCipherSelectUI(synced);
     if ($("activePeerSuite")) $("activePeerSuite").textContent = synced.split("+")[0];
     addSystemMessage(`Cipher synchronized to ${synced} (from ${getDisplayName(msg.from)}).`);
@@ -7912,7 +7893,6 @@ if ($("cipherSelect")) {
       while (activeOutgoingSending) { await new Promise(r => setTimeout(r, 250)); }
     }
     await CryptoLayer.setFileCipher(targetCipher);
-    if (CryptoLayer.setStrictPqForCipher) CryptoLayer.setStrictPqForCipher(targetCipher);
     syncCipherSelectUI(targetCipher);
     await Vault.setLocal("selectedCipher", targetCipher).catch(() => {});
     if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) {

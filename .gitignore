@@ -3,3 +3,6 @@ node_modules/
 *.pem
 *.crx
 .env
+
+*.zip
+client_secret*.json
