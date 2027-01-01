@@ -2818,25 +2818,48 @@ async function handleIncomingFileOffer(msg) {
     ui.statusEl.textContent = "Accepted — waiting for encrypted chunks...";
     try {
       const offeredCipher = msg.cipher || CryptoLayer.getFileCipher();
-      const senderSigOk = msg.cipherAttest
-        ? await CryptoLayer.verifyCipherAttestation(batchId, offeredCipher, msg.cipherAttest.sigB64)
-        : false;
-      await CryptoLayer.setFileCipher(offeredCipher);
-      syncCipherSelectUI(offeredCipher);
+      const dcReady = Boolean(dataChannel && dataChannel.readyState === "open" && CryptoLayer.isReady());
       const rxBatch = incomingBatches.get(batchId);
       if (rxBatch) {
         rxBatch.offeredCipher = offeredCipher;
         rxBatch.activeCipher = offeredCipher;
       }
-      const rxAttest = await CryptoLayer.createCipherAttestation(batchId, offeredCipher);
-      await sendEncryptedControl({
-        kind: "file-accept",
-        batchId,
-        cipher: offeredCipher,
-        senderSigOk,
-        cipherAttest: rxAttest,
-        acceptedFileIds: safeFiles.map(f => f.fileId)
-      });
+      if (dcReady) {
+        const senderSigOk = msg.cipherAttest
+          ? await CryptoLayer.verifyCipherAttestation(batchId, offeredCipher, msg.cipherAttest.sigB64)
+          : false;
+        await CryptoLayer.setFileCipher(offeredCipher);
+        syncCipherSelectUI(offeredCipher);
+        const rxAttest = await CryptoLayer.createCipherAttestation(batchId, offeredCipher);
+        await sendEncryptedControl({
+          kind: "file-accept",
+          batchId,
+          cipher: offeredCipher,
+          senderSigOk,
+          cipherAttest: rxAttest,
+          acceptedFileIds: safeFiles.map(f => f.fileId)
+        });
+      } else if (msg.groupId || sender) {
+        const senderKey = String(sender || "").trim().toLowerCase();
+        const acceptedFileIds = safeFiles.map(f => f.fileId);
+        const list = pendingFileAccepts.get(senderKey) || [];
+        list.push({ batchId, offeredCipher, acceptedFileIds });
+        pendingFileAccepts.set(senderKey, list);
+        ui.statusEl.textContent = "Accepted via signaling — reconnecting P2P to receive chunks...";
+        sendSignal({
+          type: "group-file-accept",
+          to: sender,
+          from: currentUser?.email,
+          batchId,
+          groupId: msg.groupId || null,
+          cipher: offeredCipher,
+          acceptedFileIds,
+          needsReconnect: true
+        });
+        addSystemMessage(`Accepted file offer (${batchId.slice(0, 8)}) via signaling; queued for auto-send on P2P reconnect.`);
+      } else {
+        throw new Error("Encrypted channel is not open.");
+      }
     } catch (err) {
       ErrorLogger.capture("FILE", "Failed to send file-accept control message", err);
       ui.statusEl.textContent = "Accept failed: " + err.message;
@@ -3938,6 +3961,31 @@ function setupDataChannel(dc, modeLabel = "Chat") {
     setTimeout(() => runBackgroundCipherProbe(myDcEpoch), 600);
     if (!activeSessionId) {
       await startHistorySession(activePeerEmail, modeLabel);
+    }
+    if (activePeerEmail) {
+      const pKey = String(activePeerEmail).trim().toLowerCase();
+      const queued = pendingFileAccepts.get(pKey);
+      if (queued && queued.length > 0) {
+        pendingFileAccepts.delete(pKey);
+        for (const q of queued) {
+          try {
+            await CryptoLayer.setFileCipher(q.offeredCipher);
+            syncCipherSelectUI(q.offeredCipher);
+            const rxAttest = await CryptoLayer.createCipherAttestation(q.batchId, q.offeredCipher);
+            await sendEncryptedControl({
+              kind: "file-accept",
+              batchId: q.batchId,
+              cipher: q.offeredCipher,
+              senderSigOk: false,
+              cipherAttest: rxAttest,
+              acceptedFileIds: q.acceptedFileIds
+            });
+            addSystemMessage(`Auto-sent queued file-accept for batch ${String(q.batchId || "").slice(0, 8)} after reconnect.`);
+          } catch (err) {
+            ErrorLogger.warn("FILE", "Failed to flush queued file-accept", err);
+          }
+        }
+      }
     }
     const input = $("msgInput");
     if (input) input.focus();
@@ -5215,6 +5263,25 @@ async function handleSignal(msg) {
   }
   if (msg.type === "group-file-offer" && msg.offer) {
     await handleIncomingFileOffer(msg.offer);
+    return;
+  }
+  if (msg.type === "group-file-accept") {
+    const accPeer = String(msg.from || "").trim().toLowerCase();
+    const gApproval = pendingGroupFileApprovals.get(msg.batchId);
+    if (gApproval && accPeer) {
+      gApproval.accepted.add(accPeer);
+    }
+    const dcOpen = Boolean(dataChannel && dataChannel.readyState === "open" && CryptoLayer.isReady() && activePeerEmail && activePeerEmail.toLowerCase() === accPeer);
+    if (!dcOpen && accPeer) {
+      addSystemMessage(`${getDisplayName(accPeer)} accepted file batch ${String(msg.batchId || "").slice(0, 8)} — auto-reconnecting P2P...`);
+      try {
+        await openPqcTextOffer(accPeer);
+      } catch (err) {
+        ErrorLogger.warn("WEBRTC", "Auto-reconnect on group-file-accept failed", err);
+      }
+    } else {
+      addSystemMessage(`${getDisplayName(accPeer)} accepted file batch ${String(msg.batchId || "").slice(0, 8)}.`);
+    }
     return;
   }
   if (msg.type === "group-invite" && msg.group) {
@@ -8388,6 +8455,7 @@ let activeGroupRosterGroupId = null;
 let groupLivenessTimer = null;
 const GROUP_LIVENESS_INTERVAL_MS = 8000;
 const pendingGroupFileApprovals = new Map(); // batchId -> { members: Set, accepted: Set, declined: Set, timer, resolve }
+const pendingFileAccepts = new Map(); // peerEmailLower -> [{ batchId, offeredCipher, acceptedFileIds, cipherAttest }]
 const addedByMeParticipants = new Set(); // emailLower of users added to the current call by this client
 let callTerminatedState = false;
 let callMediaRecorder = null;
