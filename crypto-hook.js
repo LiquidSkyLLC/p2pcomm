@@ -343,7 +343,7 @@ export const CryptoLayer = {
       st.activeSuite = mat.suite;
       st.negotiatedFileCipher = mat.cipher;
     }
-    if (!sessionAesKey) {
+    if (!sessionAesKey || !peerId) {
       sessionAesKey = mat.aesKey;
       sessionFileRawSecret = mat.rawSecret;
       sessionFileAesKey = mat.fileAesKey;
@@ -467,7 +467,7 @@ export const CryptoLayer = {
   },
   benchmarkFileCiphers,
   pickFastestCipherForTier,
-  async encryptFileChunk(plainBytes, aadLabel = "SC-FILE-CHUNK-V1") {
+  async encryptFileChunk(plainBytes, aadLabel = "SC-FILE-CHUNK-V1", peerId = null) {
     if (negotiatedFileCipher === "AES-CTR-256") {
       const ctrKey = sessionFileCtrKey || (sessionFileRawSecret ? (sessionFileCtrKey = await deriveFileCipherKey("AES-CTR-256")) : null);
       if (!ctrKey) throw new Error("Encrypted CTR session not established");
@@ -493,7 +493,7 @@ export const CryptoLayer = {
     out.set(cipher, 1 + iv.length);
     return out;
   },
-  async decryptFileChunk(rawBuffer, aadLabel = "SC-FILE-CHUNK-V1") {
+  async decryptFileChunk(rawBuffer, aadLabel = "SC-FILE-CHUNK-V1", peerId = null) {
     const data = rawBuffer instanceof Uint8Array ? rawBuffer : new Uint8Array(rawBuffer);
     if (data.length < 18) throw new Error("Invalid encrypted binary frame");
     const headerByte = data[0];

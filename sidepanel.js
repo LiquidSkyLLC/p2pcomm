@@ -134,6 +134,7 @@ let importedContacts = [];
 let savedGroups = [];
 let activeGroupId = null;
 const peerSessions = new Map();
+const peerConnections = new Map(); // peerLower -> { pc, dc, epoch, ready, peerEmail, lastActivityTs }
 let activeSessionId = null;
 let activeSessionTranscript = null;
 let vaultCheckpointTimer = null;
@@ -3937,30 +3938,36 @@ async function flushPendingIceCandidates(targetPc = pc) {
 
 function createPeerConnection(peerEmail) {
   const peerLower = String(peerEmail || "").trim().toLowerCase();
-  const isGroupMesh = Boolean(activeGroupCallId || groupMeshState.members.has(peerLower) || getSelectedGroup());
-  if (dataChannel) {
-    if (isGroupMesh && activePeerEmail && activePeerEmail.toLowerCase() !== peerLower) {
-      registerPeerSession(activePeerEmail, { pc, dc: dataChannel, cryptoReady: CryptoLayer.isReady(), suite: CryptoLayer.getSuite(), fingerprint: CryptoLayer.getFingerprint() });
-    } else {
+  const isGroupMesh = Boolean(activeGroupCallId || (peerLower && groupMeshState.members.has(peerLower)) || getSelectedGroup());
+  const existingForPeer = peerLower ? peerConnections.get(peerLower) : null;
+  if (existingForPeer) {
+    if (existingForPeer.dc) detachAndCloseDataChannel(existingForPeer.dc);
+    if (existingForPeer.pc) detachAndClosePc(existingForPeer.pc);
+    peerConnections.delete(peerLower);
+  }
+  if (!isGroupMesh) {
+    if (dataChannel) {
       detachAndCloseDataChannel(dataChannel);
+      dataChannel = null;
+      dcEpoch++;
     }
-    dataChannel = null;
-    dcEpoch++;
-  }
-  if (pc) {
-    if (isGroupMesh && activePeerEmail && activePeerEmail.toLowerCase() !== peerLower) {
-      registerPeerSession(activePeerEmail, { pc, dc: peerSessions.get(activePeerEmail.toLowerCase())?.dc || null, cryptoReady: CryptoLayer.isReady(), suite: CryptoLayer.getSuite(), fingerprint: CryptoLayer.getFingerprint() });
-    } else {
+    if (pc) {
       detachAndClosePc(pc);
+      pc = null;
+    }
+  } else if (activePeerEmail && activePeerEmail.toLowerCase() !== peerLower) {
+    const prevKey = activePeerEmail.toLowerCase();
+    if (!peerConnections.has(prevKey) && (pc || dataChannel)) {
+      setPeerTransport(prevKey, { pc, dc: dataChannel, epoch: pcEpoch, ready: Boolean(dataChannel?.readyState === "open") });
     }
   }
-  pcEpoch++;
+  const localEpoch = ++pcEpoch;
   pendingIceCandidates = [];
   activePeerEmail = peerEmail;
   const localPc = new RTCPeerConnection({ ...STUN_CONFIG, encodedInsertableStreams: true });
   pc = localPc;
   if (peerLower) {
-    registerPeerSession(peerLower, { pc: localPc, dc: null, cryptoReady: CryptoLayer.isReady(), suite: CryptoLayer.getSuite(), fingerprint: CryptoLayer.getFingerprint() });
+    setPeerTransport(peerLower, { pc: localPc, dc: null, epoch: localEpoch, ready: false });
   }
 
   localPc.onicecandidate = (e) => {
@@ -4029,13 +4036,27 @@ function createPeerConnection(peerEmail) {
 }
 
 function setupDataChannel(dc, modeLabel = "Chat", peerEmail = null) {
+  const dcPeerEmail = String(peerEmail || activePeerEmail || "").trim().toLowerCase() || null;
+  const isGroupMesh = Boolean(activeGroupCallId || (dcPeerEmail && groupMeshState.members.has(dcPeerEmail)) || getSelectedGroup());
   if (dataChannel && dataChannel !== dc) {
-    detachAndCloseDataChannel(dataChannel);
+    if (isGroupMesh && activePeerEmail && activePeerEmail.toLowerCase() !== dcPeerEmail) {
+      registerPeerSession(activePeerEmail, {
+        pc,
+        dc: dataChannel,
+        cryptoReady: CryptoLayer.isReady(activePeerEmail),
+        suite: CryptoLayer.getSuite(activePeerEmail),
+        fingerprint: CryptoLayer.getFingerprint(activePeerEmail)
+      });
+    } else {
+      detachAndCloseDataChannel(dataChannel);
+    }
   }
   dataChannel = dc;
   const localDc = dc;
   const myDcEpoch = ++dcEpoch;
-  const dcPeerEmail = String(peerEmail || activePeerEmail || "").trim().toLowerCase() || null;
+  if (dcPeerEmail) {
+    setPeerTransport(dcPeerEmail, { dc: localDc, epoch: myDcEpoch, ready: localDc.readyState === "open" });
+  }
   decryptCutoffEpoch = -1;
   dcMessageQueue = Promise.resolve();
 
@@ -4045,9 +4066,11 @@ function setupDataChannel(dc, modeLabel = "Chat", peerEmail = null) {
   } catch {}
 
   localDc.onopen = async () => {
-    if (dataChannel !== localDc || dcEpoch !== myDcEpoch) return;
+    if (localDc.readyState !== "open") return;
     lastPeerActivityTs = Date.now();
-    if (activePeerEmail) registerPeerSession(activePeerEmail, { pc, dc: localDc, cryptoReady: CryptoLayer.isReady(), suite: CryptoLayer.getSuite(), fingerprint: CryptoLayer.getFingerprint(), lastActivityTs: lastPeerActivityTs });
+    if (dcPeerEmail) {
+      setPeerTransport(dcPeerEmail, { pc, dc: localDc, epoch: myDcEpoch, ready: true, lastActivityTs: lastPeerActivityTs });
+    }
     if (activePeerEmail) {
       const pLower = String(activePeerEmail).trim().toLowerCase();
       verifiedPqPeers.add(pLower);
@@ -4134,14 +4157,12 @@ function setupDataChannel(dc, modeLabel = "Chat", peerEmail = null) {
   };
 
   localDc.onmessage = (e) => {
-    if (dataChannel !== localDc || dcEpoch !== myDcEpoch) return;
     const rawData = e.data;
     // Process all incoming control + binary frames strictly in arrival order so file-complete
     // NEVER overtakes in-flight disk writes for preceding binary chunks.
     dcMessageQueue = dcMessageQueue
       .then(async () => {
-        if (dataChannel !== localDc || dcEpoch !== myDcEpoch) return;
-        if (!CryptoLayer.isReady()) return;
+        if (!CryptoLayer.isReady(dcPeerEmail || activePeerEmail) && !CryptoLayer.isReady()) return;
 
         if (rawData instanceof ArrayBuffer) {
           await handleIncomingBinaryFrame(rawData);
@@ -6023,13 +6044,18 @@ async function sendMessage() {
   try {
     const activeGrp = savedGroups.find(g => g.id === activeGroupId);
     const payloadObj = { kind: "chat", id, sender: currentUser.email, text, groupId: activeGrp?.id || null, groupName: activeGrp?.name || null };
-    const encrypted = await CryptoLayer.encryptText(JSON.stringify(payloadObj), activePeerEmail || null);
     const meshTargets = activeGrp ? getOpenPeerChannels().filter(c => activeGrp.members.includes(c.email)) : [];
     if (meshTargets.length > 0) {
-      for (const { dc } of meshTargets) {
-        try { dc.send(encrypted); } catch {}
+      for (const { email, dc } of meshTargets) {
+        try {
+          const peerEnc = await CryptoLayer.encryptText(JSON.stringify(payloadObj), email);
+          dc.send(peerEnc);
+        } catch (err) {
+          ErrorLogger.warn("CRYPTO", `Per-peer encrypt failed for ${email}`, err);
+        }
       }
     } else {
+      const encrypted = await CryptoLayer.encryptText(JSON.stringify(payloadObj), activePeerEmail || null);
       dataChannel.send(encrypted);
     }
     addChatMessage({ id, sender: currentUser.email, text, isMe: true, status: "sent" });
@@ -8065,6 +8091,39 @@ function syncCipherLockUI() {
     : "Locked to ML-KEM PQ cipher until all peers establish & verify connection";
 }
 
+
+function getPeerTransport(email) {
+  const k = String(email || "").trim().toLowerCase();
+  return k ? peerConnections.get(k) || null : null;
+}
+
+function setPeerTransport(email, entry) {
+  const k = String(email || "").trim().toLowerCase();
+  if (!k) return;
+  const prev = peerConnections.get(k) || {};
+  const merged = { ...prev, ...entry, peerEmail: k };
+  peerConnections.set(k, merged);
+  registerPeerSession(k, {
+    pc: merged.pc || null,
+    dc: merged.dc || null,
+    cryptoReady: Boolean(CryptoLayer.isReady(k) || CryptoLayer.isReady()),
+    suite: CryptoLayer.getSuite(k) || CryptoLayer.getSuite(),
+    fingerprint: CryptoLayer.getFingerprint(k) || CryptoLayer.getFingerprint(),
+    lastActivityTs: merged.lastActivityTs || Date.now()
+  });
+}
+
+function closePeerTransport(email) {
+  const k = String(email || "").trim().toLowerCase();
+  if (!k) return;
+  const rec = peerConnections.get(k);
+  peerConnections.delete(k);
+  peerSessions.delete(k);
+  verifiedPqPeers.delete(k);
+  if (rec?.dc) detachAndCloseDataChannel(rec.dc);
+  if (rec?.pc) detachAndClosePc(rec.pc);
+}
+
 function registerPeerSession(email, sessionInfo) {
   if (!email) return;
   peerSessions.set(String(email).toLowerCase(), { email: String(email).toLowerCase(), ...sessionInfo });
@@ -8072,13 +8131,21 @@ function registerPeerSession(email, sessionInfo) {
 
 function getOpenPeerChannels() {
   const out = [];
+  const seen = new Set();
+  for (const [email, rec] of peerConnections.entries()) {
+    if (rec && rec.dc && rec.dc.readyState === "open") {
+      out.push({ email, dc: rec.dc, pc: rec.pc || null });
+      seen.add(email);
+    }
+  }
   for (const [email, info] of peerSessions.entries()) {
-    if (info && info.dc && info.dc.readyState === "open") {
-      out.push({ email, dc: info.dc });
+    if (!seen.has(email) && info && info.dc && info.dc.readyState === "open") {
+      out.push({ email, dc: info.dc, pc: info.pc || null });
+      seen.add(email);
     }
   }
   if (out.length === 0 && activePeerEmail && dataChannel && dataChannel.readyState === "open") {
-    out.push({ email: String(activePeerEmail).toLowerCase(), dc: dataChannel });
+    out.push({ email: String(activePeerEmail).toLowerCase(), dc: dataChannel, pc: pc || null });
   }
   return out;
 }
@@ -8509,18 +8576,25 @@ async function sendGroupMessageWithAck() {
   const id = crypto.randomUUID();
   const ts = formatDateTime(new Date());
   const payloadObj = { kind: "chat", id, sender: currentUser.email, text, groupId: grp.id, groupName: grp.name };
-  const encrypted = await CryptoLayer.encryptText(JSON.stringify(payloadObj), activePeerEmail || null);
-
   let dcSent = 0;
   for (const em of recipients) {
     const sess = peerSessions.get(em);
-    if (sess && sess.dc && sess.dc.readyState === "open") {
-      try { sess.dc.send(encrypted); dcSent++; } catch {}
+    if (sess && sess.dc && sess.dc.readyState === "open" && CryptoLayer.isReady(em)) {
+      try {
+        const peerEnc = await CryptoLayer.encryptText(JSON.stringify(payloadObj), em);
+        sess.dc.send(peerEnc);
+        dcSent++;
+      } catch (err) {
+        ErrorLogger.warn("CRYPTO", `Per-peer group encrypt failed for ${em}`, err);
+      }
     }
     sendSignal({ type: "group-chat-relay", to: em, from: currentUser.email, groupId: grp.id, payload: payloadObj });
   }
-  if (dcSent === 0 && dataChannel && dataChannel.readyState === "open") {
-    try { dataChannel.send(encrypted); } catch {}
+  if (dcSent === 0 && dataChannel && dataChannel.readyState === "open" && activePeerEmail && CryptoLayer.isReady(activePeerEmail)) {
+    try {
+      const encFallback = await CryptoLayer.encryptText(JSON.stringify(payloadObj), activePeerEmail);
+      dataChannel.send(encFallback);
+    } catch {}
   }
 
   addChatMessage({ id, sender: currentUser.email, text, isMe: true, status: "sent" });
@@ -9212,6 +9286,9 @@ function clearGroupCallStateHard() {
   activeGroupRosterGroupId = null;
   activeGroupCallParticipants.clear();
   addedByMeParticipants.clear();
+  for (const [k] of Array.from(peerConnections.entries())) {
+    closePeerTransport(k);
+  }
   peerSessions.clear();
   if ($("groupConnectedPeers")) $("groupConnectedPeers").innerHTML = "";
   if ($("recordingFlashBanner")) $("recordingFlashBanner").classList.add("hidden");
