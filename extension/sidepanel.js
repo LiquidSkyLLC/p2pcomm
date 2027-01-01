@@ -5176,7 +5176,8 @@ function syncCallButtonsUI() {
     (activePeerEmail && isPeerConnected(activePeerEmail)) ||
     (dataChannel && dataChannel.readyState === "open" && CryptoLayer.isReady())
   );
-  const callEstablished = Boolean(inCall || peerVerified);
+  const meshHasPeers = Boolean(typeof ConferenceMesh !== "undefined" && ConferenceMesh?.getRemotePeers && ConferenceMesh.getRemotePeers().length >= 1);
+  const callEstablished = Boolean(inCall || peerVerified || meshHasPeers);
   if (callBtn && !inCall) {
     callBtn.disabled = !callEstablished;
   }
@@ -9928,32 +9929,35 @@ const ConferenceMesh = (() => {
     const statusEl = $("conferenceMeshStatus");
     const countEl = $("conferenceMeshCount");
     const peersEl = $("conferenceMeshPeers");
-    const me = selfEmail();
     const remotes = getRemotePeers();
-    const isConf = Boolean(state.conferenceId && remotes.length >= 1);
 
     if (!strip || !statusEl || !countEl || !peersEl) return;
-    if (!isConf) {
+    if (remotes.length === 0) {
       strip.classList.add("hidden");
       peersEl.textContent = "Connected to: —";
+      syncConnectionStatusStrip();
       return;
     }
 
     strip.classList.remove("hidden");
-    const labels = remotes.map((em) => {
-      const ps = state.peerStates.get(em);
-      const st = ps?.status || "invited";
-      const tag = st === "connected" ? "✓" : (st === "connecting" ? "⟳" : "…");
-      const name = getDisplayName(em);
-      return name.toLowerCase() !== em ? `${tag} ${name} (${em})` : `${tag} ${em}`;
-    });
     const connectedCount = remotes.filter(em => state.peerStates.get(em)?.status === "connected").length;
-    statusEl.textContent = `Conference Call Active (${me || "You"})`;
-    countEl.textContent = `${connectedCount}/${remotes.length} connected`;
-    peersEl.textContent = `Connected to: ${labels.join(", ")}`;
 
-    // Keep legacy roster pills synchronized too
-    activeGroupCallId = state.conferenceId;
+    if (remotes.length === 1) {
+      const onlyPeer = remotes[0];
+      statusEl.textContent = `Peer to Peer Active (${onlyPeer})`;
+      countEl.textContent = "1 peer";
+      peersEl.textContent = `Connected to: ${onlyPeer}`;
+    } else {
+      statusEl.textContent = `Conference Call Active (${remotes.join(", ")})`;
+      countEl.textContent = `${connectedCount}/${remotes.length} connected`;
+      peersEl.textContent = `Connected to: ${remotes.join(", ")}`;
+    }
+
+    // Enable Add Contact / Add User buttons whenever at least 1 peer is connected or in mesh
+    if ($("addUserTopBtn")) $("addUserTopBtn").disabled = false;
+    if ($("addCallUserBtn")) $("addCallUserBtn").disabled = false;
+
+    activeGroupCallId = remotes.length >= 2 ? (state.conferenceId || "active-conf") : null;
     activeGroupOriginator = state.hostEmail;
     activeGroupCallParticipants = new Set(Array.from(state.participants));
     renderGroupRosterAndHighlight();
@@ -10113,6 +10117,7 @@ const ConferenceMesh = (() => {
 
   function markPeerConnected(email, deviceId = null) {
     const clean = String(email || "").trim().toLowerCase();
+    const me = selfEmail();
     if (!clean) return;
     ensureConferenceId();
     state.participants.add(clean);
@@ -10120,7 +10125,27 @@ const ConferenceMesh = (() => {
     markGroupMemberConnected(clean);
     dbg("peer_connected", { peer: clean, deviceId });
     const remotes = getRemotePeers();
-    addSystemMessage(`Conference Call Active — ${getDisplayName(clean)} connected. All parties: You, ${remotes.map(getDisplayName).join(", ")}`);
+    if (remotes.length === 1) {
+      addSystemMessage(`Peer to Peer Active (${remotes[0]})`);
+    } else if (remotes.length >= 2) {
+      addSystemMessage(`Conference Call Active (${remotes.join(", ")})`);
+      const isOriginator = !state.hostEmail || state.hostEmail === me;
+      if (isOriginator && state.announcementSentForCount !== remotes.length) {
+        state.announcementSentForCount = remotes.length;
+        const noticeText = `${me || "user"} connected to conference call`;
+        const msgId = crypto.randomUUID();
+        const payloadObj = { kind: "chat", id: msgId, sender: currentUser.email, text: noticeText, conferenceId: state.conferenceId, isConferenceNotice: true };
+        addChatMessage({ id: msgId, sender: currentUser.email, text: noticeText, isMe: true, status: "sent" });
+        for (const peer of remotes) {
+          const sess = peerSessions.get(peer);
+          if (sess?.dc?.readyState === "open" && CryptoLayer.isReady(peer)) {
+            CryptoLayer.encryptText(JSON.stringify(payloadObj), peer).then(enc => { try { sess.dc.send(enc); } catch {} }).catch(() => {});
+          }
+          sendSignal({ type: "group-chat-relay", to: peer, from: currentUser.email, conferenceId: state.conferenceId, payload: payloadObj });
+        }
+        dbg("originator_conference_notice_sent", { noticeText, remotes });
+      }
+    }
     syncUI();
     broadcastFullMeshRoster("peer-connected");
   }
