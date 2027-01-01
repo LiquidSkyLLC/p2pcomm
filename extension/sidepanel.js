@@ -3929,17 +3929,32 @@ async function flushPendingIceCandidates(targetPc = pc) {
 }
 
 function createPeerConnection(peerEmail) {
+  const peerLower = String(peerEmail || "").trim().toLowerCase();
+  const isGroupMesh = Boolean(activeGroupCallId || groupMeshState.members.has(peerLower) || getSelectedGroup());
   if (dataChannel) {
-    detachAndCloseDataChannel(dataChannel);
+    if (isGroupMesh && activePeerEmail && activePeerEmail.toLowerCase() !== peerLower) {
+      registerPeerSession(activePeerEmail, { pc, dc: dataChannel, cryptoReady: CryptoLayer.isReady(), suite: CryptoLayer.getSuite(), fingerprint: CryptoLayer.getFingerprint() });
+    } else {
+      detachAndCloseDataChannel(dataChannel);
+    }
     dataChannel = null;
     dcEpoch++;
   }
-  if (pc) detachAndClosePc(pc);
+  if (pc) {
+    if (isGroupMesh && activePeerEmail && activePeerEmail.toLowerCase() !== peerLower) {
+      registerPeerSession(activePeerEmail, { pc, dc: peerSessions.get(activePeerEmail.toLowerCase())?.dc || null, cryptoReady: CryptoLayer.isReady(), suite: CryptoLayer.getSuite(), fingerprint: CryptoLayer.getFingerprint() });
+    } else {
+      detachAndClosePc(pc);
+    }
+  }
   pcEpoch++;
   pendingIceCandidates = [];
   activePeerEmail = peerEmail;
   const localPc = new RTCPeerConnection({ ...STUN_CONFIG, encodedInsertableStreams: true });
   pc = localPc;
+  if (peerLower) {
+    registerPeerSession(peerLower, { pc: localPc, dc: null, cryptoReady: CryptoLayer.isReady(), suite: CryptoLayer.getSuite(), fingerprint: CryptoLayer.getFingerprint() });
+  }
 
   localPc.onicecandidate = (e) => {
     if (pc !== localPc || !e.candidate) return;
@@ -4027,7 +4042,10 @@ function setupDataChannel(dc, modeLabel = "Chat") {
     addSystemMessage(`Secure PQC connection open with ${getDisplayName(activePeerEmail)}`);
     startP2pWatchdog();
     updateActiveConnectionBanner();
-    setTimeout(() => runBackgroundCipherProbe(myDcEpoch), 600);
+    const inGroupHandshake = groupMeshState.members.size > 0 && groupMeshState.connected.size < groupMeshState.members.size;
+    if (!inGroupHandshake) {
+      setTimeout(() => runBackgroundCipherProbe(myDcEpoch), 600);
+    }
     if (!activeSessionId) {
       await startHistorySession(activePeerEmail, modeLabel);
     }
@@ -5470,15 +5488,18 @@ async function handleSignal(msg) {
     }
     return;
   } else if (msg.type === "hangup") {
-    activeGroupCallId = null;
-    activeGroupCallParticipants.clear();
-    renderGroupRosterAndHighlight();
     const hPeer = String(msg.from || "").trim().toLowerCase();
     if (hPeer && groupMeshState.members.has(hPeer)) {
       groupMeshState.connected.delete(hPeer);
+      activeGroupCallParticipants.delete(hPeer);
+      peerSessions.delete(hPeer);
       syncGroupFlashingRoster(false);
+      renderGroupRosterAndHighlight();
       scheduleGroupMemberReconnect(hPeer);
     } else {
+      activeGroupCallId = null;
+      activeGroupCallParticipants.clear();
+      renderGroupRosterAndHighlight();
       await terminateAllConnections(false, true);
     }
     addSystemMessage(`${getDisplayName(msg.from)} ended the connection.`);
@@ -5511,8 +5532,10 @@ async function handleSignal(msg) {
     const fromLower = String(msg.from || "").trim().toLowerCase();
     if (msg.accepted) {
       addSystemMessage(`${getDisplayName(msg.from)} approved the Secure PQC connection.`);
-      if (groupMeshState.members.has(fromLower)) {
+      if (groupMeshState.members.has(fromLower) || getSelectedGroup()) {
+        groupMeshState.members.add(fromLower);
         markGroupMemberConnected(fromLower);
+        broadcastGroupRosterSync(groupMeshState.groupId || activeGroupId);
       }
       await openPqcTextOffer(msg.from);
     } else if (msg.dnd) {
