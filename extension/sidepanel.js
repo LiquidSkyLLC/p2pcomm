@@ -5502,12 +5502,27 @@ async function requestPqcConnection() {
 
 async function openPqcTextOffer(peerEmail) {
   isCallOriginator = true;
+  let pqcInit;
+  try {
+    pqcInit = await CryptoLayer.createHandshakeInit(peerEmail);
+  } catch (err) {
+    const msg = err?.message || "ML-KEM-768 bundle unavailable";
+    ErrorLogger.capture("CRYPTO", "Blocked non-PQ handshake offer", err);
+    addSystemMessage(`Handshake blocked (${getDisplayName(peerEmail)}): ${msg}`);
+    showToast("ML-KEM-768 bundle missing — cannot start PQ connection.", 4000);
+    return;
+  }
+  if (!pqcInit || pqcInit.alg !== "ML-KEM-768") {
+    ErrorLogger.capture("CRYPTO", "Rejected non-PQ offer attempt", { peerEmail, alg: pqcInit?.alg || null });
+    addSystemMessage(`Blocked non-PQ offer to ${getDisplayName(peerEmail)} (ML-KEM-768 required).`);
+    return;
+  }
+
   const localPc = createPeerConnection(peerEmail);
   setupDataChannel(localPc.createDataChannel("chat"), "Chat", peerEmail);
 
   try {
     const handshakeId = `${pcEpoch}-${Date.now().toString(36)}`;
-    const pqcInit = await CryptoLayer.createHandshakeInit(peerEmail);
     if (pc !== localPc || localPc.signalingState === "closed") return;
     const offer = await localPc.createOffer();
     if (pc !== localPc || localPc.signalingState !== "stable") return;
@@ -6635,49 +6650,68 @@ if ($("relayBtn")) {
 async function sendMessage() {
   const text = $("msgInput").value.trim();
   if (!text) return;
+  const meLower = String(currentUser?.email || "").trim().toLowerCase();
   const openChs = getOpenPeerChannels();
+  const readyChannels = openChs.filter(c => c?.dc && c.dc.readyState === "open" && CryptoLayer.isReady(c.email));
   const activeKey = String(activePeerEmail || "").trim().toLowerCase();
   const activeRec = activeKey ? getPeerTransport(activeKey) : null;
-  const txDc = (activeRec && activeRec.dc && activeRec.dc.readyState === "open")
-    ? activeRec.dc
-    : (dataChannel && dataChannel.readyState === "open" ? dataChannel : (openChs[0]?.dc || null));
-  const cryptoOk = Boolean(
-    (activeKey && CryptoLayer.isReady(activeKey)) ||
-    CryptoLayer.isReady() ||
-    openChs.some(c => CryptoLayer.isReady(c.email))
-  );
-  if (!txDc || txDc.readyState !== "open" || !cryptoOk) {
+
+  const targets = new Map();
+  for (const ch of readyChannels) {
+    targets.set(String(ch.email).toLowerCase(), ch.dc);
+  }
+  if (activeRec?.dc && activeRec.dc.readyState === "open" && CryptoLayer.isReady(activeKey)) {
+    targets.set(activeKey, activeRec.dc);
+  }
+  if (targets.size === 0 && dataChannel && dataChannel.readyState === "open" && CryptoLayer.isReady()) {
+    targets.set(activeKey || "__default__", dataChannel);
+  }
+
+  if (targets.size === 0) {
+    ErrorLogger.warn("CHAT", "Send blocked: no ready peer DataChannel", {
+      activePeerEmail,
+      openChCount: openChs.length,
+      meshPeers: ConferenceMesh.getRemotePeers()
+    });
     addSystemMessage("Encrypted session not established yet. Connect to a peer first.");
     return;
   }
+
   const id = crypto.randomUUID();
   const ts = formatDateTime(new Date());
-  try {
-    const activeGrp = savedGroups.find(g => g.id === activeGroupId);
-    const payloadObj = { kind: "chat", id, sender: currentUser.email, text, groupId: activeGrp?.id || null, groupName: activeGrp?.name || null };
-    const meshTargets = activeGrp ? getOpenPeerChannels().filter(c => activeGrp.members.includes(c.email)) : [];
-    if (meshTargets.length > 0) {
-      for (const { email, dc } of meshTargets) {
-        try {
-          const peerEnc = await CryptoLayer.encryptText(JSON.stringify(payloadObj), email);
-          dc.send(peerEnc);
-        } catch (err) {
-          ErrorLogger.warn("CRYPTO", `Per-peer encrypt failed for ${email}`, err);
-        }
-      }
-    } else {
-      const targetEmail = activeKey || openChs[0]?.email || null;
-      const encrypted = await CryptoLayer.encryptText(JSON.stringify(payloadObj), targetEmail);
-      txDc.send(encrypted);
+  const activeGrp = savedGroups.find(g => g.id === activeGroupId);
+  const payloadObj = { kind: "chat", id, sender: currentUser.email, text, groupId: activeGrp?.id || null, groupName: activeGrp?.name || null };
+  let sentCount = 0;
+
+  for (const [peerEmail, dc] of targets.entries()) {
+    try {
+      const peerArg = peerEmail === "__default__" ? null : peerEmail;
+      const encrypted = await CryptoLayer.encryptText(JSON.stringify(payloadObj), peerArg);
+      dc.send(encrypted);
+      sentCount++;
+    } catch (err) {
+      ErrorLogger.warn("CRYPTO", `Per-peer encrypt failed for ${peerEmail}`, err);
     }
-    addChatMessage({ id, sender: currentUser.email, text, isMe: true, status: "sent" });
-    recordTranscriptMessage({ id, sender: currentUser.email, isMe: true, text, ts, status: "sent" });
-    flushPendingReadReceipts(true);
-    $("msgInput").value = "";
-    $("msgInput").focus();
-  } catch (err) {
-    addSystemMessage("Send failed: " + err.message);
   }
+
+  if (sentCount === 0) {
+    addSystemMessage("Send failed: could not encrypt for any connected peer.");
+    return;
+  }
+
+  // Relay fallback for conference peers that are in the mesh but not yet PQC-ready on a DataChannel
+  const meshPeers = ConferenceMesh.getRemotePeers().filter(p => p && p !== meLower);
+  for (const p of meshPeers) {
+    if (!targets.has(p)) {
+      sendSignal({ type: "group-chat-relay", to: p, from: currentUser.email, conferenceId: activeGroupCallId || null, payload: payloadObj });
+    }
+  }
+
+  addChatMessage({ id, sender: currentUser.email, text, isMe: true, status: "sent" });
+  recordTranscriptMessage({ id, sender: currentUser.email, isMe: true, text, ts, status: "sent" });
+  flushPendingReadReceipts(true);
+  $("msgInput").value = "";
+  $("msgInput").focus();
 }
 
 window.addEventListener("focus", () => flushPendingReadReceipts());
@@ -9196,38 +9230,41 @@ async function sendGroupMessageWithAck() {
   if (!grp || recipients.length === 0) {
     return sendMessage();
   }
-  if (!CryptoLayer.isReady()) {
-    return addSystemMessage("Encrypted session not established yet.");
-  }
   const id = crypto.randomUUID();
   const ts = formatDateTime(new Date());
   const payloadObj = { kind: "chat", id, sender: currentUser.email, text, groupId: grp.id, groupName: grp.name };
   let dcSent = 0;
+  let relaySent = 0;
+
   for (const em of recipients) {
+    const rec = getPeerTransport(em);
     const sess = peerSessions.get(em);
-    if (sess && sess.dc && sess.dc.readyState === "open" && CryptoLayer.isReady(em)) {
+    const dc = (rec?.dc && rec.dc.readyState === "open") ? rec.dc : ((sess?.dc && sess.dc.readyState === "open") ? sess.dc : null);
+    if (dc && CryptoLayer.isReady(em)) {
       try {
         const peerEnc = await CryptoLayer.encryptText(JSON.stringify(payloadObj), em);
-        sess.dc.send(peerEnc);
+        dc.send(peerEnc);
         dcSent++;
+        continue;
       } catch (err) {
         ErrorLogger.warn("CRYPTO", `Per-peer group encrypt failed for ${em}`, err);
       }
     }
-    sendSignal({ type: "group-chat-relay", to: em, from: currentUser.email, groupId: grp.id, payload: payloadObj });
+    if (sendSignal({ type: "group-chat-relay", to: em, from: currentUser.email, groupId: grp.id, payload: payloadObj })) {
+      relaySent++;
+    }
   }
-  if (dcSent === 0 && dataChannel && dataChannel.readyState === "open" && activePeerEmail && CryptoLayer.isReady(activePeerEmail)) {
-    try {
-      const encFallback = await CryptoLayer.encryptText(JSON.stringify(payloadObj), activePeerEmail);
-      dataChannel.send(encFallback);
-    } catch {}
+
+  if (dcSent === 0 && relaySent === 0) {
+    ErrorLogger.warn("CHAT", "Group send failed: no ready DC and signaling offline", { recipients });
+    return addSystemMessage("Encrypted session not established yet. Connect to a peer first.");
   }
 
   addChatMessage({ id, sender: currentUser.email, text, isMe: true, status: "sent" });
   recordTranscriptMessage({ id, sender: currentUser.email, isMe: true, text, ts, status: "sent" });
   $("msgInput").value = "";
   $("msgInput").focus();
-  addSystemMessage(`Sent group message to ${recipients.length} member(s) (verifying delivery)...`);
+  addSystemMessage(`Sent group message (${dcSent} P2P, ${relaySent} relay) across ${recipients.length} member(s).`);
 }
 
 async function terminateGroupConnectionWithAck() {

@@ -307,19 +307,17 @@ export const CryptoLayer = {
     const ecdhB64 = toB64(rawEcdh);
 
     const mod = await loadMlKem();
-    if (mod && mod.ml_kem768) {
-      const pqKp = mod.ml_kem768.keygen();
-      myKeys = pqKp;
-      const st = getPeerCryptoState(peerId, true);
-      if (st) {
-        st.myEcdhKeyPair = ecdhKp;
-        st.myKeys = pqKp;
-      }
-      return { alg: "ML-KEM-768", pubKey: toB64(pqKp.publicKey), ecdhPubKey: ecdhB64 };
+    if (!mod || !mod.ml_kem768) {
+      throw new Error("ML-KEM-768 post-quantum bundle (lib/ml-kem.bundle.js) is required; ECDH-P384 fallback is disabled.");
     }
+    const pqKp = mod.ml_kem768.keygen();
+    myKeys = pqKp;
     const st = getPeerCryptoState(peerId, true);
-    if (st) st.myEcdhKeyPair = ecdhKp;
-    return { alg: "ECDH-P384", pubKey: ecdhB64, ecdhPubKey: ecdhB64 };
+    if (st) {
+      st.myEcdhKeyPair = ecdhKp;
+      st.myKeys = pqKp;
+    }
+    return { alg: "ML-KEM-768", pubKey: toB64(pqKp.publicKey), ecdhPubKey: ecdhB64 };
   },
 
   async respondHandshake(initPayload, peerId = null) {
