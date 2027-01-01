@@ -1355,21 +1355,35 @@ function syncConnectionStatusStrip() {
   cipherEl.textContent = activeCipher;
   cipherEl.title = `Active cipher: ${activeCipher}`;
 
-  const connected = Boolean(activePeerEmail && isPeerConnected(activePeerEmail));
-  const openChs = typeof getOpenPeerChannels === "function" ? getOpenPeerChannels() : [];
+  const meLower = String(currentUser?.email || "").trim().toLowerCase();
+  const peerSet = new Set();
 
-  if (connected) {
-    const display = getDisplayName(activePeerEmail);
-    const label = display.toLowerCase() !== activePeerEmail.toLowerCase()
-      ? `${display} (${activePeerEmail})`
-      : activePeerEmail;
-    textEl.textContent = `Connected to ${label}`;
-    textEl.title = textEl.textContent;
-    strip.classList.add("connected");
-    if (dot) dot.classList.add("online");
-  } else if (openChs.length > 0) {
-    const names = openChs.map(c => getDisplayName(c.email));
-    textEl.textContent = `Connected to ${names.join(", ")}`;
+  if (typeof ConferenceMesh !== "undefined" && ConferenceMesh?.getRemotePeers) {
+    ConferenceMesh.getRemotePeers().forEach(p => { if (p && p !== meLower) peerSet.add(p); });
+  }
+  const openChs = typeof getOpenPeerChannels === "function" ? getOpenPeerChannels() : [];
+  openChs.forEach(c => {
+    const em = String(c?.email || "").trim().toLowerCase();
+    if (em && em !== meLower) peerSet.add(em);
+  });
+  if (Array.isArray(activeGroupCallParticipants)) {
+    activeGroupCallParticipants.forEach(p => {
+      const em = String(p || "").trim().toLowerCase();
+      if (em && em !== meLower) peerSet.add(em);
+    });
+  }
+  if (activePeerEmail && isPeerConnected(activePeerEmail)) {
+    const em = String(activePeerEmail).trim().toLowerCase();
+    if (em && em !== meLower) peerSet.add(em);
+  }
+
+  const allPeers = Array.from(peerSet);
+  if (allPeers.length > 0) {
+    const labels = allPeers.map(em => {
+      const disp = getDisplayName(em);
+      return disp.toLowerCase() !== em ? `${disp} (${em})` : em;
+    });
+    textEl.textContent = `Connected to ${labels.join(", ")}`;
     textEl.title = textEl.textContent;
     strip.classList.add("connected");
     if (dot) dot.classList.add("online");
@@ -3602,6 +3616,7 @@ async function terminateAllConnections(notifyPeer = true, immediateClose = false
   clearOutgoingRequestTimer();
   callTerminatedState = true;
   clearGroupCallStateHard();
+  ConferenceMesh.reset();
 
   const oldPc = pc;
   const oldDc = dataChannel;
@@ -3780,6 +3795,24 @@ $("logoutBtn").addEventListener("click", async () => {
   $("chatLog").innerHTML = "";
   $("signalLog").innerHTML = "";
 });
+
+
+if ($("addUserTopBtn")) {
+  $("addUserTopBtn").addEventListener("click", async () => {
+    const raw = ($("peerEmailInput")?.value || "").trim();
+    const target = isValidEmailAddress(raw) ? raw : (prompt("Enter email address to add to active conference:") || "").trim();
+    if (!target) return;
+    await ConferenceMesh.addContactToActiveConnection(target);
+  });
+}
+if ($("addCallUserBtn")) {
+  $("addCallUserBtn").addEventListener("click", async () => {
+    const raw = ($("peerEmailInput")?.value || "").trim();
+    const target = isValidEmailAddress(raw) ? raw : (prompt("Enter email address to add to active call:") || "").trim();
+    if (!target) return;
+    await ConferenceMesh.addContactToActiveConnection(target);
+  });
+}
 
 window.addEventListener("beforeunload", () => {
   broadcastPresenceOffline();
@@ -5727,8 +5760,25 @@ $("consentAllowBtn").addEventListener("click", async () => {
     if (pendingConsentSaved.cipher) {
       await syncToOriginatorCipher(pendingConsentSaved.cipher, "originator");
     }
-    if (!activeGroupCallId) $("peerEmailInput").value = from;
+    const prevPeer = activePeerEmail && activePeerEmail.toLowerCase() !== String(from || "").toLowerCase() ? activePeerEmail : null;
+    if (prevPeer && typeof ConferenceMesh !== "undefined") {
+      ConferenceMesh.applyRosterSnapshot({
+        conferenceId: activeGroupCallId || `conf-${Date.now().toString(36)}`,
+        originator: activeGroupOriginator || currentUser?.email,
+        participants: [currentUser?.email, prevPeer, from].filter(Boolean),
+        peerStatuses: {
+          [String(currentUser?.email || "").toLowerCase()]: "connected",
+          [String(prevPeer).toLowerCase()]: "connected",
+          [String(from).toLowerCase()]: "connecting"
+        },
+        authoritative: false
+      }, "incoming-connect-merge");
+      ConferenceMesh.markPeerConnected(from);
+      ConferenceMesh.broadcastFullMeshRoster("incoming-connect-merge");
+    }
+    if (!activeGroupCallId && !prevPeer) $("peerEmailInput").value = from;
     activePeerEmail = from;
+    syncConnectionStatusStrip();
     const fromLower = String(from || "").toLowerCase();
     const meLower = (currentUser?.email || "").toLowerCase();
     if (activeGroupCallId) {
@@ -5743,8 +5793,26 @@ $("consentAllowBtn").addEventListener("click", async () => {
     if (pendingConsentSaved.cipher) {
       await syncToOriginatorCipher(pendingConsentSaved.cipher, "originator");
     }
-    $("peerEmailInput").value = from;
+    const prevPeer = activePeerEmail && activePeerEmail.toLowerCase() !== String(from || "").toLowerCase() ? activePeerEmail : null;
+    if (prevPeer && typeof ConferenceMesh !== "undefined") {
+      ConferenceMesh.applyRosterSnapshot({
+        conferenceId: activeGroupCallId || `conf-${Date.now().toString(36)}`,
+        originator: activeGroupOriginator || currentUser?.email,
+        participants: [currentUser?.email, prevPeer, from].filter(Boolean),
+        peerStatuses: {
+          [String(currentUser?.email || "").toLowerCase()]: "connected",
+          [String(prevPeer).toLowerCase()]: "connected",
+          [String(from).toLowerCase()]: "connecting"
+        },
+        authoritative: false
+      }, "incoming-call-merge");
+      ConferenceMesh.markPeerConnected(from);
+      ConferenceMesh.broadcastFullMeshRoster("incoming-call-merge");
+      addSystemMessage(`Merged incoming call from ${getDisplayName(from)} into active conference with ${getDisplayName(prevPeer)}.`);
+    }
+    if (!activeGroupCallId && !prevPeer) $("peerEmailInput").value = from;
     activePeerEmail = from;
+    syncConnectionStatusStrip();
 
     // Acquire mic inside the Allow click gesture (never wait for a separate pre-toggle!)
     const { track, reason } = await acquireLocalMediaTrack("audio");
@@ -6112,6 +6180,7 @@ async function handleSignal(msg) {
         markGroupMemberConnected(fromLower);
         broadcastGroupRosterSync(groupMeshState.groupId || activeGroupId);
       }
+      ConferenceMesh.markPeerConnected(msg.from, msg.fromDeviceId || null);
       await openPqcTextOffer(msg.from);
     } else if (msg.dnd) {
       addSystemMessage(`${getDisplayName(msg.from)} is currently in Do Not Disturb (DND) mode.`);
@@ -6133,15 +6202,14 @@ async function handleSignal(msg) {
       addSystemMessage(`Blocked incoming call from ${getDisplayName(msg.from)} (DND active).`);
       return;
     }
-    if (inCall) {
-      await sendCallControl({
-        type: "call-response",
-        to: msg.from,
-        from: currentUser.email,
-        accepted: false,
-        reason: "User is already in an active call."
-      });
-      return;
+    if (inCall && activePeerEmail && String(activePeerEmail).toLowerCase() !== String(msg.from || "").toLowerCase()) {
+      ConferenceMesh.applyRosterSnapshot({
+        conferenceId: msg.conferenceId || msg.callId || activeGroupCallId || `conf-${Date.now().toString(36)}`,
+        originator: msg.originator || activeGroupOriginator || currentUser.email,
+        participants: [currentUser.email, activePeerEmail, msg.from],
+        authoritative: false
+      }, "incoming-call-while-in-call");
+      addSystemMessage(`Incoming call from ${getDisplayName(msg.from)} while in call with ${getDisplayName(activePeerEmail)} — Allow to merge into conference.`);
     }
     if (ringSoundEnabled) playRingBeepOnce();
     showConsentPrompt("audio", msg.from, { hasActiveP2p: Boolean(msg.hasActiveP2p || msg.viaDc), sentAt: msg.sentAt, cipher: msg.cipher || null });
@@ -6392,7 +6460,18 @@ async function handleSignal(msg) {
       showToast("Saved shared call recording.");
     }
     return;
+  } else if (msg.type === "conference-invite") {
+    ConferenceMesh.applyRosterSnapshot({ ...msg, authoritative: false }, "conference-invite");
+    if (msg.cipher) {
+      syncToOriginatorCipher(msg.cipher, "conference-host").catch(() => {});
+    }
+    addSystemMessage(`Conference invite from ${getDisplayName(msg.from)} (${(msg.participants || []).length} parties).`);
+    return;
+  } else if (msg.type === "conference-roster") {
+    ConferenceMesh.applyRosterSnapshot(msg, "conference-roster");
+    return;
   } else if (msg.type === "conference-leave") {
+    ConferenceMesh.markPeerLeft(msg.from, "left conference");
     const leaver = String(msg.from || "").trim().toLowerCase();
     if (leaver) {
       activeGroupCallParticipants.delete(leaver);
@@ -6778,7 +6857,8 @@ function getDiagnosticContext() {
     sctpMaxMsg: pc?.sctp?.maxMessageSize ?? "unknown",
     dcState: dataChannel ? dataChannel.readyState : "none",
     dcBuffered: dataChannel ? dataChannel.bufferedAmount : "n/a",
-    cryptoSuite: CryptoLayer.getSuite() || "None"
+    cryptoSuite: CryptoLayer.getSuite() || "None",
+    conferenceMesh: ConferenceMesh.getDebugSnapshot()
   };
 }
 
@@ -9789,6 +9869,315 @@ let callRecordingChunks = [];
 let callRecordingMime = "audio/webm";
 let callRecordingBlob = null;
 let isCallRecordingActive = false;
+
+
+// --- v2.7.129: Authoritative Conference Mesh & Full Debug Controller ---
+const ConferenceMesh = (() => {
+  const state = {
+    conferenceId: null,
+    hostEmail: null,
+    participants: new Set(), // all lowercased emails including self
+    peerStates: new Map(),   // emailLower -> { status: 'invited'|'connecting'|'connected'|'left', lastSeen: number, deviceId: string|null }
+    debugRing: []
+  };
+
+  function dbg(event, data = {}) {
+    const entry = {
+      ts: new Date().toISOString(),
+      event,
+      conferenceId: state.conferenceId,
+      self: currentUser?.email ? currentUser.email.toLowerCase() : null,
+      participants: Array.from(state.participants),
+      ...data
+    };
+    state.debugRing.push(entry);
+    if (state.debugRing.length > 250) state.debugRing.shift();
+    ErrorLogger.logAction("MESH_DBG", event, entry);
+  }
+
+  function selfEmail() {
+    return String(currentUser?.email || "").trim().toLowerCase();
+  }
+
+  function getRemotePeers() {
+    const me = selfEmail();
+    const out = [];
+    for (const p of state.participants) {
+      if (p && p !== me) out.push(p);
+    }
+    return out.sort();
+  }
+
+  function ensureConferenceId(preferredId = null, host = null) {
+    const me = selfEmail();
+    if (!state.conferenceId) {
+      state.conferenceId = preferredId || `conf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    }
+    if (!state.hostEmail) {
+      state.hostEmail = String(host || me || "").trim().toLowerCase() || null;
+    }
+    if (me) {
+      state.participants.add(me);
+      state.peerStates.set(me, { status: "connected", lastSeen: Date.now(), deviceId: myDeviceId });
+    }
+    return state.conferenceId;
+  }
+
+  function syncUI() {
+    const strip = $("conferenceMeshStrip");
+    const statusEl = $("conferenceMeshStatus");
+    const countEl = $("conferenceMeshCount");
+    const peersEl = $("conferenceMeshPeers");
+    const me = selfEmail();
+    const remotes = getRemotePeers();
+    const isConf = Boolean(state.conferenceId && remotes.length >= 1);
+
+    if (!strip || !statusEl || !countEl || !peersEl) return;
+    if (!isConf) {
+      strip.classList.add("hidden");
+      peersEl.textContent = "Connected to: —";
+      return;
+    }
+
+    strip.classList.remove("hidden");
+    const labels = remotes.map((em) => {
+      const ps = state.peerStates.get(em);
+      const st = ps?.status || "invited";
+      const tag = st === "connected" ? "✓" : (st === "connecting" ? "⟳" : "…");
+      const name = getDisplayName(em);
+      return name.toLowerCase() !== em ? `${tag} ${name} (${em})` : `${tag} ${em}`;
+    });
+    const connectedCount = remotes.filter(em => state.peerStates.get(em)?.status === "connected").length;
+    statusEl.textContent = `Conference Call Active (${me || "You"})`;
+    countEl.textContent = `${connectedCount}/${remotes.length} connected`;
+    peersEl.textContent = `Connected to: ${labels.join(", ")}`;
+
+    // Keep legacy roster pills synchronized too
+    activeGroupCallId = state.conferenceId;
+    activeGroupOriginator = state.hostEmail;
+    activeGroupCallParticipants = new Set(Array.from(state.participants));
+    renderGroupRosterAndHighlight();
+    syncConnectionStatusStrip();
+  }
+
+  function applyRosterSnapshot(msg, source = "signal") {
+    const me = selfEmail();
+    const incomingId = msg.conferenceId || msg.callId || msg.groupId || null;
+    const incomingHost = msg.originator || msg.hostEmail || msg.from || null;
+    ensureConferenceId(incomingId, incomingHost);
+
+    const list = Array.isArray(msg.participants) ? msg.participants : [];
+    const normalized = new Set(list.map(e => String(e || "").trim().toLowerCase()).filter(Boolean));
+    if (me) normalized.add(me);
+    if (msg.from) normalized.add(String(msg.from).trim().toLowerCase());
+
+    // Mark departed peers if authoritative snapshot explicitly omits them
+    if (msg.authoritative) {
+      for (const existing of Array.from(state.participants)) {
+        if (existing !== me && !normalized.has(existing)) {
+          state.participants.delete(existing);
+          state.peerStates.set(existing, { status: "left", lastSeen: Date.now(), deviceId: null });
+          closePeerTransport(existing);
+        }
+      }
+    }
+
+    for (const em of normalized) {
+      state.participants.add(em);
+      const prev = state.peerStates.get(em);
+      const nextStatus = em === me ? "connected" : (msg.peerStatuses?.[em] || prev?.status || "invited");
+      state.peerStates.set(em, { status: nextStatus, lastSeen: Date.now(), deviceId: prev?.deviceId || null });
+    }
+
+    dbg("roster_applied", { source, from: msg.from, authoritative: Boolean(msg.authoritative), count: state.participants.size });
+    syncUI();
+  }
+
+  function broadcastFullMeshRoster(reason = "update", targetOverride = null) {
+    const me = selfEmail();
+    if (!me) return;
+    const confId = ensureConferenceId();
+    const participants = Array.from(state.participants);
+    const peerStatuses = {};
+    for (const p of participants) {
+      peerStatuses[p] = state.peerStates.get(p)?.status || (p === me ? "connected" : "invited");
+    }
+    const recipients = targetOverride
+      ? [String(targetOverride).trim().toLowerCase()]
+      : getRemotePeers();
+    const cipher = getActiveSelectedCipher();
+
+    dbg("broadcast_roster", { reason, recipients, participants, cipher });
+    for (const to of recipients) {
+      if (!to || to === me) continue;
+      sendSignal({
+        type: "conference-roster",
+        to,
+        from: currentUser.email,
+        conferenceId: confId,
+        callId: confId,
+        originator: state.hostEmail || me,
+        participants,
+        peerStatuses,
+        cipher,
+        authoritative: true,
+        reason
+      });
+    }
+  }
+
+  async function addContactToActiveConnection(targetEmail) {
+    const clean = String(targetEmail || "").trim().toLowerCase();
+    const me = selfEmail();
+    if (!clean || !isValidEmailAddress(clean)) {
+      showToast("Enter a valid email address to add.");
+      return false;
+    }
+    if (clean === me) {
+      showToast("You are already in the conference.");
+      return false;
+    }
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      showToast("Signaling server offline — cannot add contact right now.");
+      dbg("add_contact_blocked_ws", { target: clean });
+      return false;
+    }
+
+    const hadExisting = state.participants.size > 1 || Boolean(activePeerEmail && isPeerConnected(activePeerEmail));
+    const confId = ensureConferenceId(activeGroupCallId, activeGroupOriginator || me);
+    if (activePeerEmail && activePeerEmail.toLowerCase() !== me) {
+      const prevPeer = activePeerEmail.toLowerCase();
+      state.participants.add(prevPeer);
+      if (!state.peerStates.has(prevPeer)) {
+        state.peerStates.set(prevPeer, { status: isPeerConnected(prevPeer) ? "connected" : "invited", lastSeen: Date.now(), deviceId: null });
+      }
+    }
+
+    state.participants.add(clean);
+    state.peerStates.set(clean, { status: "invited", lastSeen: Date.now(), deviceId: null });
+    addedByMeParticipants.add(clean);
+
+    const cipher = getActiveSelectedCipher();
+    dbg("add_contact_start", { target: clean, hadExisting, existingPeers: getRemotePeers(), cipher });
+
+    // 1. Update all existing peers with the expanded roster so User 2 & User 3 immediately know about each other
+    broadcastFullMeshRoster("member-added");
+
+    // 2. Invite the newly added contact with the full roster & active cipher
+    sendSignal({
+      type: "conference-invite",
+      to: clean,
+      from: currentUser.email,
+      conferenceId: confId,
+      callId: confId,
+      originator: state.hostEmail || me,
+      participants: Array.from(state.participants),
+      cipher,
+      inCall: Boolean(inCall)
+    });
+
+    // 3. Send PQC connect-request tied to this conferenceId (and call-request if currently in a call)
+    sendSignal({
+      type: "connect-request",
+      to: clean,
+      from: currentUser.email,
+      fromDeviceId: myDeviceId,
+      fromDeviceLabel: myDeviceLabel,
+      conferenceId: confId,
+      callId: confId,
+      originator: state.hostEmail || me,
+      cipher,
+      sentAt: new Date().toISOString()
+    });
+
+    if (inCall) {
+      await sendCallControl({
+        type: "call-request",
+        to: clean,
+        from: currentUser.email,
+        conferenceId: confId,
+        callId: confId,
+        originator: state.hostEmail || me,
+        cipher,
+        hasActiveP2p: false,
+        sentAt: new Date().toISOString()
+      });
+    }
+
+    const peerListStr = getRemotePeers().map(getDisplayName).join(", ");
+    addSystemMessage(`Conference Call Active — added ${getDisplayName(clean)}. Parties in mesh: You, ${peerListStr}`);
+    showToast(`Added ${getDisplayName(clean)} to active conference`, 3500);
+    syncUI();
+    return true;
+  }
+
+  function markPeerConnected(email, deviceId = null) {
+    const clean = String(email || "").trim().toLowerCase();
+    if (!clean) return;
+    ensureConferenceId();
+    state.participants.add(clean);
+    state.peerStates.set(clean, { status: "connected", lastSeen: Date.now(), deviceId });
+    markGroupMemberConnected(clean);
+    dbg("peer_connected", { peer: clean, deviceId });
+    const remotes = getRemotePeers();
+    addSystemMessage(`Conference Call Active — ${getDisplayName(clean)} connected. All parties: You, ${remotes.map(getDisplayName).join(", ")}`);
+    syncUI();
+    broadcastFullMeshRoster("peer-connected");
+  }
+
+  function markPeerLeft(email, reason = "left") {
+    const clean = String(email || "").trim().toLowerCase();
+    if (!clean) return;
+    state.participants.delete(clean);
+    state.peerStates.set(clean, { status: "left", lastSeen: Date.now(), deviceId: null });
+    activeGroupCallParticipants.delete(clean);
+    addedByMeParticipants.delete(clean);
+    groupMeshState.connected.delete(clean);
+    closePeerTransport(clean);
+    dbg("peer_left", { peer: clean, reason });
+    const remotes = getRemotePeers();
+    if (remotes.length > 0) {
+      addSystemMessage(`Conference Call Active — ${getDisplayName(clean)} ${reason}. Remaining: You, ${remotes.map(getDisplayName).join(", ")}`);
+    } else {
+      addSystemMessage(`Conference ended (${getDisplayName(clean)} ${reason}).`);
+    }
+    syncUI();
+    if (remotes.length > 0) {
+      broadcastFullMeshRoster("peer-left");
+    }
+  }
+
+  function reset() {
+    dbg("mesh_reset", { prevCount: state.participants.size });
+    state.conferenceId = null;
+    state.hostEmail = null;
+    state.participants.clear();
+    state.peerStates.clear();
+    syncUI();
+  }
+
+  function getDebugSnapshot() {
+    return {
+      conferenceId: state.conferenceId,
+      hostEmail: state.hostEmail,
+      participants: Array.from(state.participants),
+      peerStates: Object.fromEntries(state.peerStates.entries()),
+      recentEvents: state.debugRing.slice(-30)
+    };
+  }
+
+  return {
+    addContactToActiveConnection,
+    applyRosterSnapshot,
+    broadcastFullMeshRoster,
+    markPeerConnected,
+    markPeerLeft,
+    getRemotePeers,
+    syncUI,
+    reset,
+    getDebugSnapshot
+  };
+})();
 
 function getSelectedGroup() {
   return savedGroups.find(g => g.id === activeGroupId) || null;
