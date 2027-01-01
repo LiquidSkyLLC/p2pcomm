@@ -1946,6 +1946,66 @@ function setPauseButtonState(ui, isPaused) {
   if (btn) btn.textContent = isPaused ? "Resume" : "Pause";
 }
 
+function getConferenceRecipients(batchId = null) {
+  const meLower = (currentUser?.email || "").trim().toLowerCase();
+  const recipients = new Set();
+  const grp = getSelectedGroup();
+  if (grp && Array.isArray(grp.members)) {
+    grp.members.forEach(m => {
+      const em = String(m || "").trim().toLowerCase();
+      if (em && em !== meLower) recipients.add(em);
+    });
+  }
+  activeGroupCallParticipants.forEach(m => {
+    const em = String(m || "").trim().toLowerCase();
+    if (em && em !== meLower) recipients.add(em);
+  });
+  for (const [em] of peerSessions.entries()) {
+    const clean = String(em || "").trim().toLowerCase();
+    if (clean && clean !== meLower) recipients.add(clean);
+  }
+  if (batchId) {
+    const approval = pendingGroupFileApprovals.get(batchId);
+    if (approval && approval.members) {
+      approval.members.forEach(m => {
+        const em = String(m || "").trim().toLowerCase();
+        if (em && em !== meLower) recipients.add(em);
+      });
+    }
+  }
+  if (activePeerEmail) {
+    const p = String(activePeerEmail).trim().toLowerCase();
+    if (p && p !== meLower) recipients.add(p);
+  }
+  return Array.from(recipients);
+}
+
+async function broadcastFileControlToConference(batchId, controlObj) {
+  const recipients = getConferenceRecipients(batchId);
+  const enc = CryptoLayer.isReady() ? await CryptoLayer.encryptText(JSON.stringify(controlObj)).catch(() => null) : null;
+  let sentCount = 0;
+
+  for (const em of recipients) {
+    const sess = peerSessions.get(em);
+    if (enc && sess && sess.dc && sess.dc.readyState === "open") {
+      try { sess.dc.send(enc); sentCount++; } catch {}
+    }
+    sendSignal({
+      type: "group-file-control",
+      to: em,
+      from: currentUser?.email,
+      batchId,
+      control: controlObj
+    });
+  }
+
+  if (enc && dataChannel && dataChannel.readyState === "open") {
+    try { dataChannel.send(enc); sentCount++; } catch {}
+  } else if (sentCount === 0) {
+    await sendEncryptedControl(controlObj);
+  }
+}
+
 async function forceCancelOutgoingBatch(batchId) {
   const b = outgoingBatches.get(batchId);
   if (b) {
@@ -1964,10 +2024,10 @@ async function forceCancelOutgoingBatch(batchId) {
       });
     }
   }
-  await sendEncryptedControl({ kind: "file-cancel", batchId, by: "sender" }).catch(() => {});
+  await broadcastFileControlToConference(batchId, { kind: "file-cancel", batchId, by: "sender", from: currentUser?.email }).catch(() => {});
   await clearInterruptedTransferState(batchId);
   outgoingBatches.delete(batchId);
-  addSystemMessage(`Cancelled outgoing file transfer (${batchId.slice(0, 8)}).`);
+  addSystemMessage(`Cancelled outgoing file transfer (${batchId.slice(0, 8)}) for all conference participants.`);
 }
 
 function attachSenderTransferControls(batchId, ui) {
@@ -2002,9 +2062,10 @@ function attachSenderTransferControls(batchId, ui) {
     ui.actionsEl.innerHTML = "";
     ui.statusEl.textContent = "Terminated by sender";
     updateFileCardStats(ui, { speedLabel: "↑", bytesPerSec: 0, remainingBytes: 0, cipher: CryptoLayer.getFileCipher(), route: b?.routeLabel });
-    await sendEncryptedControl({ kind: "file-cancel", batchId }).catch(() => {});
+    await broadcastFileControlToConference(batchId, { kind: "file-cancel", batchId, by: "sender", from: currentUser?.email }).catch(() => {});
     await clearInterruptedTransferState(batchId);
     outgoingBatches.delete(batchId);
+    addSystemMessage(`Terminated file transfer (${batchId.slice(0, 8)}) for all conference participants.`);
   };
   const cancelBtn = document.createElement("button");
   cancelBtn.className = "danger icon-btn";
@@ -2278,7 +2339,7 @@ async function performSelectedFilesSend(fileList, securityTier = "secure") {
     if (b) b.cancelled = true;
     ui.actionsEl.innerHTML = "";
     ui.statusEl.textContent = "Cancelled";
-    try { await sendEncryptedControl({ kind: "file-cancel", batchId }); } catch {}
+    try { await broadcastFileControlToConference(batchId, { kind: "file-cancel", batchId, by: "sender", from: currentUser?.email }); } catch {}
     outgoingBatches.delete(batchId);
   };
   ui.actionsEl.appendChild(cancelBtn);
@@ -2357,7 +2418,8 @@ async function performSelectedFilesSend(fileList, securityTier = "secure") {
         totalSize: activeTotalSize
       };
       const encOffer = await CryptoLayer.encryptText(JSON.stringify(offerPayload));
-      for (const mEmail of reachable) {
+      const allTargets = Array.from(new Set([...reachable, ...getConferenceRecipients(batchId)]));
+      for (const mEmail of allTargets) {
         const sess = peerSessions.get(mEmail);
         if (sess && sess.dc && sess.dc.readyState === "open") {
           try { sess.dc.send(encOffer); } catch {}
@@ -2469,6 +2531,11 @@ async function sendAcceptedOutgoingBatch(batchId) {
           encryptedFrame.byteOffset + encryptedFrame.byteLength
         );
         localDc.send(exactBuf);
+        for (const [peerEm, sess] of peerSessions.entries()) {
+          if (sess && sess.dc && sess.dc !== localDc && sess.dc.readyState === "open") {
+            try { sess.dc.send(exactBuf); } catch {}
+          }
+        }
         lastPeerActivityTs = Date.now();
 
         sentBytes += chunkBytes.length;
@@ -5263,6 +5330,34 @@ async function handleSignal(msg) {
   }
   if (msg.type === "group-file-offer" && msg.offer) {
     await handleIncomingFileOffer(msg.offer);
+    return;
+  }
+  if (msg.type === "group-file-control" && msg.control) {
+    const ctrl = msg.control;
+    if (ctrl.kind === "file-cancel" && ctrl.batchId) {
+      const b = incomingBatches.get(ctrl.batchId);
+      if (b) {
+        const names = Array.from(b.files.values()).map(f => f.name).join(", ") || "file";
+        b.ui.actionsEl.innerHTML = "";
+        b.ui.statusEl.textContent = "Cancelled by sender";
+        updateFileCardStats(b.ui, { speedLabel: "↓", bytesPerSec: 0, remainingBytes: 0, cipher: b.activeCipher || CryptoLayer.getFileCipher(), route: b.routeLabel });
+        for (const [, st] of b.files.entries()) {
+          st.failedError = "Cancelled by sender";
+          if (st.writable) { try { await st.writable.abort(); } catch {} }
+          st.chunks = [];
+        }
+        await clearInterruptedTransferState(ctrl.batchId);
+        incomingBatches.delete(ctrl.batchId);
+        addSystemMessage(`Sender cancelled/terminated transfer of "${names}".`);
+        showToast(`Sender cancelled transfer of "${names}".`, 4500);
+      }
+      const outB = outgoingBatches.get(ctrl.batchId);
+      if (outB) {
+        outB.cancelled = true;
+        outB.paused = false;
+        outgoingBatches.delete(ctrl.batchId);
+      }
+    }
     return;
   }
   if (msg.type === "group-file-accept") {
