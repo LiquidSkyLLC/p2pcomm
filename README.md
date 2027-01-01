@@ -1,22 +1,12 @@
-# P2P Comm v2 (Self-Configuring & Post-Quantum Encrypted)
+# P2P Comm Extension (Phase 1 Prototype)
 
-## One-Time Setup (On Your Main Mac)
-1. Deploy the public signaling server to Google Cloud Run:
+Manifest V3 Chrome Extension for global P2P messaging and audio/video calls via WebRTC, with Google OAuth + WebAuthn biometrics and a stubbed crypto layer ready for Post-Quantum Encryption (Phase 2).
+
+## Quick Start (LAN Testing)
+1. Start the signaling server on Machine A:
    ```bash
-   cd server
-   gcloud run deploy p2p-signaling --source . --region us-west1 --allow-unauthenticated --session-affinity
+   cd server && npm install && node signaling.js
    ```
-   Copy the returned `https://...run.app` URL and change `https://` to `wss://`.
-
-2. Copy your existing `key.pem` into this folder (so every PC gets the exact same Extension ID).
-
-3. Run the one-command release builder:
-   ```bash
-   ./build-release.sh wss://your-cloud-run-url.run.app
-   ```
-   This bundles ML-KEM-768 (`@noble/post-quantum`), locks your permanent Extension ID, bakes in your public Cloud Run URL, and generates **`p2p-comm-extension.zip`**.
-
-## Deploying on Any PC (Zero Configuration)
-1. Unzip `p2p-comm-extension.zip`.
-2. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the unzipped folder.
-3. Click the extension icon and click **Sign in with Google**—no server URLs or manual edits required.
+2. Add your Google OAuth Client ID to `extension/manifest.json`.
+3. Load `extension/` in Chrome via `chrome://extensions` (Developer Mode -> Load unpacked) on both machines.
+4. Enter `ws://<MACHINE_A_LAN_IP>:8080`, sign in with Google, grant Mic/Cam permissions, and exchange invite codes.

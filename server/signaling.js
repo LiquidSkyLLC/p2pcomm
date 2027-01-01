@@ -1,38 +1,22 @@
 import { WebSocketServer } from "ws";
 
-const PORT = process.env.PORT || 8080;
-const wss = new WebSocketServer({ port: PORT });
-const clients = new Map();
+const wss = new WebSocketServer({ port: 8080, host: "0.0.0.0" });
+const peers = new Map();
 
 wss.on("connection", (ws) => {
-  let userEmail = null;
-
+  let myEmail = null;
   ws.on("message", (raw) => {
-    try {
-      const msg = JSON.parse(raw.toString());
-      if (msg.type === "register" && msg.email) {
-        userEmail = msg.email.toLowerCase();
-        clients.set(userEmail, ws);
-        console.log("Registered:", userEmail);
-        return;
-      }
-      if (msg.to) {
-        const target = clients.get(msg.to.toLowerCase());
-        if (target && target.readyState === 1) {
-          target.send(JSON.stringify(msg));
-        }
-      }
-    } catch (err) {
-      console.error("Invalid message:", err.message);
+    const msg = JSON.parse(raw.toString());
+    if (msg.type === "register") {
+      myEmail = msg.email;
+      peers.set(myEmail, ws);
+      console.log(`Registered: ${myEmail}`);
+      return;
     }
+    const target = peers.get(msg.to);
+    if (target && target.readyState === 1) target.send(JSON.stringify(msg));
   });
-
-  ws.on("close", () => {
-    if (userEmail && clients.get(userEmail) === ws) {
-      clients.delete(userEmail);
-      console.log("Disconnected:", userEmail);
-    }
-  });
+  ws.on("close", () => { if (myEmail) peers.delete(myEmail); });
 });
 
-console.log(`Signaling server listening on ws://0.0.0.0:${PORT}`);
+console.log("Signaling server listening on ws://0.0.0.0:8080");
