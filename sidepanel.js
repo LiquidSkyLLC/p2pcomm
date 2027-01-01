@@ -2430,12 +2430,14 @@ async function performSelectedFilesSend(fileList, securityTier = "secure") {
         try { dataChannel.send(encOffer); } catch {}
       }
       const acceptedPeers = await approvalPromise;
-      if (!acceptedPeers || acceptedPeers.length === 0) {
-        ui.statusEl.textContent = "No group members accepted the file transfer";
+      const missingPeers = reachable.filter(em => !acceptedPeers.includes(em));
+      if (missingPeers.length > 0) {
+        ui.statusEl.textContent = `Blocked: waiting for acceptance from ${missingPeers.map(getDisplayName).join(", ")}`;
+        addSystemMessage(`File transfer held — not all members accepted yet: ${missingPeers.map(getDisplayName).join(", ")}.`);
         outgoingBatches.delete(batchId);
         return;
       }
-      addSystemMessage(`File accepted by: ${acceptedPeers.map(getDisplayName).join(", ")} — starting transfer.`);
+      addSystemMessage(`All ${acceptedPeers.length} group member(s) accepted — starting transfer.`);
     } else {
       await sendEncryptedControl({
         kind: "file-offer",
@@ -5429,11 +5431,42 @@ async function handleSignal(msg) {
   } else if (msg.type === "relay-delivered") {
     await handleIncomingRelayDelivered(msg);
     return;
+  } else if (msg.type === "group-chat-relay" && msg.payload) {
+    const p = msg.payload;
+    addChatMessage({ id: p.id, sender: p.sender || msg.from, text: p.text, isMe: false });
+    sendSignal({ type: "group-chat-ack", to: msg.from, from: currentUser?.email, msgId: p.id });
+    return;
+  } else if (msg.type === "group-chat-ack") {
+    if (msg.msgId) updateMessageStatus(msg.msgId, "received");
+    addSystemMessage(`Message delivery ACK from ${getDisplayName(msg.from)}.`);
+    return;
+  } else if (msg.type === "group-terminate-request") {
+    sendSignal({ type: "group-terminate-ack", to: msg.from, from: currentUser?.email, groupId: msg.groupId || null });
+    await terminateAllConnections(false, true);
+    addSystemMessage(`Connection terminated by ${getDisplayName(msg.from)} (ACK sent).`);
+    return;
+  } else if (msg.type === "group-terminate-ack") {
+    const em = String(msg.from || "").trim().toLowerCase();
+    const rec = groupMeshState.pendingTermAck.get(em);
+    if (rec) rec.acked = true;
+    groupMeshState.connected.delete(em);
+    syncGroupFlashingRoster(false);
+    if (Array.from(groupMeshState.pendingTermAck.values()).every(v => v.acked) && typeof window.__scTermCheckFn === "function") {
+      window.__scTermCheckFn();
+    }
+    return;
   } else if (msg.type === "hangup") {
     activeGroupCallId = null;
     activeGroupCallParticipants.clear();
     renderGroupRosterAndHighlight();
-    await terminateAllConnections(false, true);
+    const hPeer = String(msg.from || "").trim().toLowerCase();
+    if (hPeer && groupMeshState.members.has(hPeer)) {
+      groupMeshState.connected.delete(hPeer);
+      syncGroupFlashingRoster(false);
+      scheduleGroupMemberReconnect(hPeer);
+    } else {
+      await terminateAllConnections(false, true);
+    }
     addSystemMessage(`${getDisplayName(msg.from)} ended the connection.`);
   } else if (msg.type === "call-end") {
     if (msg.from) activeGroupCallParticipants.delete(String(msg.from).toLowerCase());
@@ -5461,8 +5494,12 @@ async function handleSignal(msg) {
     showConsentPrompt("connect", msg.from, { sentAt: msg.sentAt });
   } else if (msg.type === "connect-response") {
     clearOutgoingRequestTimer();
+    const fromLower = String(msg.from || "").trim().toLowerCase();
     if (msg.accepted) {
       addSystemMessage(`${getDisplayName(msg.from)} approved the Secure PQC connection.`);
+      if (groupMeshState.members.has(fromLower)) {
+        markGroupMemberConnected(fromLower);
+      }
       await openPqcTextOffer(msg.from);
     } else if (msg.dnd) {
       addSystemMessage(`${getDisplayName(msg.from)} is currently in Do Not Disturb (DND) mode.`);
@@ -5873,7 +5910,7 @@ $("chatLog").addEventListener("scroll", () => {
   readReceiptScrollTimer = setTimeout(() => flushPendingReadReceipts(), 120);
 });
 
-$("sendBtn").addEventListener("click", sendMessage);
+$("sendBtn").addEventListener("click", () => getSelectedGroup() ? sendGroupMessageWithAck() : sendMessage());
 $("msgInput").addEventListener("keydown", (e) => {
   if (e.key === "Enter") {
     sendMessage();
@@ -7553,6 +7590,10 @@ $("endCallOnlyFromModalBtn").addEventListener("click", async () => {
 
 $("confirmDisconnectBtn").addEventListener("click", async () => {
   $("disconnectConfirmModal").classList.add("hidden");
+  if (getSelectedGroup() && getConferenceRecipients().length > 0) {
+    await terminateGroupConnectionWithAck();
+    return;
+  }
   const meLower = (currentUser?.email || "").toLowerCase();
   const targets = new Set(Array.from(activeGroupCallParticipants));
   const grp = getSelectedGroup();
@@ -7958,6 +7999,255 @@ function renderRemoteMeshTile(peerEmail, stream) {
   }
 }
 
+
+// --- v2.7.94: Group Mesh Lifecycle, Reconnect, Delivery & Termination ACKs ---
+const groupMeshState = {
+  groupId: null,
+  members: new Set(),          // emailLower (excluding self)
+  connected: new Set(),        // emailLower confirmed connected
+  failed: new Set(),           // emailLower failed/timed-out
+  pendingConnect: new Map(),   // emailLower -> { timer, resolve }
+  pendingTermAck: new Map(),   // emailLower -> { acked: boolean, timer }
+  reconnectTimers: new Map(),  // emailLower -> timerId
+  reconnectAttempts: new Map() // emailLower -> count
+};
+
+function clearGroupMeshTimers() {
+  for (const [, v] of groupMeshState.pendingConnect.entries()) {
+    if (v?.timer) clearTimeout(v.timer);
+  }
+  groupMeshState.pendingConnect.clear();
+  for (const [, v] of groupMeshState.pendingTermAck.entries()) {
+    if (v?.timer) clearTimeout(v.timer);
+  }
+  groupMeshState.pendingTermAck.clear();
+  for (const [, tid] of groupMeshState.reconnectTimers.entries()) {
+    clearTimeout(tid);
+  }
+  groupMeshState.reconnectTimers.clear();
+  groupMeshState.reconnectAttempts.clear();
+}
+
+function syncGroupFlashingRoster(allDoneBanner = false) {
+  const rosterEl = $("groupConnectedPeers");
+  if (!rosterEl) return;
+  rosterEl.innerHTML = "";
+
+  const meLower = (currentUser?.email || "").trim().toLowerCase();
+  const displaySet = new Set(Array.from(groupMeshState.connected));
+  if (meLower && displaySet.size > 0) displaySet.add(meLower);
+
+  const pills = Array.from(displaySet).map((em) => {
+    const pill = document.createElement("span");
+    pill.className = "peer-flash-pill";
+    const isOrig = activeGroupOriginator && em === activeGroupOriginator.toLowerCase();
+    pill.textContent = `● ${getDisplayName(em)}${isOrig ? " (Host)" : ""}`;
+    return pill;
+  });
+
+  if (allDoneBanner && groupMeshState.members.size > 0 && groupMeshState.connected.size >= groupMeshState.members.size) {
+    const badge = document.createElement("span");
+    badge.className = "peer-flash-pill";
+    badge.textContent = `✓ All ${groupMeshState.members.size} connected`;
+    rosterEl.appendChild(badge);
+  }
+  pills.forEach(p => rosterEl.appendChild(p));
+}
+
+function promptAddFailedGroupMember(email) {
+  const clean = String(email || "").trim().toLowerCase();
+  if (!clean) return;
+  const grp = getSelectedGroup();
+  const gName = grp ? grp.name : "the group";
+  if (confirm(`Failed to connect to ${getDisplayName(clean)} (${clean}). Add them to "${gName}" / retry?`)) {
+    if (grp && Array.isArray(grp.members) && !grp.members.includes(clean)) {
+      grp.members.push(clean);
+      Vault.setLocal("savedGroups", savedGroups).catch(() => {});
+      renderGroupsBar();
+    }
+    groupMeshState.failed.delete(clean);
+    groupMeshState.members.add(clean);
+    sendGroupConnectRequestToMember(clean);
+  }
+}
+
+function scheduleGroupMemberReconnect(email) {
+  const clean = String(email || "").trim().toLowerCase();
+  if (!clean || !groupMeshState.members.has(clean)) return;
+  if (groupMeshState.reconnectTimers.has(clean)) return;
+
+  const attempts = (groupMeshState.reconnectAttempts.get(clean) || 0) + 1;
+  groupMeshState.reconnectAttempts.set(clean, attempts);
+  const delay = Math.min(2000 * attempts, 15000);
+
+  addSystemMessage(`Connection to ${getDisplayName(clean)} dropped — reconnecting in ${Math.round(delay / 1000)}s (attempt ${attempts})...`);
+  const tid = setTimeout(() => {
+    groupMeshState.reconnectTimers.delete(clean);
+    if (!groupMeshState.members.has(clean) || groupMeshState.connected.has(clean)) return;
+    sendGroupConnectRequestToMember(clean);
+  }, delay);
+  groupMeshState.reconnectTimers.set(clean, tid);
+}
+
+function sendGroupConnectRequestToMember(email) {
+  const clean = String(email || "").trim().toLowerCase();
+  if (!clean || !currentUser?.email) return;
+  const existing = groupMeshState.pendingConnect.get(clean);
+  if (existing?.timer) clearTimeout(existing.timer);
+
+  const timer = setTimeout(() => {
+    groupMeshState.pendingConnect.delete(clean);
+    if (!groupMeshState.connected.has(clean)) {
+      groupMeshState.failed.add(clean);
+      addSystemMessage(`Connect timed out for ${getDisplayName(clean)}.`);
+      promptAddFailedGroupMember(clean);
+    }
+  }, 12000);
+
+  groupMeshState.pendingConnect.set(clean, { timer });
+  sendSignal({
+    type: "connect-request",
+    to: clean,
+    from: currentUser.email,
+    fromDeviceId: myDeviceId,
+    fromDeviceLabel: myDeviceLabel,
+    groupId: groupMeshState.groupId || activeGroupId || null,
+    callId: activeGroupCallId || null,
+    originator: currentUser.email.toLowerCase()
+  });
+}
+
+function markGroupMemberConnected(email) {
+  const clean = String(email || "").trim().toLowerCase();
+  if (!clean) return;
+  const pending = groupMeshState.pendingConnect.get(clean);
+  if (pending?.timer) clearTimeout(pending.timer);
+  groupMeshState.pendingConnect.delete(clean);
+  const rtid = groupMeshState.reconnectTimers.get(clean);
+  if (rtid) clearTimeout(rtid);
+  groupMeshState.reconnectTimers.delete(clean);
+  groupMeshState.reconnectAttempts.delete(clean);
+
+  groupMeshState.failed.delete(clean);
+  groupMeshState.connected.add(clean);
+  activeGroupCallParticipants.add(clean);
+  if (currentUser?.email) activeGroupCallParticipants.add(currentUser.email.toLowerCase());
+
+  const allConnected = groupMeshState.members.size > 0 &&
+    Array.from(groupMeshState.members).every(m => groupMeshState.connected.has(m));
+  syncGroupFlashingRoster(allConnected);
+  renderGroupRosterAndHighlight();
+  addInlineJoinNotice(clean);
+  if (allConnected) {
+    addSystemMessage(`All ${groupMeshState.members.size} group member(s) connected and flashing.`);
+    showToast(`All ${groupMeshState.members.size} group members connected!`);
+  }
+}
+
+async function connectSelectedGroupWithTracking() {
+  const grp = getSelectedGroup();
+  if (!grp || !Array.isArray(grp.members) || grp.members.length === 0) {
+    return showToast("Select a group first.");
+  }
+  const meLower = (currentUser?.email || "").trim().toLowerCase();
+  const targets = Array.from(new Set(
+    grp.members.map(m => String(m || "").trim().toLowerCase()).filter(m => m && m !== meLower)
+  ));
+  if (targets.length === 0) return showToast("No other members in this group.");
+
+  clearGroupMeshTimers();
+  groupMeshState.groupId = grp.id;
+  groupMeshState.members = new Set(targets);
+  groupMeshState.connected.clear();
+  groupMeshState.failed.clear();
+  callTerminatedState = false;
+  activeGroupCallId = `grp-${grp.id}-${Date.now().toString(36)}`;
+  activeGroupOriginator = meLower;
+  activeGroupRosterGroupId = grp.id;
+  activeGroupCallParticipants = new Set([meLower]);
+
+  addSystemMessage(`Group "${grp.name}": sending connect requests to ${targets.length} member(s)...`);
+  for (const em of targets) {
+    sendSignal({ type: "group-invite", to: em, from: currentUser.email, group: grp });
+    sendGroupConnectRequestToMember(em);
+  }
+}
+
+async function sendGroupMessageWithAck() {
+  const text = ($("msgInput")?.value || "").trim();
+  if (!text) return;
+  const grp = getSelectedGroup();
+  const recipients = getConferenceRecipients();
+  if (!grp || recipients.length === 0) {
+    return sendMessage();
+  }
+  if (!CryptoLayer.isReady()) {
+    return addSystemMessage("Encrypted session not established yet.");
+  }
+  const id = crypto.randomUUID();
+  const ts = formatDateTime(new Date());
+  const payloadObj = { kind: "chat", id, sender: currentUser.email, text, groupId: grp.id, groupName: grp.name };
+  const encrypted = await CryptoLayer.encryptText(JSON.stringify(payloadObj));
+
+  let dcSent = 0;
+  for (const em of recipients) {
+    const sess = peerSessions.get(em);
+    if (sess && sess.dc && sess.dc.readyState === "open") {
+      try { sess.dc.send(encrypted); dcSent++; } catch {}
+    }
+    sendSignal({ type: "group-chat-relay", to: em, from: currentUser.email, groupId: grp.id, payload: payloadObj });
+  }
+  if (dcSent === 0 && dataChannel && dataChannel.readyState === "open") {
+    try { dataChannel.send(encrypted); } catch {}
+  }
+
+  addChatMessage({ id, sender: currentUser.email, text, isMe: true, status: "sent" });
+  recordTranscriptMessage({ id, sender: currentUser.email, isMe: true, text, ts, status: "sent" });
+  $("msgInput").value = "";
+  $("msgInput").focus();
+  addSystemMessage(`Sent group message to ${recipients.length} member(s) (verifying delivery)...`);
+}
+
+async function terminateGroupConnectionWithAck() {
+  const recipients = getConferenceRecipients();
+  if (recipients.length === 0) {
+    await terminateAllConnections(true, false);
+    return;
+  }
+  groupMeshState.pendingTermAck.clear();
+  for (const em of recipients) {
+    groupMeshState.pendingTermAck.set(em, { acked: false, timer: null });
+    sendSignal({ type: "group-terminate-request", to: em, from: currentUser?.email, groupId: groupMeshState.groupId || activeGroupId || null });
+  }
+  await new Promise((resolve) => {
+    const checkDone = () => {
+      const allAcked = Array.from(groupMeshState.pendingTermAck.values()).every(v => v.acked);
+      if (allAcked) {
+        clearTimeout(safety);
+        resolve();
+      }
+    };
+    const interval = setInterval(checkDone, 150);
+    const safety = setTimeout(() => {
+      clearInterval(interval);
+      resolve();
+    }, 3000);
+    window.__scTermCheckFn = () => {
+      clearInterval(interval);
+      clearTimeout(safety);
+      resolve();
+    };
+  });
+  const ackedCount = Array.from(groupMeshState.pendingTermAck.values()).filter(v => v.acked).length;
+  const missing = Array.from(groupMeshState.pendingTermAck.entries()).filter(([, v]) => !v.acked).map(([k]) => k);
+  addSystemMessage(`Termination verified for ${ackedCount}/${recipients.length} user(s)` + (missing.length ? ` (no ACK yet: ${missing.join(", ")})` : " ✓"));
+  clearGroupMeshTimers();
+  groupMeshState.members.clear();
+  groupMeshState.connected.clear();
+  groupMeshState.failed.clear();
+  await terminateAllConnections(false, true);
+}
+
 async function connectActiveGroupMesh() {
   const grp = savedGroups.find(g => g.id === activeGroupId);
   if (!grp || !Array.isArray(grp.members) || grp.members.length === 0) {
@@ -8111,7 +8401,7 @@ renderGroupsBar = async function () {
   renderGroupRosterAndHighlight();
   if (getSelectedGroup()) syncTargetDisplayForGroup();
 };
-if ($("connectGroupBtn")) $("connectGroupBtn").addEventListener("click", connectActiveGroupMesh);
+if ($("connectGroupBtn")) $("connectGroupBtn").addEventListener("click", connectSelectedGroupWithTracking);
 if ($("callGroupBtn")) $("callGroupBtn").addEventListener("click", startActiveGroupAudioCall);
 
 
