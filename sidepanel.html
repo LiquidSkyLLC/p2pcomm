@@ -1590,6 +1590,58 @@
       0%,100% { background:rgba(220,38,38,0.45); color:#fff; }
       50% { background:rgba(220,38,38,0.14); color:#fca5a5; }
     }
+
+    .icon-only-btn {
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 6px;
+      position: relative;
+      flex-shrink: 0;
+    }
+    .icon-only-btn svg {
+      width: 15px;
+      height: 15px;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 2;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      pointer-events: none;
+    }
+    .icon-only-btn.sm {
+      width: 24px;
+      height: 24px;
+    }
+    .icon-only-btn.sm svg {
+      width: 13px;
+      height: 13px;
+    }
+    .icon-only-btn[title]:hover::after {
+      content: attr(title);
+      position: absolute;
+      bottom: calc(100% + 5px);
+      left: 50%;
+      transform: translateX(-50%);
+      background: #0f172a;
+      color: #f8fafc;
+      border: 1px solid #334155;
+      padding: 3px 7px;
+      border-radius: 5px;
+      font-size: 10px;
+      font-weight: 500;
+      white-space: nowrap;
+      z-index: 120;
+      pointer-events: none;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.45);
+    }
+    .icon-only-btn.tip-bottom[title]:hover::after {
+      bottom: auto;
+      top: calc(100% + 5px);
+    }
   </style>
 </head>
 <body>
@@ -1598,7 +1650,7 @@
     <div class="menu-toggle-bar">
       <div class="brand-title">
         <span>Secure Comm</span>
-        <span class="ver-pill" id="topVersion">v2.7.99</span>
+        <span class="ver-pill" id="topVersion">v2.7.102</span>
       </div>
       <div id="borderAccountInfo" class="border-account hidden" title="Signed-in account">
         <span id="connDot" class="dot"></span>
@@ -1606,9 +1658,9 @@
       </div>
       <div class="row" style="flex-shrink:0;">
         <button id="errorBadgeBtn" class="err-badge-btn hidden" title="View captured diagnostic errors">&#9888; <span id="errorBadgeCount">0</span></button>
-        <button id="popOutBtn" class="secondary icon-btn" title="Pop out as movable &amp; resizable standalone window">&#8599; Pop Out</button>
-        <button id="reloadExtBtn" class="secondary icon-btn" title="Reload extension">&#8635;</button>
-        <button id="menuToggleBtn" class="secondary icon-btn" title="Toggle Menu">&#9776; Menu</button>
+        <button id="popOutBtn" class="secondary icon-only-btn tip-bottom" title="Pop out to standalone window (or Dock back)" aria-label="Pop out or dock"><svg viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg></button>
+        <button id="reloadExtBtn" class="secondary icon-only-btn tip-bottom" title="Reload Secure Comm extension" aria-label="Reload extension"><svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg></button>
+        <button id="menuToggleBtn" class="secondary icon-only-btn tip-bottom" title="Open Menu (About, Vault, Updates, Errors)" aria-label="Menu"><svg viewBox="0 0 24 24"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg></button>
       </div>
     </div>
     <div id="menuBar" class="hidden">
@@ -1677,19 +1729,19 @@
       </div>
       <div class="row">
         <button id="ringSoundBtn" class="secondary icon-btn" style="padding:4px 6px; font-size:13px;" title="Audio: ON (click to mute)">&#128266;</button>
-        <button id="dndBtn" class="secondary icon-btn" title="Toggle Do Not Disturb (blocks calls/connects for 60 min)">DND</button>
-        <button id="logoutBtn" class="secondary icon-btn">Sign Out</button>
+        <button id="dndBtn" class="secondary icon-only-btn tip-bottom" title="Do Not Disturb (60 min auto-off)" aria-label="Do Not Disturb"><svg viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><line x1="1" y1="1" x2="23" y2="23"/></svg></button>
+        <button id="logoutBtn" class="secondary icon-only-btn tip-bottom" title="Sign out &amp; pause auto-login" aria-label="Sign Out"><svg viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg></button>
       </div>
     </header>
 
     <div class="connect-bar">
       <div class="row">
         <input id="peerEmailInput" style="flex:1; min-width:0;" placeholder="Friend's Email (Gmail or any email)" />
-        <button id="connectBtn" class="icon-btn" title="Establish encrypted text &amp; file connection">Connect</button>
-        <button id="callBtn" class="call-btn icon-btn" title="Start encrypted Audio Call (add video after)">&#128222; Call</button>
-        <button id="addUserTopBtn" class="secondary icon-btn" type="button" title="Add a user to start or join a multi-party call">+ Add User</button>
-        <button id="relayBtn" class="icon-btn" style="background:#ea580c; color:#fff; border:1px solid #f97316;" title="Send an encrypted relay message to read later when offline">&#128232; Relay</button>
-        <button id="disconnectBtn" class="danger icon-btn hidden" title="Disconnect from the call / connection">Disconnect</button>
+        <button id="connectBtn" class="icon-only-btn tip-bottom" title="Establish encrypted PQC chat &amp; file connection" aria-label="Connect"><svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></button>
+        <button id="callBtn" class="call-btn icon-only-btn tip-bottom" title="Start encrypted audio call" aria-label="Audio Call"><svg viewBox="0 0 24 24"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z"/></svg></button>
+        <button id="addUserTopBtn" class="secondary icon-only-btn tip-bottom" type="button" title="Add contact to active call" aria-label="Add User"><svg viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><line x1="20" y1="8" x2="20" y2="14"/><line x1="23" y1="11" x2="17" y2="11"/></svg></button>
+        <button id="relayBtn" class="icon-only-btn tip-bottom" style="background:#ea580c; color:#fff; border:1px solid #f97316;" title="Send encrypted offline Relay message" aria-label="Relay"><svg viewBox="0 0 24 24"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg></button>
+        <button id="disconnectBtn" class="danger icon-only-btn tip-bottom hidden" title="Disconnect from session" aria-label="Disconnect"><svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
       </div>
       <div id="historySection" class="history-section">
         <div class="history-header">
@@ -1715,12 +1767,12 @@
           <span class="history-title">Groups (mesh chat &amp; A/V)</span>
           <div class="row" style="gap:6px;">
             <span id="activeGroupBadge" class="device-self-pill hidden">No group</span>
-            <button id="pingGroupBtn" class="link-btn hidden" type="button" title="Ping all group members and report who is online">Ping Group</button>
-            <button id="viewGroupMembersBtn" class="link-btn hidden" type="button" title="View members of selected group">Members</button>
-            <button id="renameGroupBtn" class="link-btn hidden" type="button" title="Rename selected group">Rename</button>
-            <button id="deleteGroupBtn" class="link-btn hidden" type="button" style="color:#fca5a5;" title="Delete selected group">Delete</button>
-            <button id="connectGroupBtn" class="link-btn hidden" title="Connect to all members of the active group">Connect Group</button>
-            <button id="callGroupBtn" class="link-btn hidden" title="Start group audio call with all members">Group Call</button>
+            <button id="pingGroupBtn" class="secondary icon-only-btn sm hidden" type="button" title="Ping all group members for online status" aria-label="Ping Group"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49m11.31-2.82a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14"/></svg></button>
+            <button id="viewGroupMembersBtn" class="secondary icon-only-btn sm hidden" type="button" title="View members in selected group" aria-label="Group Members"><svg viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></button>
+            <button id="renameGroupBtn" class="secondary icon-only-btn sm hidden" type="button" title="Rename selected group" aria-label="Rename Group"><svg viewBox="0 0 24 24"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg></button>
+            <button id="deleteGroupBtn" class="secondary icon-only-btn sm hidden" type="button" style="color:#fca5a5;" title="Delete selected group" aria-label="Delete Group"><svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg></button>
+            <button id="connectGroupBtn" class="secondary icon-only-btn sm hidden" title="Connect sequentially to all group members" aria-label="Connect Group"><svg viewBox="0 0 24 24"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg></button>
+            <button id="callGroupBtn" class="secondary icon-only-btn sm hidden" title="Start sequential group audio call" aria-label="Group Call"><svg viewBox="0 0 24 24"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg></button>
           </div>
         </div>
         <div id="groupsChips" class="contacts-chips"></div>
@@ -1882,18 +1934,18 @@
     <div class="modal-card" style="max-width:420px;">
       <h3 style="text-align:center;">About</h3>
       <p style="font-size: 14px; color: var(--text); font-weight: 600; text-align:center;">Secure Comm<br>Created and Maintained by LiquidSky LLC</p>
-      <p id="aboutVersionText" style="text-align:center;">Version 2.7.99</p>
+      <p id="aboutVersionText" style="text-align:center;">Version 2.7.102</p>
       <button id="openInstructionsBtn" type="button">Instructions (User Guide)</button>
       <div id="instructionsPanel" class="hidden" style="max-height:42vh; overflow-y:auto; background:#0c0f16; border:1px solid var(--border); border-radius:8px; padding:10px; font-size:11px; line-height:1.45; color:var(--text);">
-        <strong>Secure Comm v2.7.99 — User Instructions</strong><br/><br/>
+        <strong>Secure Comm v2.7.102 — User Instructions</strong><br/><br/>
         <b>1. Sign In:</b> Sign in with Google (Gmail) or use Non-Gmail 2FA (Desktop/Laptop Biometrics, Phone Passkey, or Email Verification Code). Sessions stay signed in automatically until you click Sign Out.<br/>
         <b>2. Cipher Selection:</b> Pick your encryption profile in the header (<code>ML-KEM-1024+AES-GCM-256</code> default for quantum-safe file transfers). When a post-quantum cipher is selected, file transfers preserve that cipher instead of falling back to <code>AES-GCM-256</code>.<br/>
         <b>3. Connect, Call &amp; DND:</b> Enter or click a contact chip, then click <b>Connect</b> for encrypted chat and file transfers, or <b>Call</b> for audio (request video after connecting). Toggle <b>DND</b> to block incoming calls and connection requests for 60 minutes.<br/>
         <b>4. Attachments &amp; Optional Passcodes:</b> Click the staple (&#128206;) to open the 4-option menu: <b>Files</b>, <b>Audio</b>, <b>Video</b>, and <b>Message</b>. After choosing an option, enter an optional one-time passcode (leave blank for standard delivery). Passcode-protected items arrive as a <b>Sealed Envelope</b> with up to 3 unlock attempts before revocation.<br/>
         <b>5. Unlimited Snippets with Preview:</b> Audio and Video snippets are not capped at 5 seconds. Use <b>Record</b> / <b>Stop</b> in the recorder modal, watch or listen to your preview, and send in 32 KB encrypted chunks.<br/>
         <b>6. Orange Relay &amp; Revocation Notices:</b> For offline or DND contacts, click the orange <b>Relay</b> button to queue encrypted text, voice, video, or file messages. If a passcode-protected relay is revoked after 3 incorrect attempts, a revocation-notice relay is queued and sent back to the sender.<br/>
-        <b>7. Session Vault:</b> Open <b>Menu &rarr; Vault</b> (or Session Vault) to unlock, view, export, or delete client-side encrypted sessions backed up to Google Drive.<br/><b>8. Groups &amp; Conference Calls (v2.7.99):</b> Select a group to view members or rename it. Target displays the active group name; Connect, Call, and Relay target all group members. <b>Ping Group</b> probes members with normalized emails and a 5.5s timeout before calling; connected/on-call members flash in the Groups section, missed group calls offer a Join prompt if active, <b>Record</b> notifies all peers and lets the originator save/share or discard, and <b>Leave Conference</b> exits while keeping others connected (disabling Disconnect while in conference).
-      </div>
+        <b>7. Session Vault:</b> Open <b>Menu &rarr; Vault</b> (or Session Vault) to unlock, view, export, or delete client-side encrypted sessions backed up to Google Drive.<br/><b>8. Groups &amp; Conference Calls (v2.7.102):</b> Select a group to view members or rename it. Target displays the active group name; Connect, Call, and Relay target all group members. <b>Ping Group</b> probes members with normalized emails and a 5.5s timeout before calling; connected/on-call members flash in the Groups section, missed group calls offer a Join prompt if active, <b>Record</b> notifies all peers and lets the originator save/share or discard, and <b>Leave Conference</b> exits while keeping others connected (disabling Disconnect while in conference).
+      <br/><b>9. Sequential Group Calling &amp; Icon UI (v2.7.102):</b> Group connections now run <b>sequentially</b> (one peer handshake at a time) using the highest cipher (<code>ML-KEM-1024+AES-GCM-256</code>, changeable later via the header dropdown). Each connected peer flashes in the Groups roster immediately, and once connected a visible <code>"Hello Everyone"</code> test message is sent to all members with an <b>invisible signaling ACK</b> back to the sender. Toolbar and group buttons use compact SVG icons—hover over any icon to see its tooltip.</div>
       <button id="closeAboutModalBtn" class="secondary">Close</button>
     </div>
   </div>
@@ -2161,7 +2213,7 @@
   </div>
 
 
-  <!-- Add User to Call Picker Modal (v2.7.99) -->
+  <!-- Add User to Call Picker Modal (v2.7.102) -->
   <div id="addCallUserModal" class="modal-overlay hidden">
     <div class="modal-card">
       <h3>Add User to Call</h3>

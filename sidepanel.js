@@ -4150,10 +4150,18 @@ function setupDataChannel(dc, modeLabel = "Chat") {
 
         let data;
         try {
-          const raw = await CryptoLayer.decryptText(rawData);
+          const raw = await CryptoLayer.decryptText(rawData, activePeerEmail);
           data = JSON.parse(raw);
+          consecutiveDecryptErrs = 0;
         } catch (err) {
+          consecutiveDecryptErrs++;
           ErrorLogger.capture("CRYPTO", "Failed to decrypt incoming DataChannel text message", err);
+          if (consecutiveDecryptErrs >= 3 && dataChannel === localDc && dcEpoch === myDcEpoch) {
+            consecutiveDecryptErrs = 0;
+            ErrorLogger.warn("CRYPTO", `Repeated decryptText failures (${3}) — tearing down stale session for clean re-handshake`);
+            await terminateAllConnections(false, true);
+            addSystemMessage("Encryption key mismatch detected — connection reset. Reconnect to re-handshake.");
+          }
           return;
         }
 
@@ -4224,6 +4232,16 @@ function setupDataChannel(dc, modeLabel = "Chat") {
           });
           // State 2: confirm message was received & decrypted
           sendMessageReceipt("received", [data.id]);
+          if (data.isGroupTest) {
+            sendSignal({
+              type: "group-hello-ack",
+              to: data.sender,
+              from: currentUser?.email,
+              msgId: data.id,
+              groupId: data.groupId || null,
+              ts: Date.now()
+            });
+          }
           // State 3: queue for read receipt and flush immediately if visible, focused & in view
           pendingUnreadPeerIds.add(data.id);
           requestAnimationFrame(() => flushPendingReadReceipts());
@@ -4986,12 +5004,13 @@ async function openPqcTextOffer(peerEmail) {
   setupDataChannel(localPc.createDataChannel("chat"), "Chat");
 
   try {
-    const pqcInit = await CryptoLayer.createHandshakeInit();
+    const handshakeId = `${pcEpoch}-${Date.now().toString(36)}`;
+    const pqcInit = await CryptoLayer.createHandshakeInit(peerEmail);
     if (pc !== localPc || localPc.signalingState === "closed") return;
     const offer = await localPc.createOffer();
     if (pc !== localPc || localPc.signalingState !== "stable") return;
     await localPc.setLocalDescription(offer);
-    sendSignal({ type: "offer", to: peerEmail, from: currentUser.email, offer, mode: "text", pqcInit });
+    sendSignal({ type: "offer", to: peerEmail, from: currentUser.email, offer, mode: "text", pqcInit, handshakeId });
   } catch (err) {
     console.warn("Secure Comm: openPqcTextOffer failed:", localPc.signalingState, err?.name, err?.message);
     addSystemMessage(`Connection offer failed: ${err?.name || "Error"}`);
@@ -5472,6 +5491,26 @@ async function handleSignal(msg) {
     addChatMessage({ id: p.id, sender: p.sender || msg.from, text: p.text, isMe: false });
     sendSignal({ type: "group-chat-ack", to: msg.from, from: currentUser?.email, msgId: p.id });
     return;
+  } else if (msg.type === "group-hello-probe") {
+    sendSignal({
+      type: "group-hello-ack",
+      to: msg.from,
+      from: currentUser?.email,
+      msgId: msg.msgId,
+      groupId: msg.groupId || null,
+      ts: Date.now()
+    });
+    return;
+  } else if (msg.type === "group-hello-ack") {
+    const rec = groupMeshState.helloAcks;
+    if (rec && rec.msgId === msg.msgId) {
+      const ackFrom = String(msg.from || "").trim().toLowerCase();
+      rec.pending.delete(ackFrom);
+      rec.received.add(ackFrom);
+      updateMessageStatus(msg.msgId, "received");
+      addSystemMessage(`Hello ACK from ${getDisplayName(ackFrom)} (${rec.received.size}/${rec.total} verified).`);
+    }
+    return;
   } else if (msg.type === "group-chat-ack") {
     if (msg.msgId) updateMessageStatus(msg.msgId, "received");
     addSystemMessage(`Message delivery ACK from ${getDisplayName(msg.from)}.`);
@@ -5648,15 +5687,19 @@ async function handleSignal(msg) {
     }
 
     const offerEpoch = pcEpoch;
+    const offerHandshakeId = msg.handshakeId || `${offerEpoch}-${msg.from}`;
     let pqcResp = null;
     if (!isMediaUpgrade && msg.pqcInit) {
       try {
-        pqcResp = await CryptoLayer.respondHandshake(msg.pqcInit);
+        pqcResp = await CryptoLayer.respondHandshake(msg.pqcInit, msg.from);
       } catch (err) {
         addSystemMessage("Encryption handshake failed: " + err.message);
         return;
       }
-      if (pc !== localPc || pcEpoch !== offerEpoch || localPc.signalingState === "closed") return;
+      if (pc !== localPc || pcEpoch !== offerEpoch || localPc.signalingState === "closed") {
+        ErrorLogger.warn("CRYPTO", `Dropped stale offer handshake (${offerHandshakeId}) after epoch change`);
+        return;
+      }
     }
 
     try {
@@ -5729,12 +5772,15 @@ async function handleSignal(msg) {
     const answerEpoch = pcEpoch;
     if (msg.pqcResp) {
       try {
-        await CryptoLayer.finalizeHandshake(msg.pqcResp);
+        await CryptoLayer.finalizeHandshake(msg.pqcResp, msg.from);
       } catch (err) {
         addSystemMessage("Encryption handshake failed: " + err.message);
         return;
       }
-      if (pc !== localPc || pcEpoch !== answerEpoch || localPc.signalingState !== "have-local-offer") return;
+      if (pc !== localPc || pcEpoch !== answerEpoch || localPc.signalingState !== "have-local-offer") {
+        ErrorLogger.warn("CRYPTO", `Dropped stale answer handshake at epoch ${answerEpoch}`);
+        return;
+      }
     }
     try {
       await localPc.setRemoteDescription(new RTCSessionDescription(msg.answer));
@@ -8235,6 +8281,7 @@ function markGroupMemberConnected(email) {
   if (!clean) return;
   const pending = groupMeshState.pendingConnect.get(clean);
   if (pending?.timer) clearTimeout(pending.timer);
+  if (typeof pending?.resolve === "function") pending.resolve(true);
   groupMeshState.pendingConnect.delete(clean);
   const rtid = groupMeshState.reconnectTimers.get(clean);
   if (rtid) clearTimeout(rtid);
@@ -8257,20 +8304,66 @@ function markGroupMemberConnected(email) {
   }
 }
 
+// --- v2.7.102: Sequential Group Calling & Hello Everyone Invisible ACK ---
+async function connectSinglePeerAndWait(peerEmail, timeoutMs = 12000) {
+  const clean = String(peerEmail || "").trim().toLowerCase();
+  if (!clean) return false;
+  return new Promise((resolve) => {
+    const existing = groupMeshState.pendingConnect.get(clean);
+    if (existing?.timer) clearTimeout(existing.timer);
+    const timer = setTimeout(() => {
+      groupMeshState.pendingConnect.delete(clean);
+      groupMeshState.failed.add(clean);
+      resolve(false);
+    }, timeoutMs);
+    groupMeshState.pendingConnect.set(clean, { timer, resolve });
+    sendSignal({
+      type: "connect-request",
+      to: clean,
+      from: currentUser.email,
+      fromDeviceId: myDeviceId,
+      fromDeviceLabel: myDeviceLabel,
+      groupId: groupMeshState.groupId || activeGroupId || null,
+      callId: activeGroupCallId || null,
+      originator: currentUser.email.toLowerCase()
+    });
+  });
+}
+
+async function sendHelloEveryoneTest(targets, groupId) {
+  const msgId = crypto.randomUUID();
+  const text = "Hello Everyone";
+  const payloadObj = { kind: "chat", id: msgId, sender: currentUser.email, text, groupId, isGroupTest: true };
+  addChatMessage({ id: msgId, sender: currentUser.email, text, isMe: true, status: "sent" });
+  recordTranscriptMessage({ id: msgId, sender: currentUser.email, isMe: true, text, ts: formatDateTime(new Date()), status: "sent" });
+  groupMeshState.helloAcks = { msgId, total: targets.length, pending: new Set(targets), received: new Set() };
+  for (const em of targets) {
+    const sess = peerSessions.get(em);
+    if (sess?.dc?.readyState === "open" && CryptoLayer.isReady()) {
+      try {
+        const enc = await CryptoLayer.encryptText(JSON.stringify(payloadObj), em);
+        sess.dc.send(enc);
+      } catch {}
+    }
+    sendSignal({ type: "group-hello-probe", to: em, from: currentUser.email, msgId, groupId });
+  }
+  addSystemMessage(`Sent "Hello Everyone" to ${targets.length} connected member(s) — awaiting invisible ACKs...`);
+}
+
 async function connectSelectedGroupWithTracking() {
   const grp = getSelectedGroup();
   if (!grp || !Array.isArray(grp.members) || grp.members.length === 0) {
     return showToast("Select a group first.");
   }
   const meLower = (currentUser?.email || "").trim().toLowerCase();
-  const targets = Array.from(new Set(
+  const queue = Array.from(new Set(
     grp.members.map(m => String(m || "").trim().toLowerCase()).filter(m => m && m !== meLower)
   ));
-  if (targets.length === 0) return showToast("No other members in this group.");
+  if (queue.length === 0) return showToast("No other members in this group.");
 
   clearGroupMeshTimers();
   groupMeshState.groupId = grp.id;
-  groupMeshState.members = new Set(targets);
+  groupMeshState.members = new Set(queue);
   groupMeshState.connected.clear();
   groupMeshState.failed.clear();
   callTerminatedState = false;
@@ -8279,12 +8372,29 @@ async function connectSelectedGroupWithTracking() {
   activeGroupRosterGroupId = grp.id;
   activeGroupCallParticipants = new Set([meLower]);
 
-  addSystemMessage(`Group "${grp.name}": sending connect requests to ${targets.length} member(s)...`);
-  const activeCipher = CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : "ML-KEM-1024+AES-GCM-256";
-  for (const em of targets) {
-    sendSignal({ type: "group-invite", to: em, from: currentUser.email, group: grp, cipher: activeCipher });
-    sendSignal({ type: "group-cipher-sync", to: em, from: currentUser.email, cipher: activeCipher, groupId: grp.id, callId: activeGroupCallId });
-    sendGroupConnectRequestToMember(em);
+  // Define highest cipher for all connections upfront (changeable later via #cipherSelect)
+  const highestCipher = "ML-KEM-1024+AES-GCM-256";
+  await CryptoLayer.setFileCipher(highestCipher);
+  syncCipherSelectUI(highestCipher);
+
+  addSystemMessage(`Group "${grp.name}": connecting sequentially to ${queue.length} member(s) using ${highestCipher}...`);
+  const connectedNow = [];
+  for (let i = 0; i < queue.length; i++) {
+    const peer = queue[i];
+    addSystemMessage(`[${i + 1}/${queue.length}] Connecting to ${getDisplayName(peer)}...`);
+    sendSignal({ type: "group-invite", to: peer, from: currentUser.email, group: grp, cipher: highestCipher });
+    sendSignal({ type: "group-cipher-sync", to: peer, from: currentUser.email, cipher: highestCipher, groupId: grp.id, callId: activeGroupCallId });
+    const ok = await connectSinglePeerAndWait(peer, 12000);
+    if (ok) {
+      connectedNow.push(peer);
+      markGroupMemberConnected(peer);
+      addSystemMessage(`[${i + 1}/${queue.length}] Connected & flashing: ${getDisplayName(peer)}`);
+    } else {
+      addSystemMessage(`[${i + 1}/${queue.length}] Skipped ${getDisplayName(peer)} (offline/timed out).`);
+    }
+  }
+  if (connectedNow.length > 0) {
+    await sendHelloEveryoneTest(connectedNow, grp.id);
   }
 }
 
