@@ -452,7 +452,7 @@ function setUpdateAvailableFlag(available, remoteTag = "") {
 
 async function checkForUpdatesSilently() {
   try {
-    const res = await fetch(GITHUB_RELEASES_API, { headers: { Accept: "application/vnd.github+json" } });
+    const res = await fetch(`${GITHUB_RELEASES_API}?_=${Date.now()}`, { cache: "no-store", headers: { Accept: "application/vnd.github+json" } });
     if (!res.ok) return;
     const data = await res.json();
     const release = Array.isArray(data) ? data.find(r => !r.draft) : data;
@@ -487,7 +487,8 @@ $("menuUpdatesBtn").addEventListener("click", async () => {
   $("updateStatusText").textContent = `Current version: v${EXTENSION_VERSION}. Checking GitHub for updates...`;
 
   try {
-    const res = await fetch(GITHUB_RELEASES_API, {
+    const res = await fetch(`${GITHUB_RELEASES_API}?_=${Date.now()}`, {
+      cache: "no-store",
       headers: { Accept: "application/vnd.github+json" }
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -2212,9 +2213,11 @@ function showFastestCipherPrompt(fastestCipher, speedMbps, rttMs) {
     addSystemMessage(`Default call cipher set to fastest: ${fastestCipher}.`);
     showToast(`Default cipher set to ${fastestCipher}`);
   };
-  $("declineFastestCipherBtn").onclick = () => {
+  $("declineFastestCipherBtn").onclick = async () => {
     modal.classList.add("hidden");
-    addSystemMessage(`Keeping current cipher (${CryptoLayer.getFileCipher()}). You can switch anytime.`);
+    const kept = CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : "ML-KEM-1024+AES-GCM-256";
+    await syncCipherAcrossGroupAndPeers(kept, "keep-current");
+    addSystemMessage(`Keeping current cipher (${kept}) — synchronized to all peers.`);
   };
 }
 
@@ -3663,6 +3666,7 @@ $("logoutBtn").addEventListener("click", async () => {
   renderNonGmailHistory();
   $("appSection").classList.add("hidden");
   $("authSection").classList.remove("hidden");
+  checkForUpdatesSilently().catch(() => {});
   $("chatLog").innerHTML = "";
   $("signalLog").innerHTML = "";
 });
@@ -3699,6 +3703,7 @@ async function enterApp() {
   renderHistoryChips();
 
   connectSignaling();
+  checkForUpdatesSilently().catch(() => {});
   // Silently flush any locally queued encrypted sessions to Google Drive if authorized
   Vault.syncPendingToDrive(currentUser.email, false).catch(() => {});
 
@@ -5773,6 +5778,7 @@ async function handleSignal(msg) {
   } else if (msg.type === "group-cipher-sync" && msg.cipher) {
     const synced = await CryptoLayer.setFileCipher(msg.cipher);
     syncCipherSelectUI(synced);
+    if ($("activePeerSuite")) $("activePeerSuite").textContent = synced.split("+")[0];
     addSystemMessage(`Cipher synchronized to ${synced} (from ${getDisplayName(msg.from)}).`);
     return;
   } else if (msg.type === "group-call-roster") {
