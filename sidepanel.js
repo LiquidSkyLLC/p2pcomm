@@ -1518,7 +1518,7 @@ function sendMessageReceipt(status, ids) {
   if (!ids || ids.length === 0) return;
   if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) return;
   const payload = JSON.stringify({ kind: "receipt", status, ids });
-  CryptoLayer.encryptText(payload)
+  CryptoLayer.encryptText(payload, activePeerEmail || null)
     .then((enc) => {
       if (dataChannel && dataChannel.readyState === "open") {
         dataChannel.send(enc);
@@ -1690,7 +1690,7 @@ function editMessage(id) {
     try {
       const editedAt = new Date().toISOString();
       const payload = JSON.stringify({ kind: "edit", id, text: updated, editedAt });
-      const encrypted = await CryptoLayer.encryptText(payload);
+      const encrypted = await CryptoLayer.encryptText(payload, activePeerEmail || null);
       if (!dataChannel || dataChannel.readyState !== "open") {
         throw new Error("Connection closed before edit was sent.");
       }
@@ -1731,7 +1731,7 @@ async function recallMessage(id) {
   }
   try {
     const payload = JSON.stringify({ kind: "recall", id });
-    dataChannel.send(await CryptoLayer.encryptText(payload));
+    dataChannel.send(await CryptoLayer.encryptText(payload, activePeerEmail || null));
     applyMessageRecall(id);
   } catch (err) {
     addSystemMessage("Recall failed: " + err.message);
@@ -2157,7 +2157,8 @@ async function sendEncryptedControl(obj) {
   if (!dataChannel || dataChannel.readyState !== "open" || !CryptoLayer.isReady()) {
     throw new Error("Encrypted channel is not open.");
   }
-  const encrypted = await CryptoLayer.encryptText(JSON.stringify(obj));
+  const targetPeer = obj?.to || activePeerEmail || null;
+  const encrypted = await CryptoLayer.encryptText(JSON.stringify(obj), targetPeer);
   dataChannel.send(encrypted);
 }
 
@@ -3485,7 +3486,7 @@ function startP2pWatchdog() {
 
     try {
       const pingPayload = JSON.stringify({ kind: "ping", ts: Date.now() });
-      const encrypted = await CryptoLayer.encryptText(pingPayload);
+      const encrypted = await CryptoLayer.encryptText(pingPayload, activePeerEmail || null);
       if (pc !== watchPc || dataChannel !== watchDc || watchDc.readyState !== "open") return;
       watchDc.send(encrypted);
     } catch (err) {
@@ -4022,18 +4023,19 @@ function createPeerConnection(peerEmail) {
   };
   localPc.ondatachannel = (e) => {
     if (pc !== localPc) return;
-    setupDataChannel(e.channel);
+    setupDataChannel(e.channel, "Chat", peerEmail);
   };
   return localPc;
 }
 
-function setupDataChannel(dc, modeLabel = "Chat") {
+function setupDataChannel(dc, modeLabel = "Chat", peerEmail = null) {
   if (dataChannel && dataChannel !== dc) {
     detachAndCloseDataChannel(dataChannel);
   }
   dataChannel = dc;
   const localDc = dc;
   const myDcEpoch = ++dcEpoch;
+  const dcPeerEmail = String(peerEmail || activePeerEmail || "").trim().toLowerCase() || null;
   decryptCutoffEpoch = -1;
   dcMessageQueue = Promise.resolve();
 
@@ -4151,7 +4153,7 @@ function setupDataChannel(dc, modeLabel = "Chat") {
 
         let data;
         try {
-          const raw = await CryptoLayer.decryptText(rawData, activePeerEmail);
+          const raw = await CryptoLayer.decryptText(rawData, dcPeerEmail || activePeerEmail);
           data = JSON.parse(raw);
           consecutiveDecryptErrs = 0;
         } catch (err) {
@@ -4185,7 +4187,7 @@ function setupDataChannel(dc, modeLabel = "Chat") {
           try {
             const pongPayload = JSON.stringify({ kind: "pong", ts: data.ts });
             if (dataChannel === localDc && localDc.readyState === "open") {
-              localDc.send(await CryptoLayer.encryptText(pongPayload));
+              localDc.send(await CryptoLayer.encryptText(pongPayload, dcPeerEmail || activePeerEmail));
             }
           } catch {}
           return;
@@ -4273,7 +4275,7 @@ function setupDataChannel(dc, modeLabel = "Chat") {
           if (ok && dataChannel === localDc && localDc.readyState === "open") {
             try {
               const ackPayload = JSON.stringify({ kind: "edit-ack", id: data.id, editedAt: data.editedAt || null });
-              localDc.send(await CryptoLayer.encryptText(ackPayload));
+              localDc.send(await CryptoLayer.encryptText(ackPayload, dcPeerEmail || activePeerEmail));
             } catch {}
           }
         } else if (data.kind === "edit-ack") {
@@ -4680,7 +4682,7 @@ function sendCallControl(payload) {
     if (kind === "offer") kind = "media-offer";
     else if (kind === "answer") kind = "media-answer";
     const obj = { ...payload, kind, from: payload.from || currentUser?.email };
-    return CryptoLayer.encryptText(JSON.stringify(obj))
+    return CryptoLayer.encryptText(JSON.stringify(obj), payload?.to || activePeerEmail || null)
       .then((enc) => {
         if (dataChannel && dataChannel.readyState === "open") {
           dataChannel.send(enc);
@@ -5014,7 +5016,7 @@ async function requestPqcConnection() {
 async function openPqcTextOffer(peerEmail) {
   isCallOriginator = true;
   const localPc = createPeerConnection(peerEmail);
-  setupDataChannel(localPc.createDataChannel("chat"), "Chat");
+  setupDataChannel(localPc.createDataChannel("chat"), "Chat", peerEmail);
 
   try {
     const handshakeId = `${pcEpoch}-${Date.now().toString(36)}`;
@@ -5131,7 +5133,7 @@ async function startAudioOffer(peerEmail, peerNeedsAudioNegotiation = true) {
 
   // Fresh connection + Audio-Only call (never requests video transceiver upfront!)
   const localPc = createPeerConnection(peerEmail);
-  setupDataChannel(localPc.createDataChannel("chat"), "Audio Call");
+  setupDataChannel(localPc.createDataChannel("chat"), "Audio Call", peerEmail);
   if (!activeSessionId) {
     await startHistorySession(peerEmail, "Audio Call");
   } else {
@@ -6006,7 +6008,7 @@ async function sendMessage() {
   try {
     const activeGrp = savedGroups.find(g => g.id === activeGroupId);
     const payloadObj = { kind: "chat", id, sender: currentUser.email, text, groupId: activeGrp?.id || null, groupName: activeGrp?.name || null };
-    const encrypted = await CryptoLayer.encryptText(JSON.stringify(payloadObj));
+    const encrypted = await CryptoLayer.encryptText(JSON.stringify(payloadObj), activePeerEmail || null);
     const meshTargets = activeGrp ? getOpenPeerChannels().filter(c => activeGrp.members.includes(c.email)) : [];
     if (meshTargets.length > 0) {
       for (const { dc } of meshTargets) {
@@ -6041,7 +6043,7 @@ $("msgInput").addEventListener("keydown", (e) => {
   }
   if (dataChannel && dataChannel.readyState === "open" && CryptoLayer.isReady() && !typingTimer) {
     const payload = JSON.stringify({ kind: "typing", sender: currentUser.email });
-    CryptoLayer.encryptText(payload)
+    CryptoLayer.encryptText(payload, activePeerEmail || null)
       .then(enc => {
         if (dataChannel && dataChannel.readyState === "open") dataChannel.send(enc);
       })
@@ -8436,7 +8438,7 @@ async function sendGroupMessageWithAck() {
   const id = crypto.randomUUID();
   const ts = formatDateTime(new Date());
   const payloadObj = { kind: "chat", id, sender: currentUser.email, text, groupId: grp.id, groupName: grp.name };
-  const encrypted = await CryptoLayer.encryptText(JSON.stringify(payloadObj));
+  const encrypted = await CryptoLayer.encryptText(JSON.stringify(payloadObj), activePeerEmail || null);
 
   let dcSent = 0;
   for (const em of recipients) {
