@@ -73,7 +73,7 @@ let p2pHeartbeatTimer = null;
 let p2pDisconnectTimer = null;
 let lastPeerActivityTs = 0;
 const P2P_PING_INTERVAL_MS = 4000;
-const P2P_TIMEOUT_MS = 15000;
+const P2P_TIMEOUT_MS = 45000;
 
 
 let activePeerDeviceId = null;
@@ -3468,7 +3468,7 @@ function startP2pWatchdog() {
     }
 
     // Do not falsely time out while saturating a slow uplink during active encrypted file transfer
-    const sendingLargeFile = activeOutgoingSending && watchPc && watchPc.iceConnectionState === "connected";
+    const sendingLargeFile = (activeOutgoingSending || groupMeshState.pendingConnect.size > 0) && watchPc && watchPc.iceConnectionState !== "closed";
     const elapsedSinceActivity = lastPeerActivityTs > 0 ? (Date.now() - lastPeerActivityTs) : 0;
     if (!sendingLargeFile && lastPeerActivityTs > 0 && elapsedSinceActivity > P2P_TIMEOUT_MS) {
       stopP2pWatchdog();
@@ -4038,9 +4038,14 @@ function setupDataChannel(dc, modeLabel = "Chat") {
 
   localDc.onopen = async () => {
     if (dataChannel !== localDc || dcEpoch !== myDcEpoch) return;
-    if (activePeerEmail) registerPeerSession(activePeerEmail, { pc, dc: localDc, cryptoReady: CryptoLayer.isReady(), suite: CryptoLayer.getSuite(), fingerprint: CryptoLayer.getFingerprint() });
+    lastPeerActivityTs = Date.now();
+    if (activePeerEmail) registerPeerSession(activePeerEmail, { pc, dc: localDc, cryptoReady: CryptoLayer.isReady(), suite: CryptoLayer.getSuite(), fingerprint: CryptoLayer.getFingerprint(), lastActivityTs: lastPeerActivityTs });
     addSystemMessage(`Secure PQC connection open with ${getDisplayName(activePeerEmail)}`);
     startP2pWatchdog();
+    if (activePeerEmail && CryptoLayer.getFileCipher) {
+      const curCipher = CryptoLayer.getFileCipher();
+      sendSignal({ type: "group-cipher-sync", to: activePeerEmail, from: currentUser?.email, cipher: curCipher, groupId: activeGroupId || null, callId: activeGroupCallId || null, reason: "dc-open" });
+    }
     updateActiveConnectionBanner();
     const inGroupHandshake = groupMeshState.members.size > 0 && groupMeshState.connected.size < groupMeshState.members.size;
     if (!inGroupHandshake) {
@@ -4150,6 +4155,7 @@ function setupDataChannel(dc, modeLabel = "Chat") {
         lastPeerActivityTs = Date.now();
 
         if (data.kind === "ping") {
+          lastPeerActivityTs = Date.now();
           try {
             const pongPayload = JSON.stringify({ kind: "pong", ts: data.ts });
             if (dataChannel === localDc && localDc.readyState === "open") {
@@ -4158,7 +4164,14 @@ function setupDataChannel(dc, modeLabel = "Chat") {
           } catch {}
           return;
         }
-        if (data.kind === "pong") return;
+        if (data.kind === "pong") {
+          lastPeerActivityTs = Date.now();
+          if (activePeerEmail) {
+            const sess = peerSessions.get(String(activePeerEmail).toLowerCase());
+            if (sess) sess.lastActivityTs = lastPeerActivityTs;
+          }
+          return;
+        }
 
         if (data.kind === "hangup") {
           peerInitiatedClose = true;
@@ -5756,6 +5769,11 @@ async function handleSignal(msg) {
       renderGroupRosterAndHighlight();
       addSystemMessage(`User ${getDisplayName(target)} was removed from the call by ${getDisplayName(msg.from)}.`);
     }
+    return;
+  } else if (msg.type === "group-cipher-sync" && msg.cipher) {
+    const synced = await CryptoLayer.setFileCipher(msg.cipher);
+    syncCipherSelectUI(synced);
+    addSystemMessage(`Cipher synchronized to ${synced} (from ${getDisplayName(msg.from)}).`);
     return;
   } else if (msg.type === "group-call-roster") {
     if (msg.cipher && CryptoLayer.setFileCipher) {
@@ -7823,6 +7841,44 @@ if ($("confirmSendConsentBtn")) {
 }
 
 
+
+async function syncCipherAcrossGroupAndPeers(targetCipher, reason = "sync") {
+  const cleanCipher = String(targetCipher || (CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : "ML-KEM-1024+AES-GCM-256"));
+  await CryptoLayer.setFileCipher(cleanCipher);
+  syncCipherSelectUI(cleanCipher);
+
+  const recipients = getConferenceRecipients();
+  const meLower = (currentUser?.email || "").trim().toLowerCase();
+  const allTargets = new Set(recipients);
+  const grp = getSelectedGroup();
+  if (grp && Array.isArray(grp.members)) {
+    grp.members.forEach(m => {
+      const em = String(m || "").trim().toLowerCase();
+      if (em && em !== meLower) allTargets.add(em);
+    });
+  }
+
+  // Send over all open DataChannels if encrypted session is ready
+  if (CryptoLayer.isReady()) {
+    try {
+      await broadcastEncryptedControlToPeers({ kind: "file-cipher-switch", cipher: cleanCipher, reason });
+    } catch {}
+  }
+
+  // Also send out-of-band signaling cipher-sync so peers that aren't on the same DC still align
+  for (const em of allTargets) {
+    sendSignal({
+      type: "group-cipher-sync",
+      to: em,
+      from: currentUser?.email,
+      cipher: cleanCipher,
+      groupId: grp?.id || activeGroupId || null,
+      callId: activeGroupCallId || null,
+      reason
+    });
+  }
+}
+
 if ($("cipherSelect")) {
   $("cipherSelect").addEventListener("change", async (e) => {
     const targetCipher = e.target.value;
@@ -7842,6 +7898,7 @@ if ($("cipherSelect")) {
     try {
       const peerCount = await broadcastEncryptedControlToPeers({ kind: "file-cipher-switch", cipher: targetCipher });
       if (peerCount === 0) await sendEncryptedControl({ kind: "file-cipher-switch", cipher: targetCipher });
+      await syncCipherAcrossGroupAndPeers(targetCipher, "manual-select");
       addSystemMessage(`Broadcast cipher switch (${targetCipher}) to ${Math.max(1, peerCount)} connected peer(s).`);
       await new Promise((resolve) => {
         const timer = setTimeout(() => {
@@ -8217,8 +8274,10 @@ async function connectSelectedGroupWithTracking() {
   activeGroupCallParticipants = new Set([meLower]);
 
   addSystemMessage(`Group "${grp.name}": sending connect requests to ${targets.length} member(s)...`);
+  const activeCipher = CryptoLayer.getFileCipher ? CryptoLayer.getFileCipher() : "ML-KEM-1024+AES-GCM-256";
   for (const em of targets) {
-    sendSignal({ type: "group-invite", to: em, from: currentUser.email, group: grp });
+    sendSignal({ type: "group-invite", to: em, from: currentUser.email, group: grp, cipher: activeCipher });
+    sendSignal({ type: "group-cipher-sync", to: em, from: currentUser.email, cipher: activeCipher, groupId: grp.id, callId: activeGroupCallId });
     sendGroupConnectRequestToMember(em);
   }
 }
