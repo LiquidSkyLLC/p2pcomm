@@ -6477,7 +6477,22 @@ async function handleSignal(msg) {
     }
     return;
   } else if (msg.type === "conference-invite") {
+    const invFrom = String(msg.from || "").trim().toLowerCase();
+    const isGlareOpening = Boolean(
+      activePeerEmail &&
+      invFrom === activePeerEmail.toLowerCase() &&
+      pc &&
+      pc.signalingState !== "closed" &&
+      (!dataChannel || dataChannel.readyState !== "open") &&
+      lastPeerActivityTs > 0 &&
+      (Date.now() - lastPeerActivityTs) < 8000
+    );
     ConferenceMesh.applyRosterSnapshot({ ...msg, authoritative: false }, "conference-invite");
+    if (isGlareOpening) {
+      ErrorLogger.logAction("MESH_DBG", "conference_invite_glare_deferred", { from: invFrom, sigState: pc?.signalingState });
+      addSystemMessage(`Deferred conference-invite cipher sync from ${getDisplayName(msg.from)} (P2P handshake in progress).`);
+      return;
+    }
     if (msg.cipher) {
       syncToOriginatorCipher(msg.cipher, "conference-host").catch(() => {});
     }
@@ -9977,7 +9992,12 @@ const ConferenceMesh = (() => {
     }
 
     strip.classList.remove("hidden");
-    const connectedCount = remotes.filter(em => state.peerStates.get(em)?.status === "connected").length;
+    const connectedCount = remotes.filter(em => {
+      const ps = state.peerStates.get(em);
+      const isPq = typeof verifiedPqPeers !== "undefined" && verifiedPqPeers.has(em);
+      const hasSess = Boolean(peerSessions.get(em)?.dc?.readyState === "open");
+      return ps?.status === "connected" || (isPq && hasSess);
+    }).length;
 
     if (remotes.length === 1) {
       const onlyPeer = remotes[0];
