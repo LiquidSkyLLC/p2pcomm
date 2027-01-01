@@ -4278,8 +4278,35 @@ function setupDataChannel(dc, modeLabel = "Chat", peerEmail = null) {
   };
 
   localDc.onclose = async () => {
+    const peerKey = dcPeerEmail || String(activePeerEmail || "").trim().toLowerCase();
+    const meshRemotes = (typeof ConferenceMesh !== "undefined" && ConferenceMesh?.getRemotePeers)
+      ? ConferenceMesh.getRemotePeers()
+      : [];
+    const hasOtherPeers = peerConnections.size > 1 || meshRemotes.length > 1 || (peerKey && meshRemotes.some(p => p !== peerKey));
+
+    ErrorLogger.warn("WEBRTC", `DataChannel closed (peer=${peerKey || "unknown"}, mesh=${hasOtherPeers}, sending=${activeOutgoingSending}, pc=${pc?.connectionState || "none"}, ice=${pc?.iceConnectionState || "none"})`);
+
+    if (hasOtherPeers && peerKey) {
+      closePeerTransport(peerKey);
+      groupMeshState.connected.delete(peerKey);
+      activeGroupCallParticipants.delete(peerKey);
+      if (String(activePeerEmail || "").trim().toLowerCase() === peerKey) {
+        const nextPeer = getOpenPeerChannels()[0]?.email || meshRemotes.find(p => p !== peerKey) || null;
+        activePeerEmail = nextPeer;
+        const nextRec = nextPeer ? getPeerTransport(nextPeer) : null;
+        if (nextRec?.dc) dataChannel = nextRec.dc;
+        if (nextRec?.pc) pc = nextRec.pc;
+      }
+      syncGroupFlashingRoster(false);
+      renderGroupRosterAndHighlight();
+      if (typeof ConferenceMesh !== "undefined" && ConferenceMesh?.syncUI) ConferenceMesh.syncUI();
+      updateActiveConnectionBanner();
+      addSystemMessage(`Peer ${getDisplayName(peerKey)} DC closed — keeping conference mesh & remaining peers alive.`);
+      scheduleGroupMemberReconnect(peerKey);
+      return;
+    }
+
     if (dataChannel !== localDc || dcEpoch !== myDcEpoch) return;
-    ErrorLogger.warn("WEBRTC", `DataChannel closed (sending=${activeOutgoingSending}, pc=${pc?.connectionState || "none"}, ice=${pc?.iceConnectionState || "none"})`);
     await terminateAllConnections(false, true);
     addSystemMessage("P2P connection closed.");
   };
@@ -6225,7 +6252,9 @@ async function handleSignal(msg) {
         participants: [currentUser.email, activePeerEmail, msg.from],
         authoritative: false
       }, "incoming-call-while-in-call");
-      addSystemMessage(`Incoming call from ${getDisplayName(msg.from)} while in call with ${getDisplayName(activePeerEmail)} — Allow to merge into conference.`);
+      addSystemMessage(`Multi-party A/V disabled in v2.7.134 — merged ${getDisplayName(msg.from)} into text-only conference mesh.`);
+      await endActiveCallMedia(false);
+      return;
     }
     if (ringSoundEnabled) playRingBeepOnce();
     showConsentPrompt("audio", msg.from, { hasActiveP2p: Boolean(msg.hasActiveP2p || msg.viaDc), sentAt: msg.sentAt, cipher: msg.cipher || null });
@@ -6682,11 +6711,14 @@ async function sendMessage() {
     targets.set(activeKey || "__default__", dataChannel);
   }
 
-  if (targets.size === 0) {
+  const meshPeersForFallback = (typeof ConferenceMesh !== "undefined" && ConferenceMesh?.getRemotePeers)
+    ? ConferenceMesh.getRemotePeers().filter(p => p && p !== meLower)
+    : [];
+  if (targets.size === 0 && meshPeersForFallback.length === 0) {
     ErrorLogger.warn("CHAT", "Send blocked: no ready peer DataChannel", {
       activePeerEmail,
       openChCount: openChs.length,
-      meshPeers: ConferenceMesh.getRemotePeers()
+      meshPeers: meshPeersForFallback
     });
     addSystemMessage("Encrypted session not established yet. Connect to a peer first.");
     return;
@@ -6709,7 +6741,7 @@ async function sendMessage() {
     }
   }
 
-  if (sentCount === 0) {
+  if (sentCount === 0 && meshPeersForFallback.length === 0) {
     addSystemMessage("Send failed: could not encrypt for any connected peer.");
     return;
   }
@@ -9417,6 +9449,9 @@ async function pingGroupMembers(grp) {
 }
 
 async function startActiveGroupAudioCall() {
+  addSystemMessage("Multi-party audio/video calls are temporarily disabled in v2.7.134 (text mesh only).");
+  showToast("Multi-party A/V disabled for now — use Group Connect for text chat.", 4000);
+  return;
   const grp = savedGroups.find(g => g.id === activeGroupId);
   if (!grp || !Array.isArray(grp.members) || grp.members.length === 0) {
     return showToast("Select a group first.");
